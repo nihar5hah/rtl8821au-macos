@@ -1,0 +1,1807 @@
+// Test the real discovery/wait functions without opening USB devices.
+#include <poll.h>
+#include <sys/socket.h>
+static int observedPoll(struct pollfd *fds, nfds_t count, int timeout);
+static ssize_t observedSend(int fd, const void *data, size_t length, int flags);
+static int observedGetsockopt(int fd, int level, int option, void *value, socklen_t *length);
+#define poll observedPoll
+#define send observedSend
+#define getsockopt observedGetsockopt
+#define main driverMain
+#include "../src/t2u.c"
+#undef main
+#undef poll
+#undef send
+#undef getsockopt
+#include <assert.h>
+
+static int largestPollTimeout;
+static int apNativePeer = -1;
+static int apNativeControl = -1, apPassedSocket = -1;
+
+struct libusb_device { unsigned index; };
+struct libusb_device_handle { bool live, claimed; };
+static struct libusb_device nodes[] = {{0}, {1}};
+static libusb_device *list[] = {&nodes[0], &nodes[1], NULL};
+static struct libusb_device_handle handle;
+enum { TUNNEL_REMOVE, TUNNEL_RESUME, TUNNEL_EXPIRE, TUNNEL_CANCEL, TUNNEL_TIMEOUT, TUNNEL_CASES };
+static struct {
+  unsigned count, targets, absent, claimGone;
+  unsigned injectionCase;
+  bool joinCase;
+  uint8_t joinHt[4]; // HT capability byte 0, then HT Operation bytes 0..2.
+  bool joinVht;
+  unsigned beaconCase;
+  unsigned apCase, apPhase, apRound;
+  uint8_t apPreviousKey[16];
+  struct WpaSession apClient;
+  struct Beacon apTarget;
+  bool apClientLive, apClientComplete;
+  bool apM2Sent, apM3Flushed;
+  uint8_t injectionToken;
+  unsigned controlFailAt;
+  unsigned lists, frees, opens, claims, closes, controls, listDelay;
+  int listError, descriptorError, openError, claimError;
+  bool listLive, cancel;
+  struct WpaSession *negotiating;
+  unsigned rx, tx, returned;
+  bool resume;
+  bool established, configured, paused, localPeer, localReply, general;
+  int helperPeer, appFd;
+  unsigned heartbeats, drops, hostSends;
+  unsigned tunnelCase;
+  bool rssiCommand;
+  unsigned rssiFailAt;
+  bool registerIo, iqRestoreMismatch, iqRxWriteMismatch;
+  bool filterMismatch;
+  unsigned filterFailAt;
+  int iqReadError;
+  unsigned iqWidth, iqReads;
+  unsigned iqFailures[2]; // Failed TX, RX measurements still to report.
+  uint8_t registers[4096];
+  uint32_t rfRegisters[256];
+  struct LeaseState *lease;
+  int benchSocket;
+  uint64_t benchPn;
+  unsigned blockAck, sequence; // bench: 0 off, 1 request due, 2 reply due, 3 agreed.
+  unsigned txAsked; // ADDBA requests from the driver; bench answers each one.
+  bool txAnswerDue, txRefuse, txAgreed;
+  const char *ring; // Scripted completions; see ringFinish.
+  unsigned ringSerial, ringPolls, submits, submitFailAt, idlePasses;
+  uint64_t idleStart;
+  bool unplugged, cancelStuck;
+  int unplugError, outError; // Codes for control requests after 'U' and for a failing OUT.
+  unsigned lastAnswers; // Control requests that still succeed after 'U'.
+  unsigned outFailAt;
+  uint8_t expected[65], second[65], multicast[65], broadcast[2][65], inbound[6][65];
+} fake;
+static struct libusb_transfer *flying[32];
+static unsigned flyingCount, asyncCancels;
+static int benchEvents[2] = {-1,-1}, quietEvents[2] = {-1,-1};
+static void ringFinish(char step);
+
+static int observedPoll(struct pollfd *fds, nfds_t count, int timeout) {
+  if (timeout > largestPollTimeout) largestPollTimeout = timeout;
+  if (count > 2) { // Ring wait: a host fd the loop would not drain must not be watched.
+    fake.ringPolls++;
+    if (fake.apCase)
+      assert(fds[0].fd == apShare.fd && fds[1].fd == (apShareMode ? apShare.control : -1));
+    if (fake.negotiating) {
+      bool forwarding = tunnel.fd >= 0;
+      assert(fds[0].fd == (forwarding && fake.negotiating->state == WPA_COMPLETED ? tunnel.fd : -1));
+      assert(fds[1].fd == (forwarding ? tunnel.control : -1));
+    }
+  }
+  return poll(fds, count, timeout);
+}
+
+static ssize_t observedSend(int fd, const void *data, size_t length, int flags) {
+  if ((fake.apCase == 15 || fake.apCase == 19) && fd == apShare.control && length == 1 && *(const char *)data == 'S') {
+    assert(!fake.apClientComplete);
+    assert(send(fd, data, length, flags) == 1);
+    char ready; assert(recv(apNativeControl, &ready, 1, 0) == 1 && ready == 'S');
+    return 1;
+  }
+  if ((fake.apCase == 15 || fake.apCase == 19) && fd == apShare.control && length == 6) {
+    assert(send(fd, data, length, flags) == 6);
+    uint8_t pin[6]; assert(recv(apNativeControl, pin, 6, MSG_WAITALL) == 6 && !memcmp(pin, data, 6));
+    char ready = 'R'; struct iovec iov = {.iov_base=&ready, .iov_len=1};
+    union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } ancillary = {0};
+    struct msghdr message = {.msg_iov=&iov, .msg_iovlen=1,
+      .msg_control=ancillary.bytes, .msg_controllen=sizeof(ancillary.bytes)};
+    struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+    header->cmsg_level = SOL_SOCKET; header->cmsg_type = SCM_RIGHTS;
+    header->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(header), &apPassedSocket, sizeof(int));
+    assert(sendmsg(apNativeControl, &message, 0) == 1);
+    return 6;
+  }
+  if ((fake.apCase == 15 || fake.apCase == 19) && fd == apShare.control && length == 7 &&
+      (*(const char *)data == 'A' || *(const char *)data == 'D')) {
+    assert(send(fd, data, length, flags) == 7);
+    uint8_t cmd[7]; assert(recv(apNativeControl, cmd, 7, MSG_WAITALL) == 7 && !memcmp(cmd, data, 7));
+    return 7;
+  }
+  if (fake.established && fd == tunnel.fd && ++fake.hostSends == 6) { errno = ENOBUFS; return -1; }
+  if (!fake.established || fd != tunnel.control) return send(fd, data, length, flags);
+  const uint8_t *wire = data;
+  if (length == 9 && wire[0] == 'C') {
+    assert(!fake.configured && WPA_GET_BE32(wire + 1) == 0x0a000002 &&
+           WPA_GET_BE32(wire + 5) == (fake.general ? 0 : fake.localPeer ? 0x0a000003u : 0x01010101u));
+    char name[IFNAMSIZ] = "utun9999";
+    union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } control = {0};
+    struct iovec iov = {.iov_base=name, .iov_len=sizeof(name)};
+    struct msghdr message = {.msg_iov=&iov, .msg_iovlen=1,
+      .msg_control=control.bytes, .msg_controllen=sizeof(control.bytes)};
+    struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+    header->cmsg_level = SOL_SOCKET; header->cmsg_type = SCM_RIGHTS;
+    header->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(header), &fake.appFd, sizeof(int));
+    assert(sendmsg(fake.helperPeer, &message, 0) == sizeof(name));
+  } else if (length == 1 && wire[0] == 'H') {
+    assert(fake.configured); fake.heartbeats++;
+  } else {
+    assert(length == 1 && wire[0] == 'D' && !flyingCount); // Reads stop before the tunnel.
+    fake.drops++;
+    assert(send(fake.helperPeer, "C", 1, 0) == 1);
+  }
+  return (ssize_t)length;
+}
+
+static int observedGetsockopt(int fd, int level, int option, void *value, socklen_t *length) {
+  if (!fake.established || level != SYSPROTO_CONTROL || option != UTUN_OPT_IFNAME)
+    return getsockopt(fd, level, option, value, length);
+  assert(fd == tunnel.fd && *length == IFNAMSIZ && !fake.configured);
+  memset(value, 0, *length); memcpy(value, "utun9999", 8);
+  fake.configured = true;
+  wpaState(fake.negotiating, WPA_4WAY_HANDSHAKE);
+  return 0;
+}
+
+// fw-bench air link: decrypts driver frames, answers ARP and ICMP, and relays UDP
+// payloads to the real tests/bench-peer.py over loopback.
+static uint8_t waiting[2 * BENCH_WINDOW][1508];
+static size_t sizes[2 * BENCH_WINDOW];
+static unsigned head, tail;
+static size_t benchNext(uint8_t plain[1508]) {
+  size_t size;
+  memcpy(plain, (uint8_t[]){0xaa,0xaa,3,0,0,0,8,0}, 8);
+  if (head != tail) {
+    size = sizes[head % COUNT(waiting)]; memcpy(plain, waiting[head++ % COUNT(waiting)], size);
+    char event; assert(read(benchEvents[0], &event, 1) == 1);
+    return size;
+  }
+  struct pollfd p = {.fd=fake.benchSocket, .events=POLLIN};
+  if (poll(&p, 1, 0) <= 0) return 0; // The driver already waited on benchEvents and benchSocket.
+  uint8_t reply[1504] = {0};
+  ssize_t n = recv(fake.benchSocket, reply + 32, sizeof(reply) - 32, 0);
+  if (n <= 0) return 0;
+  WPA_PUT_BE16(reply + 24, BENCH_PORT); WPA_PUT_BE16(reply + 26, BENCH_PORT);
+  WPA_PUT_BE16(reply + 28, 8 + n);
+  size = benchFrame(reply, 0x0a000003, 0x0a000002, 17, 8 + (size_t)n) + 4;
+  memcpy(plain + 8, reply + 4, size - 8);
+  return size;
+}
+
+static int benchTransfer(unsigned char endpoint, unsigned char *data, int length,
+                         int *actual, unsigned timeout) {
+  struct WpaSession *w = fake.negotiating;
+  uint8_t plain[1508] = {0xaa,0xaa,3,0,0,0,8,0}, frame[4096];
+  size_t size = 0;
+  *actual = 0;
+  if (endpoint == 0x08 && length && data[40] == 0xd0) { // The driver asks after its first data, not before.
+    assert(length == 73 && !data[65] && data[66] == ++fake.txAsked && fake.tx && !fake.txAgreed &&
+           WPA_GET_LE16(data + 71) == w->txSeq[0] << 4);
+    fake.txAnswerDue = true; *actual = length; return 0;
+  }
+  if (endpoint == 0x08) {
+    fake.tx++; *actual = length;
+    if (!length) return 0;
+    assert(WPA_GET_LE32(data + 8) == (fake.txAgreed ? 0x00501000u : 0) &&
+           WPA_GET_LE32(data + 12) == (fake.txAgreed ? 0x002a1000u : 0) &&
+           WPA_GET_LE32(data + 16) >> 24 == (fake.txAgreed ? 4u : 0)); // RTS at 6M.
+    const uint8_t *iv = data + 66;
+    uint64_t pn = iv[0] | (uint64_t)iv[1] << 8 | (uint64_t)WPA_GET_LE32(iv + 4) << 16;
+    uint8_t aad[24], nonce[13], tag[8];
+    size = (size_t)length - 40 - 26 - 16;
+    assert(size <= sizeof(plain));
+    size_t a = ccmpHeader(data + 40, 26, pn, aad, nonce);
+    memcpy(tag, data + length - 8, 8);
+    assert(a && !ccm(false, w->keys[4], nonce, aad, a, iv + 8, size, plain, tag));
+    if (WPA_GET_BE16(plain + 6) == 0x0806) {
+      uint32_t target = WPA_GET_BE32(plain + 32);
+      if (target == 0x0a000002) return 0; // Ownership probe: address is free.
+      arpPacket(plain, 2, w->ap->bssid, target, w->own, 0x0a000002);
+    } else {
+      assert(!memcmp(data + 56, w->ap->bssid, 6) && WPA_GET_BE32(plain + 24) == 0x0a000003);
+      if (plain[17] == 17) {
+        if (fake.benchSocket >= 0) (void)send(fake.benchSocket, plain + 36, size - 36, 0);
+        return 0;
+      }
+      assert(plain[17] == 1 && plain[28] == 8);
+      uint8_t reply[1504]; memcpy(reply + 4, plain + 8, size - 8);
+      reply[24] = 0; WPA_PUT_BE16(reply + 26, 0);
+      benchFrame(reply, 0x0a000003, 0x0a000002, 1, size - 28);
+      memcpy(plain + 8, reply + 4, size - 8);
+    }
+    assert(tail - head < COUNT(waiting));
+    memcpy(waiting[tail % COUNT(waiting)], plain, size); sizes[tail++ % COUNT(waiting)] = size;
+    assert(write(benchEvents[1], "", 1) == 1);
+    return 0;
+  }
+  if (endpoint == 0x09) { // The ADDBA response leaves before any aggregated data arrives.
+    assert(fake.blockAck == 2 && length == 73 && data[40] == 0xd0 && data[65] == 1 && data[66] == 7 &&
+           !WPA_GET_LE16(data + 67) && WPA_GET_LE16(data + 69) == (2 | 64 << 6));
+    fake.blockAck = 3; *actual = length; return 0;
+  }
+  assert(endpoint == 0x84); fake.rx++;
+  (void)timeout;
+  if (fake.txAnswerDue) {
+    addbaResponseFixture(w, fake.txAsked, fake.txRefuse ? 37 : 0, 2 | 64 << 6, frame);
+    *actual = (int)rxFixtureRecord(data, frame, 37);
+    fake.txAnswerDue = false; fake.txAgreed = !fake.txRefuse; return 0;
+  }
+  if (fake.blockAck == 1) {
+    size = addbaFixture(w, 7, 2, fake.sequence, frame);
+    *actual = (int)rxFixtureRecord(data, frame, size); fake.blockAck = 2; return 0;
+  }
+  if (fake.blockAck) { // Up to four MPDUs per transfer, newest first: only reordering delivers them all.
+    static uint8_t records[4][2048]; size_t lengths[4]; unsigned count = 0;
+    while (count < 4 && (size = benchNext(plain))) {
+      lengths[count] = qosFixtureRecord(w, fake.sequence++ & 0xfff, ++fake.benchPn, plain, size, records[count]);
+      assert(lengths[count++]);
+    }
+    for (unsigned i = count; i-- > 0; *actual += (int)lengths[i]) memcpy(data + *actual, records[i], lengths[i]);
+    return count ? 0 : LIBUSB_ERROR_TIMEOUT;
+  }
+  if (!(size = benchNext(plain))) return LIBUSB_ERROR_TIMEOUT;
+  size = wpaFixtureFrame(w, 4, ++fake.benchPn, plain, size, frame);
+  assert(size && size + 24 <= (size_t)length);
+  memset(data, 0, 24); WPA_PUT_LE32(data, size);
+  memcpy(data + 24, frame, size); *actual = (int)size + 24;
+  return 0;
+}
+
+int LIBUSB_CALL libusb_bulk_transfer(libusb_device_handle *usb, unsigned char endpoint,
+                                    unsigned char *data, int length, int *actual,
+                                    unsigned int timeout) {
+  if (fake.benchSocket) return benchTransfer(endpoint, data, length, actual, timeout);
+  if (fake.ring) { // OUT with reads in flight: the failing one runs the next scripted step.
+    assert(!usb && endpoint == 0x08 && timeout);
+    *actual = 0;
+    if (++fake.tx == fake.outFailAt && *fake.ring) ringFinish(*fake.ring++);
+    if (fake.unplugged || fake.tx == fake.outFailAt) return fake.outError;
+    *actual = length; return 0;
+  }
+  if (fake.apCase) {
+    const uint8_t station[6] = {2,0,0,0,0,2};
+    assert(!usb); *actual = 0;
+    if (!length && (endpoint == 0x08 || endpoint == 0x09)) return 0;
+    if (endpoint == 0x05) {
+      assert(!fake.apClientLive && length > 40 && fake.registers[0x522] == 0xff);
+      assert(!decodeBeacon(data + 40, length - 40 + 4, &fake.apTarget));
+      uint8_t pmk[32]; memset(pmk, 0x11, sizeof(pmk));
+      assert(!startWpa(&fake.apClient, &fake.apTarget, station, pmk, monotonicMs()));
+      fake.apClientLive = true; fake.registers[0x20a] |= 1;
+      *actual = length; return 0;
+    }
+    if (endpoint == 0x09) {
+      if (fake.apCase == 17 && data[40] == 0x50) {
+        assert(fake.apM2Sent && fake.apClient.state == WPA_COMPLETED && !fake.apM3Flushed);
+        fake.apM3Flushed = true;
+        *actual = length; return 0;
+      }
+      uint16_t status;
+      assert(fake.apPhase == 1 || fake.apPhase == 3);
+      if (fake.apCase == 16 && !fake.apRound && fake.apPhase == 3) {
+        assert(managementResponse(data + 40, length - 40 + 4, station,
+               fake.apTarget.bssid, true, &status) == -1 && status == 40);
+        fake.apPhase = 0; fake.apRound = 1;
+        *actual = length; return 0;
+      }
+      assert(managementResponse(data + 40, length - 40 + 4, station,
+             fake.apTarget.bssid, fake.apPhase == 3, &status) == 1);
+      if (fake.apCase == 4) {
+        stopWpa(&fake.apClient); fake.apClientLive = false;
+        *actual = length - 1; return 0;
+      }
+      fake.apPhase++; *actual = length; return 0;
+    }
+    if (endpoint == 0x08) {
+      uint8_t plain[4096];
+      assert(fake.apPhase >= 4 && (fake.apPhase <= 7 ||
+             (fake.apCase == 13 && fake.apPhase == 8)) && fake.apClientLive);
+      if (fake.apPhase == 4) {
+        assert((data[16] & 127) == 0 && !receiveWpa(&fake.apClient, data + 40, length - 40 + 4, plain));
+      } else {
+        size_t size = ccmpDecrypt(&fake.apClient, data + 40, length - 40 + 4, plain);
+        // Unicast starts at the 54M the client listed; broadcast stays at the 1M basic rate.
+        assert(size && (data[16] & 127) == (data[44] & 1 ? 0 : 11));
+        if (fake.apCase == 15 || fake.apCase == 19) {
+          const uint8_t native[6] = {2,0,0,0,0,9};
+          assert(fake.apPhase == 5 && validArp(plain, size, native) && WPA_GET_BE16(plain + 14) == 2);
+        } else if (fake.apPhase < 7) {
+          struct DhcpLease lease;
+          assert(!decodeDhcp(plain, size, station, 42, &lease));
+          assert(lease.type == (fake.apPhase == 5 ? 2 : 5));
+          assert(lease.address == 0xc0a84d02 && lease.server == 0xc0a84d01 &&
+                 !lease.router && !lease.dns);
+          assert(is_broadcast_ether_addr(data + 44));
+          if (fake.apCase == 6 && fake.apPhase == 6) {
+            stopWpa(&fake.apClient); fake.apClientLive = false;
+            *actual = length - 1; return 0;
+          }
+        } else {
+          assert(validArp(plain, size, fake.apTarget.bssid) && WPA_GET_BE16(plain + 14) == 2);
+          assert(WPA_GET_BE32(plain + 22) == 0xc0a84d01 && WPA_GET_BE32(plain + 32) == 0xc0a84d02);
+          if (fake.apCase != 13 && fake.apCase != 14 && fake.apCase != 18) {
+            stopWpa(&fake.apClient); fake.apClientLive = false;
+          }
+          if (fake.apCase == 10) { *actual = length - 1; return 0; }
+        }
+        fake.apPhase++;
+      }
+      *actual = length; return 0;
+    }
+    assert(endpoint == 0x84 && length >= 4096 && timeout <= 100);
+    if ((fake.apCase == 15 || fake.apCase == 19) && fake.apPhase == 5) {
+      uint8_t ethernet[1514];
+      ssize_t n = recv(apNativePeer, ethernet, sizeof(ethernet), MSG_DONTWAIT);
+      if (n >= 0) {
+        const uint8_t native[6] = {2,0,0,0,0,9};
+        assert(n == 42 && !memcmp(ethernet, native, 6) && !memcmp(ethernet + 6, station, 6));
+        if (fake.apCase == 19) {
+          // Unsupported EtherType (LLDP 0x88cc) must be dropped without tearing down the AP.
+          uint8_t lldp[42] = {0};
+          memcpy(lldp, station, 6); memcpy(lldp + 6, native, 6);
+          lldp[12] = 0x88; lldp[13] = 0xcc;
+          assert(send(apNativePeer, lldp, sizeof(lldp), 0) == sizeof(lldp));
+        }
+        uint8_t arp[36]; arpPacket(arp, 2, native, 0xc0a84d01, station, 0xc0a84d02);
+        assert(apEthernet(native, station, arp, sizeof(arp), ethernet) == 42);
+        assert(send(apNativePeer, ethernet, 42, 0) == 42);
+        return LIBUSB_ERROR_TIMEOUT;
+      }
+      assert(errno == EAGAIN || errno == EWOULDBLOCK);
+    }
+    if (fake.apCase == 19 && fake.apPhase == 6) {
+      stopWpa(&fake.apClient); fake.apClientLive = false;
+      interrupted = 1; return LIBUSB_ERROR_TIMEOUT;
+    }
+    if (fake.apCase == 15 && fake.apPhase == 6) {
+      if (!fake.apClientLive) { interrupted = 1; return LIBUSB_ERROR_TIMEOUT; }
+      uint8_t goodbye[512], stale[4096], arp[36];
+      size_t n = managementFrame(goodbye, &fake.apTarget, station, 0xc0), raw = n - 40 + 4;
+      *actual = (24 + raw + 7) & ~(size_t)7;
+      memset(data, 0, *actual); WPA_PUT_LE32(data, raw); memcpy(data + 24, goodbye + 40, n - 40);
+      arpPacket(arp, 1, station, 0xc0a84d02, fake.apTarget.bssid, 0xc0a84d01);
+      n = ccmpEncrypt(&fake.apClient, fake.apTarget.bssid, arp, sizeof(arp), -1, stale);
+      raw = n - 40 + 4; size_t record = (24 + raw + 7) & ~(size_t)7;
+      memset(data + *actual, 0, record); WPA_PUT_LE32(data + *actual, raw);
+      memcpy(data + *actual + 24, stale + 40, n - 40); *actual += record;
+      stopWpa(&fake.apClient); fake.apClientLive = false;
+      return 0;
+    }
+    if (fake.apCase == 18 && fake.apPhase == 8) {
+      if (fake.apRound) {
+        assert(memcmp(fake.apPreviousKey, fake.apClient.keys[4], 16));
+        stopWpa(&fake.apClient); fake.apClientLive = false;
+        interrupted = 1; return LIBUSB_ERROR_TIMEOUT;
+      }
+      // Repeat Open Auth after authorization must clear keys/lease and allow a fresh join.
+      uint8_t auth[512];
+      size_t size = managementFrame(auth, &fake.apTarget, station, 0xb0);
+      size_t raw = size - 40 + 4;
+      *actual = (24 + raw + 7) & ~(size_t)7;
+      memset(data, 0, *actual); WPA_PUT_LE32(data, raw);
+      memcpy(data + 24, auth + 40, size - 40);
+      memcpy(fake.apPreviousKey, fake.apClient.keys[4], 16);
+      stopWpa(&fake.apClient); fake.apClientLive = false;
+      uint8_t pmk[32]; memset(pmk, 0x11, sizeof(pmk));
+      assert(!startWpa(&fake.apClient, &fake.apTarget, station, pmk, monotonicMs()));
+      fake.apClientLive = true; fake.apPhase = 1; fake.apRound++;
+      return 0;
+    }
+    if (fake.apCase == 14 && fake.apPhase == 8) {
+      if (fake.apRound) {
+        assert(memcmp(fake.apPreviousKey, fake.apClient.keys[4], 16));
+        stopWpa(&fake.apClient); fake.apClientLive = false;
+        interrupted = 1; return LIBUSB_ERROR_TIMEOUT;
+      }
+      uint8_t goodbye[512];
+      size_t size = managementFrame(goodbye, &fake.apTarget, station, 0xc0);
+      size_t raw = size - 40 + 4;
+      *actual = (24 + raw + 7) & ~(size_t)7;
+      memset(data, 0, *actual); WPA_PUT_LE32(data, raw);
+      memcpy(data + 24, goodbye + 40, size - 40);
+      uint8_t arp[36], stale[4096];
+      arpPacket(arp, 1, station, 0xc0a84d02, fake.apTarget.bssid, 0xc0a84d01);
+      size_t old = ccmpEncrypt(&fake.apClient, fake.apTarget.bssid, arp, sizeof(arp), -1, stale);
+      size_t oldRaw = old - 40 + 4, record = (24 + oldRaw + 7) & ~(size_t)7;
+      memset(data + *actual, 0, record); WPA_PUT_LE32(data + *actual, oldRaw);
+      memcpy(data + *actual + 24, stale + 40, old - 40); *actual += record;
+      memcpy(fake.apPreviousKey, fake.apClient.keys[4], 16);
+      stopWpa(&fake.apClient); fake.apClientLive = false;
+      uint8_t pmk[32]; memset(pmk, 0x11, sizeof(pmk));
+      assert(!startWpa(&fake.apClient, &fake.apTarget, station, pmk, monotonicMs()));
+      fake.apClientLive = true; fake.apPhase = 0; fake.apRound++;
+      return 0;
+    }
+    if (fake.apCase == 15 && fake.apPhase == 4 && !fake.apRound && fake.apClient.pendingLength) {
+      // Mistyped phone password: the station answers M1 by leaving, then rejoins.
+      uint8_t goodbye[512];
+      size_t n = managementFrame(goodbye, &fake.apTarget, station, 0xc0), raw = n - 40 + 4;
+      *actual = (24 + raw + 7) & ~(size_t)7;
+      memset(data, 0, *actual); WPA_PUT_LE32(data, raw); memcpy(data + 24, goodbye + 40, n - 40);
+      stopWpa(&fake.apClient);
+      uint8_t pmk[32]; memset(pmk, 0x11, sizeof(pmk));
+      assert(!startWpa(&fake.apClient, &fake.apTarget, station, pmk, monotonicMs()));
+      fake.apPhase = 0; fake.apRound++;
+      return 0;
+    }
+    if (fake.apCase == 13 && fake.apPhase == 9) {
+      stopWpa(&fake.apClient); fake.apClientLive = false;
+      interrupted = 1; return LIBUSB_ERROR_TIMEOUT;
+    }
+    if (fake.apCase == 9 && fake.apPhase == 8) {
+      stopWpa(&fake.apClient); fake.apClientLive = false;
+      return LIBUSB_ERROR_NO_DEVICE;
+    }
+    if (fake.apCase == 2 || fake.apCase == 3) {
+      stopWpa(&fake.apClient); fake.apClientLive = false;
+      if (fake.apCase == 3) interrupted = 1;
+      return fake.apCase == 2 ? LIBUSB_ERROR_NO_DEVICE : LIBUSB_ERROR_TIMEOUT;
+    }
+    uint8_t packet[4096]; size_t size;
+    if (fake.apPhase == 0 || fake.apPhase == 2) {
+      size = managementFrame(packet, &fake.apTarget, station, fake.apPhase == 0 ? 0xb0 : 0);
+      if (fake.apPhase == 0) {
+        // Optional authentication IE: same extra length observed from the real iPhone.
+        memset(packet + size, 0, 25);
+        packet[size] = 221; packet[size + 1] = 23;
+        size += 25;
+      } else if (fake.apCase == 16 && !fake.apRound) {
+        packet[size - 10] ^= 1; // Corrupt RSN pairwise cipher suite.
+      }
+      fake.apPhase++;
+    } else if (fake.apPhase >= 5) {
+      uint8_t payload[336]; size_t payloadLength;
+      const struct DhcpLease lease = {.address=0xc0a84d02, .server=0xc0a84d01};
+      if (fake.apCase == 15 || fake.apCase == 19) {
+        const uint8_t native[6] = {2,0,0,0,0,9};
+        arpPacket(payload, 1, station, lease.address, native, lease.server);
+        payloadLength = 36;
+      } else if (fake.apPhase < 7)
+        payloadLength = dhcpPacket(payload, station, 42, fake.apPhase == 5 ? 1 : 3, &lease);
+      else {
+        assert(fake.apPhase == 7 || (fake.apCase == 13 && fake.apPhase == 8));
+        if (fake.apCase == 8 || fake.apCase == 9) {
+          payloadLength = dhcpPacket(payload, station, 43, fake.apCase == 8 ? 3 : 7, &lease);
+          if (fake.apCase == 8) {
+            payload[36 + 242] = 4; WPA_PUT_BE16(payload + 34, 0); // DECLINE.
+          }
+        } else {
+          arpPacket(payload, 1, station, lease.address, fake.apTarget.bssid, lease.server);
+          payloadLength = 36;
+        }
+      }
+      const uint8_t native[6] = {2,0,0,0,0,9};
+      size = ccmpEncrypt(&fake.apClient, (fake.apCase == 15 || fake.apCase == 19) ? native : fake.apTarget.bssid,
+                         payload, payloadLength, -1, packet);
+    } else {
+      assert(fake.apPhase == 4 && fake.apClient.pendingLength);
+      size = fake.apClient.pendingLength;
+      memcpy(packet, fake.apClient.pending, size); fake.apClient.pendingLength = 0;
+    }
+    assert(size >= 40);
+    size_t rawLength = size - 40 + 4;
+    *actual = (int)((24 + rawLength + 7) & ~(size_t)7);
+    memset(data, 0, *actual); WPA_PUT_LE32(data, rawLength);
+    memcpy(data + 24, packet + 40, size - 40);
+    if (fake.apPhase == 7 && (fake.apCase == 11 || fake.apCase == 12)) {
+      uint8_t arp[36];
+      arpPacket(arp, 1, station, 0xc0a84d02, fake.apTarget.bssid, 0xc0a84d01);
+      size_t second = fake.apCase == 12 ? managementFrame(packet, &fake.apTarget, station, 0xc0) :
+        ccmpEncrypt(&fake.apClient, fake.apTarget.bssid, arp, sizeof(arp), -1, packet);
+      size_t raw = second - 40 + 4, record = (24 + raw + 7) & ~(size_t)7;
+      uint8_t *extra = data + *actual;
+      memset(extra, 0, record); WPA_PUT_LE32(extra, raw);
+      memcpy(extra + 24, packet + 40, second - 40); *actual += record;
+      // First response moves to phase8; any second TX fails the phase guard.
+    }
+    if (fake.apCase == 17 && fake.apPhase == 4 && !fake.apM2Sent) {
+      fake.apM2Sent = true;
+      uint8_t probe[26] = {0x40};
+      memset(probe + 4, 255, 6); memcpy(probe + 10, station, 6); memset(probe + 16, 255, 6);
+      size_t raw = sizeof(probe) + 4, record = (24 + raw + 7) & ~(size_t)7;
+      uint8_t *extra = data + *actual;
+      memset(extra, 0, record); WPA_PUT_LE32(extra, raw);
+      memcpy(extra + 24, probe, sizeof(probe)); *actual += record;
+    }
+    if (fake.apPhase == 7 && fake.apCase == 8) {
+      stopWpa(&fake.apClient); fake.apClientLive = false;
+    }
+    if (fake.apPhase == 7 && fake.apCase == 9) {
+      uint8_t arp[36];
+      arpPacket(arp, 1, station, 0xc0a84d02, fake.apTarget.bssid, 0xc0a84d01);
+      size_t late = ccmpEncrypt(&fake.apClient, fake.apTarget.bssid, arp, sizeof(arp), -1, packet);
+      size_t raw = late - 40 + 4, record = (24 + raw + 7) & ~(size_t)7;
+      uint8_t *extra = data + *actual;
+      memset(extra, 0, record); WPA_PUT_LE32(extra, raw);
+      memcpy(extra + 24, packet + 40, late - 40); *actual += record;
+      fake.apPhase = 8; // Any response to RELEASE or subsequent ARP is an error.
+    }
+    if (fake.apPhase == 4 && fake.apClient.state == WPA_COMPLETED) {
+      fake.apClientComplete = true;
+      if (fake.apCase == 5) {
+        size_t goodbye = managementFrame(packet, &fake.apTarget, station, 0xc0);
+        uint8_t *extra = data + *actual;
+        memset(extra, 0, 56); WPA_PUT_LE32(extra, goodbye - 40 + 4);
+        memcpy(extra + 24, packet + 40, goodbye - 40); *actual += 56;
+      }
+      if (fake.apCase == 7) {
+        uint8_t arp[36];
+        arpPacket(arp, 1, station, 0xc0a84d02, fake.apTarget.bssid, 0xc0a84d01);
+        size_t early = ccmpEncrypt(&fake.apClient, fake.apTarget.bssid, arp, sizeof(arp), -1, packet);
+        size_t raw = early - 40 + 4, record = (24 + raw + 7) & ~(size_t)7;
+        uint8_t *extra = data + *actual;
+        memset(extra, 0, record); WPA_PUT_LE32(extra, raw);
+        memcpy(extra + 24, packet + 40, early - 40); *actual += record;
+        // Any response before DHCP would fail the phase5 DHCP decoder above.
+      }
+      if (fake.apCase == 5) { stopWpa(&fake.apClient); fake.apClientLive = false; }
+      else fake.apPhase = 5;
+    }
+    return 0;
+  }
+  if (fake.beaconCase) {
+    assert(!usb && endpoint == 0x05 && data && length > 40 && timeout == 1000);
+    assert(fake.registers[0x522] == 0xff && !(fake.registers[0x550] & 8));
+    assert((fake.registers[0x101] & 1) && (fake.registers[0x550] & 16));
+    assert(!(WPA_GET_LE32(fake.registers + 0x208) & 0x10000));
+    assert(WPA_GET_LE32(data) == ((unsigned)length - 40 | 40u << 16 | 1u << 26));
+    assert(WPA_GET_LE32(data + 4) == 16u << 8 && data[40] == 0x80);
+    for (unsigned i = 8; i < 40; i++)
+      if (i != 28 && i != 29 && i != 36) assert(data[i] == 0); // Only checksum and W9 TIM_EN/TIM_OFFSET may be nonzero.
+    assert((data[36] & 0x80) && (data[36] & 0x7f) >= 12);
+    uint16_t checksum = 0;
+    for (unsigned i = 0; i < 32; i += 2) checksum ^= WPA_GET_LE16(data + i);
+    assert(!checksum);
+    fake.tx++;
+    *actual = length - (fake.beaconCase == 2);
+    if (fake.beaconCase == 3) return LIBUSB_ERROR_NO_DEVICE;
+    if (fake.beaconCase == 4) interrupted = 1;
+    if (fake.beaconCase != 5) fake.registers[0x20a] |= 1;
+    return 0;
+  }
+  if (fake.joinCase) { // Open AP answers for authentication, then WMM/HT association.
+    assert(!usb && data && length > 0 && timeout);
+    if (endpoint == 0x09) {
+      const uint8_t subtypes[] = {0xb0, 0, 0xc0};
+      assert(fake.tx < 3 && data[40] == subtypes[fake.tx++]);
+      *actual = length; return 0;
+    }
+    assert(endpoint == 0x84 && (fake.tx == 1 || fake.tx == 2));
+    static const uint8_t elements[] = {
+      221,24,0,0x50,0xf2,2,1,1,0,0, 3,0xa4,0,0, 0x27,0xa4,0,0, 0x42,0x43,0x5e,0, 0x62,0x32,0x2f,0,
+      45,26,0,0,0,255, [54]=61,22, [77]=0};
+    uint8_t vht[] = {191,12,0x20,0,0,0,0xea,0xff,0,0,0xea,0xff,0,0, 192,5,1,fake.joinHt[1] < 149 ? 42 : 155,0,0xfc,0xff};
+    size_t size = fake.tx == 1 ? 34 : 30 + sizeof(elements) + (fake.joinVht ? sizeof(vht) : 0) + 4;
+    memset(data, 0, 24 + size); WPA_PUT_LE32(data, size);
+    uint8_t *frame = data + 24;
+    memcpy(frame + 4, (uint8_t[]){2,0,0,0,0,1, 2,0,0,0,0,2, 2,0,0,0,0,2}, 18);
+    if (fake.tx == 1) { frame[0] = 0xb0; frame[26] = 2; }
+    else {
+      frame[0] = 0x10; frame[28] = 1; memcpy(frame + 30, elements, sizeof(elements));
+      frame[58] = fake.joinHt[0]; memcpy(frame + 86, fake.joinHt + 1, 3);
+      if (fake.joinVht) memcpy(frame + 30 + sizeof(elements), vht, sizeof(vht));
+    }
+    *actual = 24 + (int)size; return 0;
+  }
+  if (fake.injectionCase) {
+    assert(!usb && data && length > 0 && timeout);
+    *actual = 0;
+    if (endpoint == 0x09) {
+      fake.tx++;
+      if (fake.injectionCase == 11) {
+        assert(length >= 50 && !(WPA_GET_LE32(data + 8) & (1u << 19)) && data[24] == 0);
+      } else {
+        assert(length == 70 && data[64] == 0xa5 && data[24] == fake.tx * 4);
+      }
+      fake.injectionToken = data[24];
+      *actual = length - (fake.injectionCase == 5);
+      return fake.injectionCase == 6 ? LIBUSB_ERROR_NO_DEVICE : 0;
+    }
+    assert(endpoint == 0x84 && timeout <= 100);
+    fake.rx++;
+    if (fake.injectionCase == 10) usleep(2100000); // Final read returned after its deadline.
+    if (fake.injectionCase == 7) { interrupted = 1; return 0; }
+    if (fake.injectionCase == 8) { *actual = length + 1; return 0; }
+    if (fake.injectionCase == 4) { usleep(timeout * 1000); return LIBUSB_ERROR_TIMEOUT; }
+    memset(data, 0, 40); WPA_PUT_LE32(data, fake.injectionCase == 3 ? 8 : 9);
+    WPA_PUT_LE32(data + 8, 0x10000000); data[24] = 3;
+    data[26] = fake.injectionCase == 2 || (fake.injectionCase == 9 && fake.tx == 2) ? 0x40 : 0;
+    data[32] = fake.rx & 1 ? (fake.injectionToken == 4 ? 8 : 4) : fake.injectionToken;
+    if (fake.injectionCase == 10) data[32] = fake.injectionToken;
+    *actual = 40;
+    return fake.injectionCase == 10 ? LIBUSB_ERROR_TIMEOUT : 0;
+  }
+  assert(!usb && fake.negotiating && data && length > 0 && timeout);
+  *actual = 0;
+  if (fake.established) {
+    if (endpoint == 0x08 && data[40] == 0xd0) { // Never answered here: data must stay unaggregated.
+      assert(fake.negotiating->ap->htFirmware && length == 73 && data[65] == 0 && ++fake.txAsked <= 3);
+      *actual = length; return 0;
+    }
+    if (endpoint == 0x08) {
+      fake.tx++;
+      assert(fake.negotiating->state == WPA_COMPLETED);
+      bool qos = fake.negotiating->ap->qosEnabled;
+      if (fake.negotiating->ap->htFirmware) {
+        assert(WPA_GET_LE32(data + 20) == 0x20 && !WPA_GET_LE32(data + 8) &&
+               !WPA_GET_LE32(data + 12));
+      }
+      if (fake.configured) {
+        bool arp = fake.localPeer && fake.tx == 5;
+        unsigned payloadLength = arp ? 36 : 65;
+        bool second = fake.general && !fake.localPeer && fake.tx == 6;
+        bool group = fake.general && !fake.localPeer && fake.tx == 7;
+        bool broadcast = fake.general && !fake.localPeer && fake.tx >= 8 && fake.tx <= 9;
+        assert(fake.paused && fake.resume && (broadcast || group || second || fake.tx == (fake.localPeer && !arp ? 6u : 5u)) &&
+               length == (int)(40 + (qos ? 26 : 24) + 16 + payloadLength));
+        uint8_t aad[24], nonce[13], tag[8], plain[65];
+        size_t a = ccmpHeader(data + 40, qos ? 26 : 24, fake.tx, aad, nonce);
+        memcpy(tag, data + length - 8, 8);
+        assert(a && ccm(false, fake.negotiating->keys[4], nonce, aad, a,
+          data + (qos ? 74 : 72), payloadLength, plain, tag) == 0);
+        if (arp) assert(WPA_GET_BE16(plain + 14) == 1 && WPA_GET_BE32(plain + 32) == 0x0a000003);
+        else {
+          assert(!memcmp(plain, broadcast ? fake.broadcast[fake.tx - 8] :
+            group ? fake.multicast : second ? fake.second : fake.expected, 65));
+          const uint8_t *destination = broadcast ? (uint8_t[]){255,255,255,255,255,255} :
+            group ? (uint8_t[]){1,0,0x5e,0,0,0xfb} :
+            (uint8_t[]){2,0,0,0,0,fake.localPeer ? 3 : 1};
+          assert(!memcmp(data + 56, destination, 6));
+        }
+      } else assert(fake.tx <= 4 && length == (qos ? 118 : 116));
+      *actual = length;
+      return 0;
+    }
+    assert(endpoint == 0x84); fake.rx++;
+    if (fake.configured) {
+      if (fake.paused) {
+        if (fake.general && !fake.localPeer && fake.tx == 9 && fake.returned < 6) {
+          uint8_t frame[4096];
+          bool group = fake.returned >= 2;
+          size_t size = wpaFixtureFrame(fake.negotiating, group ? 1 : 4, 2 + fake.returned,
+            fake.inbound[fake.returned], 65, frame);
+          if (group) {
+            uint8_t aad[24], nonce[13];
+            if (fake.returned == 2) memcpy(frame + 4, (uint8_t[]){1,0,0x5e,0,0,0xfb}, 6);
+            size_t a = ccmpHeader(frame, 24, 2 + fake.returned, aad, nonce);
+            assert(a && !ccm(true, fake.negotiating->keys[1], nonce, aad, a,
+              fake.inbound[fake.returned], 65, frame + 32, frame + 97));
+          }
+          assert(size && size + 24 <= (size_t)length);
+          memset(data, 0, 24); WPA_PUT_LE32(data, size);
+          memcpy(data + 24, frame, size); *actual = (int)size + 24;
+          fake.returned++; return 0;
+        }
+        if (fake.localPeer && fake.resume && fake.tx == 4) return LIBUSB_ERROR_TIMEOUT;
+        if (fake.localPeer && fake.resume && fake.tx == 5 && !fake.localReply) {
+          uint8_t arp[36], frame[4096], aad[24], nonce[13];
+          const uint8_t peer[6] = {2,0,0,0,0,3};
+          arpPacket(arp, 2, peer, 0x0a000003, fake.negotiating->own, 0x0a000002);
+          size_t size = wpaFixtureFrame(fake.negotiating, 4, 2, arp, sizeof(arp), frame);
+          memcpy(frame + 16, peer, 6);
+          size_t a = ccmpHeader(frame, 24, 2, aad, nonce);
+          assert(size && a && !ccm(true, fake.negotiating->keys[4], nonce, aad, a,
+                                  arp, sizeof(arp), frame + 32, frame + 68));
+          memset(data, 0, 24); WPA_PUT_LE32(data, size);
+          memcpy(data + 24, frame, size); *actual = (int)size + 24;
+          fake.localReply = true; return 0;
+        }
+        return LIBUSB_ERROR_NO_DEVICE;
+      }
+      uint8_t queued[61];
+      assert(fake.negotiating->state == WPA_4WAY_HANDSHAKE &&
+             fake.heartbeats == 1 && fake.tx == 4 &&
+             recv(fake.appFd, queued, sizeof(queued), MSG_PEEK | MSG_DONTWAIT) == sizeof(queued));
+      if (fake.tunnelCase == TUNNEL_CANCEL) { // The queued host packet must not spin a paused loop.
+        if (!fake.idlePasses++) fake.idleStart = monotonicMs();
+        if (fake.idlePasses <= 3) return LIBUSB_ERROR_TIMEOUT;
+        assert(monotonicMs() - fake.idleStart >= 250);
+      }
+      assert(WPA_GET_BE32(queued) == AF_INET && !memcmp(queued + 4, fake.expected + 8, 57));
+      fake.paused = true;
+      if (fake.tunnelCase == TUNNEL_EXPIRE) {
+        uint64_t now = monotonicMs();
+        assert(now != UINT64_MAX && now >= 120000);
+        fake.lease->start = now - 120000;
+        return LIBUSB_ERROR_TIMEOUT;
+      }
+      if (fake.tunnelCase == TUNNEL_CANCEL) {
+        interruptTest(SIGINT);
+        return LIBUSB_ERROR_TIMEOUT;
+      }
+      if (fake.tunnelCase == TUNNEL_TIMEOUT) {
+        wpaHandshakeTimeout(fake.negotiating, NULL);
+        return LIBUSB_ERROR_TIMEOUT;
+      }
+      if (!fake.resume) return LIBUSB_ERROR_NO_DEVICE;
+      wpaState(fake.negotiating, WPA_COMPLETED);
+      return LIBUSB_ERROR_TIMEOUT;
+    }
+    if (fake.tx == 4) {
+      uint8_t arp[36], frame[4096];
+      arpPacket(arp, 2, fake.negotiating->ap->bssid, 0x0a000001,
+                fake.negotiating->own, 0x0a000002);
+      size_t size = wpaFixtureFrame(fake.negotiating, 4, 1, arp, sizeof(arp), frame);
+      assert(size && length >= (int)(size + 24));
+      memset(data, 0, 24); WPA_PUT_LE32(data, size);
+      memcpy(data + 24, frame, size); *actual = (int)size + 24;
+      return 0;
+    }
+    usleep(10000); // Bounded fake RX wait while real probe-spacing time advances.
+    return LIBUSB_ERROR_TIMEOUT;
+  }
+  if (endpoint == 0x84) {
+    fake.rx++;
+    if (fake.resume) {
+      wpaState(fake.negotiating, WPA_COMPLETED);
+      return LIBUSB_ERROR_TIMEOUT;
+    }
+  } else {
+    assert(endpoint == 0x08);
+    fake.tx++;
+  }
+  return LIBUSB_ERROR_NO_DEVICE; // End after the observed RX or resumed TX.
+}
+
+// Async reads drive the synchronous fake in lockstep: one attempt per event call.
+// fake.ring instead scripts them: each event call runs the steps up to a space.
+int LIBUSB_CALL libusb_submit_transfer(struct libusb_transfer *t) {
+  assert(t->endpoint == 0x84 && !t->timeout && flyingCount < COUNT(flying));
+  if (++fake.submits == fake.submitFailAt || fake.unplugged) return LIBUSB_ERROR_OTHER;
+  flying[flyingCount++] = t; return 0;
+}
+int LIBUSB_CALL libusb_cancel_transfer(struct libusb_transfer *t) {
+  for (unsigned i = 0; i < flyingCount; i++) if (flying[i] == t) { asyncCancels++; return 0; }
+  return LIBUSB_ERROR_NOT_FOUND;
+}
+static void finishRead(enum libusb_transfer_status status, int actual) {
+  assert(flyingCount);
+  struct libusb_transfer *t = flying[0];
+  memmove(flying, flying + 1, --flyingCount * sizeof(*flying));
+  t->status = status; t->actual_length = actual; t->callback(t);
+}
+static void abortPipe(void) { // Darwin aborts every read, also on removal.
+  asyncCancels = 0;
+  while (flyingCount) finishRead(LIBUSB_TRANSFER_CANCELLED, 0);
+}
+static void ringFinish(char step) {
+  if (step == 'U') { fake.unplugged = true; abortPipe(); return; }
+  if (step == 'I') { interrupted = 1; return; }
+  if (step == 'D') { // One management frame with a serial number.
+    uint8_t *data = flying[0]->buffer;
+    memset(data, 0, 56); WPA_PUT_LE32(data, 30); data[12] = 4; data[24] = 0x80;
+    WPA_PUT_LE32(data + 48, fake.ringSerial++);
+  }
+  finishRead(step == 'D' ? LIBUSB_TRANSFER_COMPLETED : step == 'C' ? LIBUSB_TRANSFER_CANCELLED :
+             LIBUSB_TRANSFER_ERROR, step == 'D' ? 56 : 0);
+}
+int LIBUSB_CALL libusb_handle_events_timeout_completed(libusb_context *ctx, struct timeval *tv, int *completed) {
+  assert(!ctx && !completed);
+  if (fake.cancelStuck) { usleep((useconds_t)tv->tv_usec); return 0; }
+  if (asyncCancels) { abortPipe(); return 0; }
+  assert(!tv->tv_sec && !tv->tv_usec);
+  if (fake.ring) {
+    while (*fake.ring) { char step = *fake.ring++; if (step == ' ') break; ringFinish(step); }
+    return 0;
+  }
+  assert(flyingCount);
+  struct libusb_transfer *t = flying[0]; int actual = 0;
+  int result = libusb_bulk_transfer(t->dev_handle, t->endpoint, t->buffer, t->length, &actual, 100);
+  if (result == LIBUSB_ERROR_NO_DEVICE) { fake.unplugged = true; abortPipe(); }
+  else if (result != LIBUSB_ERROR_TIMEOUT || actual)
+    finishRead(result ? LIBUSB_TRANSFER_ERROR : LIBUSB_TRANSFER_COMPLETED, actual);
+  return 0;
+}
+const struct libusb_pollfd **LIBUSB_CALL libusb_get_pollfds(libusb_context *ctx) {
+  assert(!ctx);
+  static int ready[2] = {-1,-1};
+  static struct libusb_pollfd watched[2]; static const struct libusb_pollfd *fds[3];
+  if (ready[0] < 0) assert(!pipe(ready) && write(ready[1], "", 1) == 1 && !pipe(quietEvents) && !pipe(benchEvents));
+  bool quiet = fake.established || fake.ring; // Otherwise lockstep: always readable.
+  watched[0] = (struct libusb_pollfd){.fd=fake.benchSocket ? benchEvents[0] : quiet ? quietEvents[0] : ready[0], .events=POLLIN};
+  watched[1] = (struct libusb_pollfd){.fd=fake.benchSocket, .events=POLLIN};
+  fds[0] = &watched[0]; fds[1] = fake.benchSocket > 0 ? &watched[1] : NULL;
+  return fds;
+}
+void LIBUSB_CALL libusb_free_pollfds(const struct libusb_pollfd **fds) { (void)fds; }
+
+ssize_t LIBUSB_CALL libusb_get_device_list(libusb_context *ctx, libusb_device ***out) {
+  assert(!ctx && !fake.listLive);
+  fake.lists++;
+  if (fake.listDelay) usleep(fake.listDelay);
+  if (fake.listError) return fake.listError;
+  *out = list; fake.listLive = true;
+  if (fake.cancel) interrupted = 1;
+  if (fake.absent) { fake.absent--; return 0; }
+  return fake.count;
+}
+
+void LIBUSB_CALL libusb_free_device_list(libusb_device **devices, int unref) {
+  assert(devices == list && unref == 1 && fake.listLive);
+  fake.frees++; fake.listLive = false;
+}
+
+int LIBUSB_CALL libusb_get_device_descriptor(libusb_device *device,
+                                            struct libusb_device_descriptor *out) {
+  assert(fake.listLive);
+  if (fake.descriptorError) return fake.descriptorError;
+  *out = (struct libusb_device_descriptor){
+    .idVendor=(fake.targets & (1u << device->index)) ? 0x2357 : 1, .idProduct=0x0120};
+  return 0;
+}
+
+int LIBUSB_CALL libusb_open(libusb_device *device, libusb_device_handle **out) {
+  assert(fake.listLive && !handle.live && (fake.targets & (1u << device->index)));
+  fake.opens++;
+  if (fake.openError) return fake.openError;
+  handle = (struct libusb_device_handle){.live=true}; *out = &handle;
+  return 0;
+}
+
+int LIBUSB_CALL libusb_claim_interface(libusb_device_handle *usb, int number) {
+  assert(usb == &handle && handle.live && !handle.claimed && number == 0);
+  fake.claims++;
+  if (fake.claimGone) { fake.claimGone--; return LIBUSB_ERROR_NO_DEVICE; }
+  if (fake.claimError) return fake.claimError;
+  handle.claimed = true;
+  return 0;
+}
+
+int LIBUSB_CALL libusb_release_interface(libusb_device_handle *usb, int number) {
+  assert(usb == &handle && handle.live && handle.claimed && number == 0);
+  handle.claimed = false;
+  return 0;
+}
+
+void LIBUSB_CALL libusb_close(libusb_device_handle *usb) {
+  assert(usb == &handle && handle.live && !handle.claimed);
+  handle.live = false; fake.closes++;
+}
+
+int LIBUSB_CALL libusb_control_transfer(libusb_device_handle *usb, uint8_t type,
+  uint8_t request, uint16_t value, uint16_t index, unsigned char *data,
+  uint16_t length, unsigned int timeout) {
+  if (fake.apCase && value == 0x522 && !(type & LIBUSB_ENDPOINT_IN) && data[0] == 0xff)
+    assert(!flyingCount); // Reads stop before beacon and queue teardown.
+  if (fake.unplugged && !(fake.lastAnswers && fake.lastAnswers--))
+    return fake.unplugError ? fake.unplugError : LIBUSB_ERROR_OTHER;
+  if (fake.registerIo) {
+    assert(!usb && length <= 4 && value + length <= sizeof(fake.registers));
+    fake.controls++;
+    if (fake.controlFailAt && fake.controls == fake.controlFailAt) return LIBUSB_ERROR_IO;
+    if (value == 0x608 && fake.controls == fake.filterFailAt) return LIBUSB_ERROR_IO;
+    if (type & LIBUSB_ENDPOINT_IN) {
+      if (value == 0xd04 || value == 0xd08) {
+        WPA_PUT_LE32(data, fake.rfRegisters[fake.registers[0x8b0]]);
+      } else if (value == 0xd00) {
+        fake.iqReads++;
+        if (fake.iqReadError && fake.iqReads == 1) return fake.iqReadError;
+        assert((fake.rfRegisters[0x18] & 0xc00) == (fake.iqWidth == 80 ? 0 : fake.iqWidth == 40 ? 0x400u : 0xc00u));
+        uint32_t selector = WPA_GET_LE32(fake.registers + 0xcb8);
+        bool receive = WPA_GET_LE32(fake.registers + 0xc88) == 0x02140119;
+        bool failed = selector == 0 && fake.iqFailures[receive] && fake.iqFailures[receive]--;
+        if (fake.iqWidth == 80 && !receive) { // VDF: tone bit 28 set, then clear, then the phase step between them.
+          uint32_t tone = WPA_GET_LE32(fake.registers + 0xc80), phase = WPA_GET_LE32(fake.registers + 0xce8);
+          static const uint32_t tones[] = {0x18008c38, 0x08008c38, 0x18008c20};
+          unsigned shot = (fake.iqReads - 1) % 12 / 3; // Three shots of three reads, then one receive shot.
+          assert(shot < 3 && tone == tones[shot] && WPA_GET_LE32(fake.registers + 0xc84) == (tone ^ 0x20000000) &&
+                 (shot < 2 ? !(phase & 0x80000000) : phase == 0x80660000));
+          if (selector == 0x04000000) { WPA_PUT_LE32(data, shot == 1 ? 10u << 16 : 0); return length; }
+        }
+        if (failed) fake.iqReads--; // The retry repeats this shot.
+        WPA_PUT_LE32(data, failed ? (receive ? 0xc00 : 0x1400) : selector == 0 ? 0x400 :
+          selector == 0x02000000 ? 512u << 16 : selector == 0x06000000 ? 511u << 16 :
+          selector == 0x08000000 ? 0x7fbu << 16 : 0); // RX=(511,-5), tests signed packing.
+      } else memcpy(data, fake.registers + value, length);
+      if (value == 0x608 && fake.filterMismatch) data[0] ^= 4;
+    } else {
+      if (value == 0xc90 && !(WPA_GET_LE32(fake.registers + 0x82c) & 0x80000000)) {
+        uint32_t wire = WPA_GET_LE32(data);
+        fake.rfRegisters[(wire >> 20) & 255] = wire & 0xfffff;
+        if (((wire >> 20) & 255) == 0x18 && fake.iqRestoreMismatch &&
+            (fake.iqReads == (fake.iqWidth == 80 ? 36 : 18) || (fake.iqReadError && fake.iqReads)))
+          fake.rfRegisters[0x18] ^= 1; // Write succeeded but restore did not stick.
+      }
+      memcpy(fake.registers + value, data, length);
+      if (fake.joinCase && value >= 0x1d0 && value < 0x1e0) // Rate task clock on, beacon queue paused.
+        assert((fake.registers[0x550] & 8) && (fake.registers[0x522] & 0x40));
+      if ((fake.beaconCase || fake.apCase) && value == 0x208) fake.registers[0x20a] &= ~1u;
+      // Accepted restore writes may still fail to stick on real hardware.
+      if (fake.tx && ((fake.beaconCase == 11 && value == 0x550 && data[0] == 2) ||
+                      (fake.beaconCase == 12 && value == 0x101 && data[0] == 0xa0)))
+        fake.registers[value] ^= 1;
+      if (value == 0xc10 && fake.iqRxWriteMismatch && fake.iqReads >= (fake.iqWidth == 80 ? 36 : 18))
+        fake.registers[0xc10] ^= 1; // Accepted write, corrupted coefficient.
+    }
+    return length;
+  }
+  if (fake.rssiCommand) {
+    assert(!usb);
+    unsigned step = ++fake.controls;
+    assert(step <= 4);
+    if (step == fake.rssiFailAt) return LIBUSB_ERROR_IO;
+    if (step == 1 || step == 4) {
+      assert((type & LIBUSB_ENDPOINT_IN) && value == 0x1cc && length == 1);
+      data[0] = 0;
+    } else {
+      assert(!(type & LIBUSB_ENDPOINT_IN) && length == 4);
+      assert(value == (step == 2 ? 0x1f8 : 0x1d8));
+      assert(WPA_GET_LE32(data) == (step == 2 ? 0 : 0x28000042));
+    }
+    return length;
+  }
+  if (fake.negotiating) {
+    assert(!usb && value == 0x680 && length == 2);
+    if (type & LIBUSB_ENDPOINT_IN) memset(data, 0, length);
+    fake.controls++;
+    return length;
+  }
+  assert(usb == &handle && handle.live);
+  (void)type; (void)request; (void)value; (void)index; (void)data; (void)length; (void)timeout;
+  // Disconnected at first cleanup step, different error at the next step.
+  return ++fake.controls == 2 ? LIBUSB_ERROR_IO : LIBUSB_ERROR_NO_DEVICE;
+}
+
+static void reset(void) {
+  assert(!handle.live && !fake.listLive && !flyingCount);
+  memset(&fake, 0, sizeof(fake));
+  fake.count = fake.targets = 1;
+  largestPollTimeout = 0;
+  interrupted = 0; removed = false;
+  memset(&injection, 0, sizeof(injection));
+}
+
+static void finish(libusb_device_handle **usb) {
+  assert(*usb == &handle && !fake.listLive);
+  assert(libusb_release_interface(*usb, 0) == 0);
+  libusb_close(*usb); *usb = NULL;
+}
+
+static unsigned ringSerial(const uint8_t *data, int received) {
+  assert(received == 56);
+  return WPA_GET_LE32(data + 48);
+}
+
+static void ringReset(const char *script) {
+  reset(); fake.registerIo = true; fake.ring = script;
+}
+
+static void testRing(void) {
+  uint8_t *data = NULL; int received, host[2];
+  assert(!pipe(host));
+  // Several slots complete together: order survives two trips around the ring.
+  ringReset("");
+  assert(!rxStart(NULL) && flyingCount == RX_SLOTS && !rxPending());
+  for (unsigned i = 0; i < 35; i++) {
+    unsigned submits = fake.submits;
+    fake.ring = i == 0 ? "DDD" : i == 3 || i == 19 ? "DDDDDDDDDDDDDDDD" : "";
+    assert(!rxRead(NULL, &data, &received, -1, -1, 100) && ringSerial(data, received) == i);
+    assert(fake.submits == submits + (i > 0)); // The returned slot is still ours.
+    if (i < 3) assert(rxPending() == (i < 2));
+  }
+  // An event handled inside another libusb call is returned without a wait.
+  fake.ring = "D";
+  struct timeval none = {0};
+  assert(!libusb_handle_events_timeout_completed(NULL, &none, NULL) && rxPending());
+  unsigned polls = fake.ringPolls;
+  assert(!rxRead(NULL, &data, &received, -1, -1, 100) && ringSerial(data, received) == 35 && fake.ringPolls == polls);
+  // Idle: a waiting host packet ends the wait, an unwatched one does not.
+  assert(write(host[1], "", 1) == 1);
+  for (unsigned watched = 0; watched < 3; watched++) {
+    uint64_t start = monotonicMs();
+    assert(rxRead(NULL, &data, &received, watched == 1 ? host[0] : -1, watched == 2 ? host[0] : -1, 100) ==
+           LIBUSB_ERROR_TIMEOUT && !received);
+    uint64_t elapsed = monotonicMs() - start;
+    assert(watched ? elapsed < 90 : elapsed >= 95);
+  }
+  assert(!rxStop() && !flyingCount && !rxStop()); // Repeated stop is harmless.
+  for (unsigned i = 0; i < RX_SLOTS; i++) assert(!rxRing[i].transfer && !rxRing[i].data[48]);
+  close(host[0]); close(host[1]);
+  puts("PASS: USB receive ring keeps order across batches, wakes for host packets and otherwise sleeps");
+
+  removalGraceMs = 0; // Most cases below keep the adapter attached; do not wait each time.
+  // Darwin reports removal as CANCELLED or ERROR: only a dead control pipe means unplug.
+  const char *failures[] = {"D C", "D E", "D U", "DU"};
+  for (unsigned i = 0; i < COUNT(failures); i++) {
+    ringReset(failures[i]);
+    assert(!rxStart(NULL) && !rxRead(NULL, &data, &received, -1, -1, 100));
+    int expected = i < 2 ? LIBUSB_ERROR_IO : LIBUSB_ERROR_NO_DEVICE;
+    assert(rxRead(NULL, &data, &received, -1, -1, 100) == expected);
+    assert(afterCleanup(expected, rxStop()) == expected && !flyingCount);
+  }
+  ringReset("D"); fake.submitFailAt = RX_SLOTS + 1; // Resubmission fails, adapter still present.
+  assert(!rxStart(NULL) && !rxRead(NULL, &data, &received, -1, -1, 100));
+  assert(rxRead(NULL, &data, &received, -1, -1, 100) == LIBUSB_ERROR_OTHER && !rxStop() && !flyingCount);
+  for (unsigned at = 1; at <= RX_SLOTS; at++) {
+    ringReset(""); fake.submitFailAt = at;
+    assert(rxStart(NULL) == LIBUSB_ERROR_OTHER && fake.submits == at && !flyingCount && !rxRing[0].transfer);
+  }
+  ringReset(""); fake.unplugged = true;
+  assert(rxStart(NULL) == LIBUSB_ERROR_NO_DEVICE && !flyingCount);
+  removalGraceMs = 100; // Seen on macOS: reads are cancelled while the control pipe still answers.
+  ringReset("U"); fake.lastAnswers = 2;
+  assert(!rxStart(NULL) && rxRead(NULL, &data, &received, -1, -1, 100) == LIBUSB_ERROR_NO_DEVICE);
+  assert(afterCleanup(LIBUSB_ERROR_NO_DEVICE, rxStop()) == LIBUSB_ERROR_NO_DEVICE && !fake.lastAnswers);
+  removalGraceMs = 0;
+  puts("PASS: USB receive ring unplug mapping, failed resubmission and every partial start");
+
+  // Unplug while idle, during an OUT frame or during its zero-length packet: teardown fails
+  // with other codes, but the session must still wait for the adapter. A hung one must not.
+  const int codes[] = {LIBUSB_ERROR_OTHER, LIBUSB_ERROR_IO, LIBUSB_ERROR_NO_DEVICE,
+                       LIBUSB_ERROR_TIMEOUT, LIBUSB_ERROR_PIPE};
+  uint8_t frame[512] = {0};
+  for (unsigned failAt = 0; failAt < 3; failAt++) {
+    for (unsigned i = 0; i < COUNT(codes); i++) {
+      bool hung = i >= 3;
+      ringReset("U"); fake.unplugError = codes[i]; fake.outError = LIBUSB_ERROR_IO; fake.outFailAt = failAt;
+      assert(!rxStart(NULL));
+      int result = failAt ? transmitFrame(NULL, 0x08, frame, sizeof(frame)) :
+        rxRead(NULL, &data, &received, -1, -1, 100);
+      assert(result == (hung ? LIBUSB_ERROR_IO : LIBUSB_ERROR_NO_DEVICE) && fake.tx == failAt);
+      result = afterCleanup(result, rxStop());
+      if (!hung) result = afterCleanup(result, transmitFrame(NULL, 0x08, frame, 64)); // RELEASE, deauth.
+      result = afterCleanup(result, writeReg(NULL, 0x522, 1, 0xff));
+      result = afterCleanup(result, powerOff(NULL));
+      assert(result == (hung ? SESSION_CLEANUP_FAILED : LIBUSB_ERROR_NO_DEVICE));
+      assert(reconnectAgain(result, false, 1, 0, false, true, true) == !hung);
+    }
+    // Same failure with the adapter still answering: the original code survives.
+    for (unsigned i = 0; failAt && i < 2; i++) {
+      ringReset(""); fake.outError = i ? LIBUSB_ERROR_TIMEOUT : LIBUSB_ERROR_IO; fake.outFailAt = failAt;
+      assert(transmitFrame(NULL, 0x08, frame, sizeof(frame)) == fake.outError && fake.controls == 1);
+      fake.controlFailAt = 2;
+      assert(writeReg(NULL, 0x522, 1, 0xff) == LIBUSB_ERROR_IO);
+    }
+  }
+  // An answer or a reopened adapter ends the removal: later errors are real again.
+  libusb_device_handle *usb = NULL;
+  for (unsigned reopen = 0; reopen < 2; reopen++) {
+    ringReset("");
+    assert(rxFailure(NULL, LIBUSB_ERROR_NO_DEVICE) == LIBUSB_ERROR_NO_DEVICE);
+    if (reopen) { assert(!openAdapter(NULL, &usb)); finish(&usb); }
+    else assert(!writeReg(NULL, 0x522, 1, 0xff));
+    fake.controlFailAt = fake.controls + 1;
+    assert(writeReg(NULL, 0x522, 1, 0xff) == LIBUSB_ERROR_IO);
+  }
+  puts("PASS: unplug while idle or during bulk OUT stays a removal through teardown; a hung adapter fails closed");
+
+  // Reads the OS never returns: bounded stop, no reuse, no reconnect; a late return is harmless.
+  for (unsigned partial = 0; partial < 2; partial++) {
+    ringReset(""); fake.cancelStuck = true; fake.submitFailAt = partial ? 5 : 0;
+    uint64_t start = monotonicMs();
+    int result = rxStart(NULL);
+    if (!partial) result = afterCleanup(LIBUSB_ERROR_NO_DEVICE, rxStop());
+    assert(result == SESSION_CLEANUP_FAILED && monotonicMs() - start < 2000);
+    assert(!reconnectAgain(result, true, 1, 0, false, true, true));
+    assert(flyingCount == (partial ? 4 : RX_SLOTS) && rxStart(NULL) == LIBUSB_ERROR_BUSY);
+    fake.cancelStuck = false;
+    assert(!rxStop() && !flyingCount);
+  }
+  puts("PASS: USB receive ring stop is bounded and fails closed when cancellation never completes");
+
+  char directory[] = "/tmp/t2u-ring.XXXXXX", path[64];
+  assert(mkdtemp(directory)); snprintf(path, sizeof(path), "%s/capture", directory);
+  for (unsigned canceled = 0; canceled < 2; canceled++) {
+    ringReset(canceled ? "DD I" : "D U");
+    fake.registers[0x41a] = 0x30; fake.registers[0x100] = 0x80;
+    struct Monitor m = {.channel=36, .width=20, .seconds=5};
+    assert(capturePlan(36, 20, &m.center, &m.subchannel) && !captureOpen(&m, path, "type mgt"));
+    assert(monitorRadio(NULL, (uint8_t[512]){0}, &m) ==
+           (canceled ? LIBUSB_ERROR_INTERRUPTED : LIBUSB_ERROR_NO_DEVICE));
+    assert(WPA_GET_LE16(fake.registers + 0x280) == 0x2005); // USB receive aggregation.
+    assert(m.saved == (canceled ? 2 : 1) && !flyingCount && !captureClose(&m) && !unlink(path));
+  }
+  assert(!rmdir(directory));
+  reset();
+  puts("PASS: actual monitor loop with the USB receive ring ends cleanly on unplug and cancellation");
+}
+
+int main(int argc, char **argv) {
+  bool apOnly = argc == 2 && !strcmp(argv[1], "--ap-only");
+  assert(argc == 1 || apOnly);
+  libusb_device_handle *usb = NULL;
+  if (!apOnly) testRing();
+  for (unsigned scenario = 1; scenario <= 19; scenario++) {
+    reset(); fake.apCase = scenario; fake.registerIo = true; fake.iqWidth = 20;
+    apLocalMode = scenario == 13 || scenario == 14 || scenario == 18;
+    apShareMode = scenario == 15 || scenario == 19;
+    int control[2] = {-1,-1}, packets[2] = {-1,-1};
+    if (apShareMode) {
+      assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, control));
+      assert(!socketpair(AF_UNIX, SOCK_DGRAM, 0, packets));
+      apShare.control = control[0]; apNativeControl = control[1];
+      apShare.fd = -1; apPassedSocket = packets[0]; apNativePeer = packets[1];
+      apShare.outbound = apShare.inbound = 0;
+    }
+    fake.registers[0x522] = 0xff;
+    uint8_t efuse[512] = {0}, pmk[32]; memset(pmk, 0x11, sizeof(pmk));
+    efuse[0x10] = efuse[0x16] = 32;
+    efuse[0x107] = 2; efuse[0x10c] = 1;
+    const int expected[] = {0,0,LIBUSB_ERROR_NO_DEVICE,LIBUSB_ERROR_INTERRUPTED,
+      LIBUSB_ERROR_IO,SESSION_LINK_LOST,LIBUSB_ERROR_IO,0,LIBUSB_ERROR_IO,
+      LIBUSB_ERROR_NO_DEVICE,LIBUSB_ERROR_IO,0,SESSION_LINK_LOST,LIBUSB_ERROR_INTERRUPTED,
+      LIBUSB_ERROR_INTERRUPTED,LIBUSB_ERROR_INTERRUPTED,0,0,LIBUSB_ERROR_INTERRUPTED,
+      LIBUSB_ERROR_INTERRUPTED};
+    assert(apRadioTest(NULL, efuse, "test", 1, pmk) == expected[scenario]);
+    assert(WPA_GET_LE16(fake.registers + 0x42a) == 0x3030); // Retries must reach the low rates.
+    assert(!fake.apClientLive && fake.apClientComplete == (scenario == 1 || scenario >= 5));
+    if (scenario == 1 || scenario == 7 || scenario == 11 || scenario == 16 || scenario == 17)
+      assert(fake.apPhase == 8);
+    if (scenario == 16) assert(fake.apRound == 1);
+    if (scenario == 17) assert(fake.apM3Flushed);
+    if (scenario == 13) assert(fake.apPhase == 9); // Two protected replies, then cancellation.
+    if (scenario == 14 || scenario == 18) assert(fake.apRound == 1 && fake.apPhase == 8);
+    if (scenario == 15 || scenario == 19) {
+      assert(apShare.outbound == 1 && apShare.inbound == 1 && fake.apPhase == 6);
+      if (scenario == 15) assert(fake.apRound == 1);
+      uint8_t stale[1514];
+      assert(recv(apNativePeer, stale, sizeof(stale), MSG_DONTWAIT) == -1 && errno == EAGAIN);
+      close(control[0]); close(control[1]); close(packets[0]); close(packets[1]);
+      close(apShare.fd); apShare.requested = false;
+      apShare.control = apShare.fd = apNativePeer = -1;
+    }
+    if (!fake.unplugged)
+      assert(fake.registers[0x522] == 0xff && !(fake.registers[0x550] & 8) &&
+             !(fake.registers[0x422] & 0x40));
+  }
+  reset();
+  apLocalMode = false;
+  apShareMode = false;
+  puts("PASS: actual AP radio loop with simulated station WPA, disconnect, cancellation and short TX cleanup");
+  if (apOnly) return 0;
+  assert(eloop_init() == 0);
+  unsigned beaconControls = 0;
+  for (unsigned scenario = 1; scenario <= 12; scenario++) {
+    unsigned failures = scenario == 6 ? beaconControls : 1;
+    for (unsigned failure = 1; failure <= failures; failure++) {
+      reset(); fake.registerIo = true; fake.beaconCase = scenario;
+      fake.registers[0x522] = scenario == 7 ? 0 : 0xff;
+      fake.registers[0x101] = 0xa0;
+      fake.registers[0x550] = scenario == 8 ? 8 : 2;
+      fake.registers[0x20a] = 1; // Stale BCN_VALID must be cleared before upload.
+      fake.controlFailAt = scenario == 6 ? failure : 0;
+      monitorOnly = scenario == 9;
+      interrupted = scenario == 10;
+      struct Beacon ap = {.bssid={2,0,0,0,0,2}, .channel=1, .capability=1,
+        .privacy=true, .rates={2}, .rateCount=1, .ssid="test", .ssidLength=4,
+        .rsnLength=22};
+      const uint8_t rsn[22] = {48,20,1,0,0,15,172,4,1,0,0,15,172,4,1,0,0,15,172,2,0,0};
+      memcpy(ap.rsn, rsn, sizeof(rsn));
+      int result = beaconUpload(NULL, &ap);
+      if (scenario == 1) { assert(!result && fake.tx == 1); beaconControls = fake.controls; }
+      else assert(result < 0);
+      if (scenario >= 7 && scenario <= 10) assert(!fake.tx);
+      // Only failure of that restore write may leave its register changed.
+      if (scenario != 12 && !(scenario == 6 && failure == beaconControls - 2))
+        assert(fake.registers[0x101] == 0xa0);
+      if (scenario != 11 && !(scenario == 6 && failure == beaconControls - 3))
+        assert(fake.registers[0x550] == (scenario == 8 ? 8 : 2));
+      if (scenario == 11 || scenario == 12)
+        assert(result == SESSION_CLEANUP_FAILED && fake.tx == 1);
+      assert(fake.registers[0x522] == (scenario == 7 ? 0 : 0xff));
+      monitorOnly = false;
+    }
+  }
+  reset();
+  puts("PASS: reserved beacon upload descriptor, guards, stale status, USB failures and register cleanup");
+  unsigned scheduleControls = 0;
+  for (unsigned failure = 0; !failure || failure <= scheduleControls; failure++) {
+    reset(); fake.registerIo = true; fake.controlFailAt = failure;
+    struct Beacon ap = {.bssid={2,0,0,0,0,2}, .channel=1, .capability=1,
+      .privacy=true, .rates={2}, .rateCount=1, .ssid="test", .ssidLength=4,
+      .rsnLength=22};
+    const uint8_t rsn[22] = {48,20,1,0,0,15,172,4,1,0,0,15,172,4,1,0,0,15,172,2,0,0};
+    memcpy(ap.rsn, rsn, sizeof(rsn));
+    fake.registers[0x522] = 0xff; fake.registers[0x102] = 3;
+    fake.registers[0x20a] = 1;
+    memcpy(fake.registers + 0x610, ap.bssid, 6);
+    if (!failure) {
+      const uint16_t guards[] = {0x522, 0x550, 0x102, 0x20a, 0x610};
+      const uint8_t bad[] = {0, 8, 0, 0, 4};
+      for (unsigned i = 0; i < COUNT(guards); i++) {
+        uint8_t saved = fake.registers[guards[i]];
+        fake.registers[guards[i]] = bad[i];
+        assert(beaconStart(NULL, &ap) == LIBUSB_ERROR_ACCESS);
+        fake.registers[guards[i]] = saved;
+      }
+      monitorOnly = true;
+      assert(beaconStart(NULL, &ap) == LIBUSB_ERROR_ACCESS);
+      monitorOnly = false; interrupted = 1;
+      assert(beaconStart(NULL, &ap) == LIBUSB_ERROR_INTERRUPTED);
+      interrupted = 0; fake.controls = 0;
+    }
+    int result = beaconStart(NULL, &ap);
+    if (!failure) {
+      assert(!result); scheduleControls = fake.controls;
+      assert(fake.registers[0x522] == 0xdf && (fake.registers[0x550] & 0x1e) == 0x1e);
+      assert((fake.registers[0x422] & 0x40) && (fake.registers[0x542] & 1));
+      assert(WPA_GET_LE16(fake.registers + 0x554) == 100);
+      assert(fake.registers[0x558] == 5 && fake.registers[0x559] == 2);
+      assert(beaconStop(NULL) == 0);
+    } else assert(result < 0);
+    assert(fake.registers[0x522] == 0xff && !(fake.registers[0x550] & 8) &&
+           !(fake.registers[0x422] & 0x40));
+  }
+  reset();
+  for (unsigned failure = 1; failure <= 8; failure++) {
+    reset(); fake.registerIo = true; fake.controlFailAt = failure;
+    fake.registers[0x522] = 0xdf; fake.registers[0x550] = 0x1e;
+    fake.registers[0x422] = 0x40;
+    assert(beaconStop(NULL) == SESSION_CLEANUP_FAILED);
+    // A failed RMW read skips only its dependent write, never later cleanup.
+    assert(fake.controls == (failure == 2 || failure == 4 ? 7 : 8));
+    assert(fake.registers[0x522] == (failure == 1 ? 0xdf : 0xff));
+    assert((fake.registers[0x550] & 8) == (failure == 2 || failure == 3 ? 8 : 0));
+    assert((fake.registers[0x422] & 0x40) == (failure == 4 || failure == 5 ? 0x40 : 0));
+  }
+  reset();
+  puts("PASS: staged beacon scheduler timing, guards, start failure sweep and explicit stop failure sweep");
+  for (unsigned scenario = 1; scenario <= 10; scenario++) {
+    if (scenario == 9) continue; // Multi-frame failure is exercised below.
+    reset(); fake.injectionCase = scenario;
+    uint8_t frame[30] = {0xd0}, own[6] = {2,0,0,0,0,1}, peer[6] = {2,0,0,0,0,2};
+    memcpy(frame + 4, peer, 6); memcpy(frame + 10, own, 6); frame[24] = 0xa5;
+    const int expected[] = {0,0,LIBUSB_ERROR_IO,LIBUSB_ERROR_IO,LIBUSB_ERROR_TIMEOUT,
+      LIBUSB_ERROR_IO,LIBUSB_ERROR_NO_DEVICE,LIBUSB_ERROR_INTERRUPTED,LIBUSB_ERROR_IO,0,0};
+    assert(injectionExchange(NULL, frame, sizeof(frame), 1, 20, 0, 4) == expected[scenario]);
+    assert(fake.tx == 1);
+    if (scenario == 1) assert(fake.rx == 2);
+    if (scenario == 5 || scenario == 6) assert(!fake.rx);
+  }
+  // No-ACK raw TX (broadcast/control/arbitrary addresses) sends without waiting for RX report.
+  reset(); fake.injectionCase = 11;
+  {
+    uint8_t bcast[24] = {0x80}; memset(bcast + 4, 0xff, 6);
+    assert(injectionExchange(NULL, bcast, sizeof(bcast), 36, 20, 4, 0) == 0 && fake.tx == 1 && !fake.rx);
+    uint8_t ctrl[10] = {0xd4}; memset(ctrl + 4, 0x22, 6);
+    assert(injectionExchange(NULL, ctrl, sizeof(ctrl), 36, 20, 4, 0) == 0 && fake.tx == 2 && !fake.rx);
+  }
+  reset();
+  puts("PASS: raw injection exchange ACK correlation, no-ACK/broadcast/control, malformed/late reports, USB errors and cancellation");
+  unsigned injectionControls = 0;
+  for (unsigned scenario = 0; scenario < 4; scenario++) {
+    unsigned failures = scenario == 2 ? injectionControls : 1;
+    for (unsigned failure = 1; failure <= failures; failure++) {
+      reset(); fake.registerIo = true; fake.injectionCase = scenario == 1 ? 2 : 1;
+      if (scenario == 3) fake.injectionCase = 9;
+      fake.registers[0x522] = 0xff;
+      fake.controlFailAt = scenario == 2 ? failure : 0;
+      struct Beacon ap = {.bssid={2,0,0,0,0,2}, .channel=1, .capability=1,
+        .privacy=true, .rates={2}, .rateCount=1, .rsnLength=22};
+      const uint8_t rsn[22] = {48,20,1,0,0,15,172,4,1,0,0,15,172,4,1,0,0,15,172,2,0,0};
+      memcpy(ap.rsn, rsn, sizeof(rsn));
+      uint8_t efuse[512] = {0}; efuse[0x10] = efuse[0x16] = 32;
+      efuse[0x107] = 2; efuse[0x10c] = 1;
+      injection.length = 30; injection.count = scenario == 0 || scenario == 3 ? 3 : 1;
+      injection.width = 20; injection.intervalMs = 0; injection.rate = 0;
+      injection.frame[0] = 0xd0;
+      memcpy(injection.frame + 4, ap.bssid, 6);
+      memcpy(injection.frame + 10, efuse + 0x107, 6); injection.frame[24] = 0xa5;
+      int result = joinTest(NULL, efuse, &ap, NULL, 0);
+      if (!scenario) { assert(!result && fake.tx == 3 && fake.rx == 6); injectionControls = fake.controls; }
+      else assert(result < 0);
+      if (scenario == 3) assert(fake.tx == 2);
+      // A failed final pause is reported; outer firmwareTest must still power down.
+      if (scenario != 2 || failure != injectionControls) assert(fake.registers[0x522] == 0xff);
+      if (scenario == 2 && failure < injectionControls) assert(!fake.tx);
+    }
+  }
+  // Direct injectRadio (no SSID/BSSID scan): burst > 63 broadcast/HT/VHT frames and cleanup.
+  reset(); fake.registerIo = true; fake.iqWidth = 20; fake.injectionCase = 11;
+  {
+    uint8_t efuse[512] = {0};
+    for (unsigned g = 0; g < 5; g++) efuse[0x10 + g] = efuse[0x16 + g] = 32;
+    efuse[0x22] = efuse[0x23] = 25; efuse[0x107] = 2; efuse[0x10c] = 1;
+    fake.registers[0x522] = 0xff; fake.registers[0x41a] = 0x30;
+    memset(&injection, 0, sizeof(injection));
+    injection.direct = true; injection.width = 20; injection.rate = 12; injection.count = 70;
+    injection.length = 24; injection.frame[0] = 0x40;
+    memset(injection.frame + 4, 0xff, 6); memset(injection.frame + 10, 0xaa, 6);
+    assert(injectRadio(NULL, efuse, 36) == 0 && fake.tx == 70 && !fake.rx && fake.registers[0x522] == 0xff);
+  }
+  reset();
+  puts("PASS: actual injection setup branch, direct inject >63 burst, ACK/failure cleanup and register sweep");
+  for (unsigned group = 0; group < 4; group++) {
+    for (unsigned failure = 0; failure < 4; failure++) {
+      reset(); fake.registerIo = true;
+      fake.filterFailAt = failure < 3 ? failure : 0;
+      fake.filterMismatch = failure == 3;
+      assert(managedReceiveFilter(NULL, group & 1, group & 2) == (failure ? LIBUSB_ERROR_IO : 0));
+      assert(fake.controls == (failure == 1 ? 1u : failure ? 2u : 6u));
+      if (failure != 1)
+        assert(WPA_GET_LE32(fake.registers + 0x608) ==
+               (0x900038ca | (group & 1 ? 4u : 0) | (group & 2 ? 0x04000000u : 0))); // BIT_VHT_DACK.
+      if (!failure) // Action (13) and BlockAckReq (8) subtypes reach the host.
+        assert(WPA_GET_LE16(fake.registers + 0x6a0) == 0x3d02 && WPA_GET_LE16(fake.registers + 0x6a2) == 0x100);
+    }
+  }
+  puts("PASS: managed multicast receive filter preserves BSSID checks and verifies register readback");
+  for (unsigned width = 20; width <= 80; width *= 2) {
+    const int errors[] = {0, LIBUSB_ERROR_IO, LIBUSB_ERROR_TIMEOUT, LIBUSB_ERROR_NO_DEVICE};
+    for (unsigned scenario = 0; scenario < 2 * COUNT(errors); scenario++) {
+      int error = errors[scenario / 2];
+      bool mismatch = scenario & 1;
+      reset(); fake.registerIo = true; fake.iqWidth = width; fake.iqReadError = error;
+      fake.iqRestoreMismatch = mismatch;
+      unsigned channel = width == 80 ? (scenario & 2 ? 155 : 42) : width == 40 ? (scenario & 2 ? 46 : scenario & 4 ? 159 : 38) :
+        scenario & 2 ? 165 : 36;
+      uint32_t original = 0x10000 | channel | (width == 80 ? 0 : width == 40 ? 0x400 : 0xc00);
+      fake.rfRegisters[0x18] = original;
+      int result = calibrateRadio(NULL, channel, width);
+      assert(result == (mismatch ? SESSION_CLEANUP_FAILED : error));
+      assert(fake.iqReads && fake.rfRegisters[0x18] == (original ^ (mismatch ? 1u : 0u)));
+      if (mismatch) assert(!reconnectAgain(result, true, 1, 0, false, true, true));
+    }
+  }
+  reset(); fake.registerIo = true;
+  assert(calibrateRadio(NULL, 36, 80) == LIBUSB_ERROR_INVALID_PARAM && !fake.controls);
+  assert(calibrateRadio(NULL, 1, 40) == LIBUSB_ERROR_INVALID_PARAM && !fake.controls);
+  assert(calibrateRadio(NULL, 36, 40) == LIBUSB_ERROR_INVALID_PARAM && !fake.controls);
+  const unsigned receiveOnly[][2] = {{52,20}, {54,40}, {58,80}, {142,40}, {138,80}, {167,40}, {171,80}, {42,40}, {0,80}};
+  for (unsigned i = 0; i < COUNT(receiveOnly); i++)
+    assert(calibrateRadio(NULL, receiveOnly[i][0], receiveOnly[i][1]) == LIBUSB_ERROR_INVALID_PARAM && !fake.controls);
+  reset();
+  puts("PASS: IQ width and 80 MHz VDF tones/phase during measurement, RF channel restoration after success/error, invalid-profile preflight");
+  for (unsigned width = 20; width <= 80; width *= 2) {
+    for (unsigned mismatch = 0; mismatch < 2; mismatch++) {
+      reset(); fake.registerIo = true; fake.iqWidth = width;
+      fake.iqRxWriteMismatch = mismatch;
+      WPA_PUT_LE32(fake.registers + 0xc10, 0xfc00fc00);
+      unsigned channel = width == 80 ? 42 : width == 40 ? 38 : 36;
+      fake.rfRegisters[0x18] = channel | (width == 80 ? 0 : width == 40 ? 0x400 : 0xc00);
+      assert(calibrateRadio(NULL, channel, width) == (mismatch ? LIBUSB_ERROR_IO : 0));
+      assert(WPA_GET_LE32(fake.registers + 0xc10) == (0xfffdfcffu ^ mismatch));
+    }
+  }
+  reset();
+  puts("PASS: RX IQ signed coefficient packing, preserved bits and rejected readback mismatch");
+  for (unsigned samples = 0; samples <= 3; samples++) { // Ten failed attempts use up one sample.
+    reset(); fake.registerIo = true; fake.iqWidth = 20; fake.iqFailures[1] = 10 * samples;
+    WPA_PUT_LE32(fake.registers + 0xc10, 0x100); fake.rfRegisters[0x18] = 1 | 0xc00;
+    assert(calibrateRadio(NULL, 1, 20) == 0 && !fake.iqFailures[1]);
+    assert(WPA_GET_LE32(fake.registers + 0xc10) == (samples < 2 ? 0x03fd00ffu : 0x100u));
+  }
+  reset(); fake.registerIo = true; fake.iqWidth = 20; fake.iqFailures[0] = 10; fake.rfRegisters[0x18] = 1 | 0xc00;
+  assert(calibrateRadio(NULL, 1, 20) == LIBUSB_ERROR_NOT_SUPPORTED);
+  reset();
+  puts("PASS: failed RX IQ measurements keep the neutral correction; failed TX measurement refuses transmit");
+  for (unsigned width = 20; width <= 80; width *= 2) {
+    for (unsigned primary = 36; primary <= 161; primary += primary == 64 ? 36 : primary == 144 ? 5 : 4) {
+      for (unsigned indication = 0; indication <= 4; indication += 4) {
+        reset(); fake.registerIo = true; fake.registers[0x837] = indication;
+        fake.registers[0x41a] = 0x30; // TX empty before the reference band switch.
+        WPA_PUT_LE32(fake.registers + 0x100, 0xc0);
+        fake.registers[0x522] = 0xff;
+        WPA_PUT_LE32(fake.registers + 0x608, 0x90003b2f);
+        struct Monitor m = {.channel=primary, .width=width};
+        assert(capturePlan(primary, width, &m.center, &m.subchannel));
+        assert(setRadioChannel(NULL, (uint8_t[512]){0}, primary, width, &m.l1Threshold) == 0);
+        assert(monitorReadback(NULL, &m) == 0);
+        assert((fake.rfRegisters[0x18] & 0xcff) == (m.center | (width == 20 ? 0xc00 : width == 40 ? 0x400 : 0)));
+        assert(m.l1Threshold == (width == 20 ? 8u : width == 40 ? (indication ? 6u : 8u) : (indication ? 5u : 7u)));
+        const unsigned corrupt[][2] = {{0x668,0x80},{0x483,1},{0x8ac,1},{0x8c7,0x40},
+          {0x84a,0x40},{0x8ac,4},{0x83b,0x10},{0xa00,0x10}};
+        unsigned cases = width == 20 ? 5 : width == 40 ? 8 : 7;
+        for (unsigned i = 0; i < cases; i++) {
+          fake.registers[corrupt[i][0]] ^= corrupt[i][1];
+          assert(monitorReadback(NULL, &m) == LIBUSB_ERROR_IO);
+          fake.registers[corrupt[i][0]] ^= corrupt[i][1];
+        }
+        fake.rfRegisters[0x18] ^= 1;
+        assert(monitorReadback(NULL, &m) == LIBUSB_ERROR_IO);
+        fake.rfRegisters[0x18] ^= 1;
+        fake.registers[0x522] = 0;
+        assert(radioChannelReadback(NULL, primary, width, m.l1Threshold) == 0);
+        assert(monitorReadback(NULL, &m) == LIBUSB_ERROR_IO);
+      }
+    }
+  }
+  reset();
+  fake.registerIo = true;
+  unsigned threshold = 99;
+  assert(setRadioChannel(NULL, (uint8_t[512]){0}, 1, 80, &threshold) == LIBUSB_ERROR_INVALID_PARAM);
+  assert(radioChannelReadback(NULL, 1, 80, threshold) == LIBUSB_ERROR_INVALID_PARAM);
+  assert(setRadioChannel(NULL, (uint8_t[512]){0}, 36, 10, &threshold) == LIBUSB_ERROR_INVALID_PARAM);
+  assert(!fake.controls && threshold == 99);
+  reset();
+  puts("PASS: channel20/40/80 register plans, threshold branches, corrupt readbacks and monitor TX guard");
+  struct Beacon wide = {.ht40=true, .channel=36, .hasHt=true, .hasHtOperation=true,
+    .hasWmm=true, .htCapabilities=2, .htMcs={255}, .htOperation={36,5}};
+  uint8_t wideEfuse[512] = {0};
+  wideEfuse[0x22] = wideEfuse[0x23] = wideEfuse[0x2c] = wideEfuse[0x2d] = wideEfuse[0x2e] = 25;
+  const int wideErrors[] = {0, LIBUSB_ERROR_IO, LIBUSB_ERROR_TIMEOUT, LIBUSB_ERROR_NO_DEVICE};
+  for (unsigned i = 0; i < 18 * COUNT(wideErrors); i++) {
+    reset(); fake.registerIo = true; fake.iqWidth = 40;
+    wide.channel = wide.htOperation[0] = (const uint8_t[]){36,40,44,48,149,161}[i / COUNT(wideErrors) / 3];
+    wide.htOperation[1] = wide.channel % 8 == 4 || wide.channel == 149 ? 5 : 7;
+    wide.htOperation[2] = i & 3; // Protection does not stop HT40.
+    wide.htAdaptive = i / COUNT(wideErrors) % 3 == 1;
+    wide.htFirmware = i / COUNT(wideErrors) % 3 == 2;
+    int error = wideErrors[i % COUNT(wideErrors)];
+    fake.iqReadError = error;
+    fake.registers[0x41a] = 0x30;
+    assert(prepareWide(NULL, wideEfuse, &wide) == error);
+    assert(fake.iqReads && fake.registers[0x522] == 0xff);
+    assert((fake.rfRegisters[0x18] & 0xcff) == ((wide.channel < 44 ? 38u : wide.channel < 149 ? 46u : wide.channel == 149 ? 151u : 159u) | 0x400));
+    if (!error) assert(radioChannelReadback(NULL, wide.channel, 40, 8) == 0);
+  }
+  wide.channel = wide.htOperation[0] = 36; wide.htOperation[1] = 5; wide.htOperation[2] = 0;
+  for (unsigned invalid = 0; invalid < 8; invalid++) {
+    reset(); fake.registerIo = true;
+    struct Beacon badWide = wide;
+    uint8_t invalidEfuse[512]; memcpy(invalidEfuse, wideEfuse, sizeof(invalidEfuse));
+    if (invalid == 0) badWide.ht40 = false;
+    if (invalid == 1) badWide.htShortGi = true;
+    if (invalid == 2) badWide.htCapabilities = 0;
+    if (invalid == 3) badWide.htFirmware = badWide.htAdaptive = true;
+    if (invalid == 4) badWide.channel = 40;
+    if (invalid == 5) badWide.htOperation[1] = 0;
+    if (invalid == 6) badWide.htOperation[1] = 7; // Secondary on the wrong side.
+    if (invalid == 7) invalidEfuse[0x22] = 255;
+    assert(prepareWide(NULL, invalidEfuse, &badWide) == LIBUSB_ERROR_NOT_SUPPORTED);
+    assert(!fake.controls);
+  }
+  reset();
+  struct Beacon wider = wide;
+  wider.vht = wider.vht80 = wider.hasVht = wider.hasVhtOperation = wider.htFirmware = true; wider.vhtRxMap = 0xffea;
+  memcpy(wider.vhtOperation, (uint8_t[5]){1,42,0,0xfc,0xff}, 5);
+  for (unsigned i = 0; i < COUNT(wideErrors); i++) {
+    reset(); fake.registerIo = true; fake.iqWidth = 80; fake.iqReadError = wideErrors[i];
+    fake.registers[0x41a] = 0x30;
+    assert(prepareWide(NULL, wideEfuse, &wider) == wideErrors[i]);
+    assert(fake.iqReads && fake.registers[0x522] == 0xff && (fake.rfRegisters[0x18] & 0xcff) == 42);
+    if (!wideErrors[i]) assert(radioChannelReadback(NULL, 36, 80, 7) == 0);
+  }
+  // Ten failed TX shots at 80 MHz: transmit stays paused, the channel is restored and connect tries a simpler mode.
+  reset(); fake.registerIo = true; fake.iqWidth = 80; fake.iqFailures[0] = 10; fake.registers[0x41a] = 0x30;
+  int calibration = prepareWide(NULL, wideEfuse, &wider);
+  assert(calibration == LIBUSB_ERROR_NOT_SUPPORTED && !fake.iqFailures[0] && !fake.tx);
+  assert(fake.registers[0x522] == 0xff && (fake.rfRegisters[0x18] & 0xcff) == 42);
+  memset(autoChosen, 2, sizeof(autoChosen));
+  assert(autoFallback(calibration, true, 1000) && !reconnectAgain(calibration, true, 1, 0, false, true, true));
+  assert(!autoFallback(0, true, 1000)); memset(autoChosen, 0, sizeof(autoChosen));
+  reset(); fake.registerIo = true;
+  wider.vhtOperation[1] = 50;
+  assert(prepareWide(NULL, wideEfuse, &wider) == LIBUSB_ERROR_NOT_SUPPORTED && !fake.controls);
+  reset();
+  puts("PASS: managed HT40/VHT80 channel/calibration integration, paused TX, measurement failures and preflight");
+  qosTest = htTest = fwRateTest = true;
+  const struct { uint8_t channel, width, ht[4], basic; uint32_t response; uint8_t ra[2], mcs0, vht[2]; } joins[] = {
+    // Channel, width, AP HT fields, one basic rate, 0x440, RA_INFO bytes 2-3, MCS0 power (base 25);
+    // VHT MCS0 power when we ask for VHT, and whether the AP agrees.
+    {36,20,{0x02,36,5,0x00},0x8c,0x150,{0x25,0x40},31,{0}}, {44,20,{0x22,44,5,0x05},0x8c,0x150,{0xa5,0x40},31,{0}},
+    {36,40,{0x42,36,5,0x03},0x8c,0x150,{0xa5,0x41},27,{0}}, {40,40,{0x22,40,7,0x00},0x8c,0x150,{0x25,0x41},27,{0}},
+    {44,40,{0x62,44,5,0x11},0x8c,0x150,{0xa5,0x41},31,{0}}, {48,40,{0x42,48,7,0x02},0x8c,0x150,{0xa5,0x41},31,{0}},
+    {1,20,{0x20,1,0,0x11},0x82,0xf,{0xa3,0x40},25,{0}}, {6,20,{0x20,6,0,0x11},0x82,0xf,{0xa3,0x40},31,{0}},
+    {11,20,{0x20,11,0,0x05},0x98,0x15f,{0xa3,0x40},25,{0}},
+    {44,40,{0x42,44,5,0x00},0x8c,0x150,{0xaa,0x51},31,{31,1}}, {36,40,{0x42,36,5,0x00},0x8c,0x150,{0xaa,0x51},27,{27,1}},
+    {44,80,{0x02,44,5,0x00},0x8c,0x150,{0xaa,0x52},31,{23,1}}, {48,80,{0x42,48,7,0x00},0x8c,0x150,{0xa5,0x41},31,{0,0}},
+    {161,80,{0x42,161,7,0x00},0x8c,0x150,{0xaa,0x52},31,{29,1}}, {165,20,{0x20,165,0,0x00},0x8c,0x150,{0xa5,0x40},31,{0}},
+  };
+  for (unsigned g = 0; g < 5; g++) wideEfuse[0x10 + g] = wideEfuse[0x16 + g] = 25;
+  for (unsigned i = 0; i < COUNT(joins); i++) {
+    unsigned width = joins[i].width;
+    reset(); fake.registerIo = fake.joinCase = true; fake.iqWidth = width;
+    memcpy(fake.joinHt, joins[i].ht, 4);
+    fake.registers[0x41a] = 0x30; fake.registers[0x550] = fake.registers[0x551] = 0x10;
+    struct Beacon ap = wide;
+    if (i >= 9 && width > 20) ap = wider;
+    ap.vhtOperation[1] = joins[i].channel < 149 ? 42 : 155; ap.vht80 = width == 80; fake.joinVht = joins[i].vht[1];
+    ap.ht40 = width >= 40; ap.htAdaptive = ap.htFirmware = false;
+    ap.channel = joins[i].channel; ap.htCapabilities = joins[i].ht[0];
+    memcpy(ap.htOperation, joins[i].ht + 1, 3);
+    ap.bssid[0] = ap.bssid[5] = 2; ap.capability = 1; ap.privacy = true;
+    ap.rates[0] = band24(ap.channel) ? 0x82 : 12; ap.rates[1] = joins[i].basic; ap.rateCount = 2; ap.rsnLength = 22;
+    memcpy(ap.rsn, (uint8_t[]){48,20,1,0,0,15,172,4,1,0,0,15,172,4,1,0,0,15,172,2,0,0}, 22);
+    wideEfuse[0x107] = 2; wideEfuse[0x10c] = 1;
+    assert(!joinTest(NULL, wideEfuse, &ap, NULL, 0) && fake.tx == 3);
+    assert(WPA_GET_LE16(fake.registers + 0x1d0) == 0x101 && fake.registers[0x1d4] == 0x40 &&
+           WPA_GET_LE16(fake.registers + 0x1d8) == 1); // Connect, rate setup, disconnect.
+    assert(!memcmp(fake.registers + 0x1d6, joins[i].ra, 2) && fake.registers[0xc2c] == joins[i].mcs0 &&
+           (WPA_GET_LE32(fake.registers + 0x440) & 0xfffff) == joins[i].response);
+    assert(fake.registers[0x550] == 0x18 && fake.registers[0x522] == 0xff);
+    assert(WPA_GET_LE32(fake.registers + 0x458) == 0xffffffff && (fake.registers[0x4c7] & 0x80) &&
+           WPA_GET_LE16(fake.registers + 0x4ca) == 0x1f1f && WPA_GET_LE32(fake.registers + 0x4cc) == 0x0201ffff &&
+           WPA_GET_LE16(fake.registers + 0x42a) == 0x3030);
+    assert(fake.registers[0xc3c] == joins[i].vht[0] && // MCS9 is 5 dB below the 15 dBm cap; rate table 10.
+           fake.registers[0xc45] == (joins[i].vht[1] ? 21 : 0) && !fake.registers[0xc46] &&
+           WPA_GET_LE32(fake.registers + 0x450) == (joins[i].vht[1] ? 0x003ff000u : 0));
+  }
+  qosTest = htTest = fwRateTest = false;
+  reset();
+  puts("PASS: firmware rate control join enables the beacon function before every firmware command; HT20/HT40/VHT40/VHT80 on 36-48 and 149-165, HT40 when the AP drops VHT, protected 2.4 GHz, short GI, power and response rates");
+  for (unsigned failAt = 0; failAt <= 4; failAt++) {
+    reset(); fake.rssiCommand = true; fake.rssiFailAt = failAt;
+    unsigned box = 2;
+    struct Beacon ap = {.htFirmware=true};
+    struct WpaSession signal = {.ap=&ap, .state=WPA_COMPLETED, .firmwareBox=&box,
+      .rssiValid=true, .rssiAverage=40u << 10, .rssiSampledAt=monotonicMs()};
+    assert(flushFirmwareRssi(NULL, &signal) == (failAt ? LIBUSB_ERROR_IO : 0));
+    assert(signal.rssiReports == !failAt);
+    assert(failAt ? signal.rssiReportedAt == 0 : signal.rssiReportedAt >= signal.rssiSampledAt);
+    assert(box == (!failAt || failAt == 4 ? 3 : 2));
+    assert(fake.controls == (failAt ? failAt : 4));
+    if (!failAt) {
+      assert(flushFirmwareRssi(NULL, &signal) == 0 && fake.controls == 4);
+    }
+  }
+  reset();
+  puts("PASS: RSSI mailbox bytes/order, rate limit and failure-without-report-state-advance");
+  for (unsigned phase = 0; phase < 2; phase++) {
+    for (unsigned resume = 0; resume < 2; resume++) {
+      struct Beacon ap = {.bssid={2,0,0,0,0,1}, .channel=36};
+      struct WpaSession negotiating = {.ap=&ap, .own={2,0,0,0,0,2},
+        .state=phase ? WPA_GROUP_HANDSHAKE : WPA_4WAY_HANDSHAKE,
+        .lastLinkMs=monotonicMs(), .keySet={[4]=true}};
+      struct LeaseState lease = {.start=monotonicMs(),
+        .lease={.address=0x0a000002, .router=0x0a000001, .mask=0xffffff00,
+                .server=0x0a000001, .seconds=120, .renew=60, .rebind=105}};
+      reset(); fake.negotiating = &negotiating; fake.resume = resume;
+      assert(ipTest(NULL, &negotiating, &lease, 2) == LIBUSB_ERROR_NO_DEVICE);
+      assert(fake.rx == 1 && fake.tx == resume && negotiating.txPn == resume);
+      negotiating.state = phase ? WPA_GROUP_HANDSHAKE : WPA_4WAY_HANDSHAKE;
+      negotiating.txPn = 0;
+      reset(); fake.negotiating = &negotiating; fake.resume = resume;
+      assert(dataTest(NULL, &negotiating, 1) == LIBUSB_ERROR_NO_DEVICE);
+      assert(fake.rx == 1 && fake.tx == resume && negotiating.txPn == resume);
+    }
+  }
+  reset(); eloop_destroy();
+  puts("PASS: DHCP/IP setup pause TX during pairwise/group handshake and resume after completion");
+  assert(eloop_init() == 0);
+  for (unsigned profile = 0; profile < 3 * TUNNEL_CASES + 2; profile++) {
+    bool general = profile >= 3 * TUNNEL_CASES;
+    unsigned scenario = general ? TUNNEL_RESUME : profile % TUNNEL_CASES;
+    bool wide = profile >= TUNNEL_CASES;
+    bool resume = scenario == TUNNEL_RESUME;
+    int control[2], app[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, control) == 0);
+    assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, app) == 0);
+    struct Beacon ap = {.bssid={2,0,0,0,0,1}, .channel=36};
+    if (wide) {
+      ap.ht40 = ap.htFirmware = ap.htEnabled = ap.qosEnabled = true;
+      ap.hasHt = ap.hasHtOperation = ap.hasWmm = true;
+      ap.htCapabilities = 2; ap.htMcs[0] = 255;
+      ap.htOperation[0] = 36; ap.htOperation[1] = 5;
+    }
+    unsigned firmwareBox = 0;
+    struct WpaSession w = {.ap=&ap, .own={2,0,0,0,0,2}, .state=WPA_COMPLETED,
+                          .keySet={[4]=true}, .lastLinkMs=monotonicMs(), .firmwareBox=&firmwareBox};
+    struct LeaseState lease = {.start=monotonicMs(),
+      .lease={.address=0x0a000002, .router=0x0a000001, .mask=0xffffff00,
+              .server=0x0a000001, .seconds=120, .renew=60, .rebind=105}};
+    reset(); fake.negotiating = &w; fake.resume = resume; fake.established = true;
+    fake.general = general;
+    fake.localPeer = general ? profile == 3 * TUNNEL_CASES + 1 : profile >= 2 * TUNNEL_CASES;
+    fake.tunnelCase = scenario; fake.lease = &lease;
+    fake.helperPeer = control[1]; fake.appFd = app[0];
+    tunnel = (struct Tunnel){.control=control[0], .fd=-1, .launcher=-1,
+                             .reuse=true, .remote=general ? 0 : fake.localPeer ? 0x0a000003 : 0x01010101,
+                             .seconds=wide ? 0 : 30};
+    const uint8_t nonce[4] = {1,2,3,4};
+    dnsPacket(fake.expected, lease.lease.address, fake.localPeer ? 0x0a000003 : 0x01010101, nonce);
+    uint8_t queued[61]; WPA_PUT_BE32(queued, AF_INET);
+    memcpy(queued + 4, fake.expected + 8, 57);
+    assert(send(app[1], queued, sizeof(queued), 0) == sizeof(queued));
+    if (general && !fake.localPeer) {
+      w.keySet[1] = true;
+      dnsPacket(fake.second, lease.lease.address, 0x08080808, nonce);
+      dnsPacket(fake.inbound[0], 0x01010101, lease.lease.address, nonce);
+      dnsPacket(fake.inbound[1], 0x08080808, lease.lease.address, nonce);
+      dnsPacket(fake.inbound[2], lease.lease.router, 0xe00000fb, nonce);
+      memcpy(queued + 4, fake.second + 8, 57);
+      assert(send(app[1], queued, sizeof(queued), 0) == sizeof(queued));
+      dnsPacket(fake.multicast, lease.lease.address, 0xe00000fb, nonce);
+      memcpy(queued + 4, fake.multicast + 8, 57);
+      assert(send(app[1], queued, sizeof(queued), 0) == sizeof(queued));
+      const uint32_t destinations[] = {UINT32_MAX,0x0a0000ff};
+      for (unsigned i = 0; i < 2; i++) {
+        dnsPacket(fake.broadcast[i], lease.lease.address, destinations[i], nonce);
+        dnsPacket(fake.inbound[i + 3], lease.lease.router, destinations[i], nonce);
+        memcpy(queued + 4, fake.broadcast[i] + 8, 57);
+        assert(send(app[1], queued, sizeof(queued), 0) == sizeof(queued));
+      }
+      // Sixth delivery meets a full host queue: one drop, session continues.
+      memcpy(fake.inbound[5], fake.inbound[4], sizeof(fake.inbound[5]));
+    }
+    const int expected[] = {LIBUSB_ERROR_NO_DEVICE, LIBUSB_ERROR_NO_DEVICE,
+      SESSION_LEASE_LOST, LIBUSB_ERROR_INTERRUPTED, LIBUSB_ERROR_ACCESS};
+    assert(ipTest(NULL, &w, &lease, 3) == expected[scenario]);
+    if (scenario == TUNNEL_TIMEOUT)
+      assert(w.failure == LIBUSB_ERROR_TIMEOUT && w.state == WPA_DISCONNECTED && !w.keySet[4]);
+    assert(fake.configured && fake.paused && fake.heartbeats == 1 && fake.drops == 1 &&
+           fake.tx == 4 + resume * (general && !fake.localPeer ? 5 : fake.localPeer ? 2 : 1) &&
+           tunnel.fd == -1 && !tunnel.requested);
+    assert(wide ? fake.txAsked && fake.txAsked == w.baStats.txRequests : !fake.txAsked);
+    if (fake.localPeer && resume) assert(fake.localReply);
+    if (general && !fake.localPeer) {
+      assert(fake.returned == 6 && fake.hostSends == 6);
+      for (unsigned i = 0; i < 5; i++) {
+        assert(recv(app[1], queued, sizeof(queued), MSG_DONTWAIT) == sizeof(queued));
+        assert(WPA_GET_BE32(queued) == AF_INET && !memcmp(queued + 4, fake.inbound[i] + 8, 57));
+      }
+    }
+    assert(recv(app[0], queued, sizeof(queued), MSG_DONTWAIT) == (resume ? -1 : (ssize_t)sizeof(queued)));
+    if (resume) assert(errno == EAGAIN || errno == EWOULDBLOCK);
+    wpaState(&w, WPA_DISCONNECTED);
+    close(control[0]); close(control[1]); close(app[0]); close(app[1]);
+    tunnel = (struct Tunnel){.control=-1, .fd=-1, .launcher=-1, .remote=0x01010101, .seconds=30};
+  }
+  for (unsigned udpPeer = 0; udpPeer < 2; udpPeer++) {
+    int output[2]; pid_t server = -1;
+    reset(); fake.benchSocket = -1;
+    if (udpPeer) {
+      assert(!pipe(output));
+      server = fork(); assert(server >= 0);
+      if (!server) {
+        dup2(output[1], 1); close(output[0]); close(output[1]);
+        execlp("python3", "python3", "tests/bench-peer.py", "0", "127.0.0.1", (char *)NULL);
+        _exit(127);
+      }
+      close(output[1]);
+      FILE *lines = fdopen(output[0], "r"); unsigned port = 0;
+      assert(lines && fscanf(lines, "bench peer ready on UDP port %u", &port) == 1 && port);
+      struct sockaddr_in address = {.sin_family=AF_INET, .sin_port=htons((uint16_t)port),
+        .sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
+      const int buffer = 4 << 20;
+      fake.benchSocket = socket(AF_INET, SOCK_DGRAM, 0);
+      assert(fake.benchSocket > 0 &&
+             !setsockopt(fake.benchSocket, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof(buffer)) &&
+             !connect(fake.benchSocket, (struct sockaddr *)&address, sizeof(address)));
+      output[1] = -1;
+    }
+    struct Beacon ap = {.bssid={2,0,0,0,0,1}, .channel=36, .htAmpdu=0x17, .htFirmware=true, .htEnabled=true, .qosEnabled=true};
+    unsigned firmwareBox = 0;
+    struct WpaSession w = {.ap=&ap, .own={2,0,0,0,0,2}, .state=WPA_COMPLETED,
+                          .keySet={[4]=true}, .lastLinkMs=monotonicMs(), .firmwareBox=&firmwareBox};
+    struct LeaseState lease = {.start=monotonicMs(),
+      .lease={.address=0x0a000002, .router=udpPeer ? 0x0a000001 : 0x0a000003, .mask=0xffffff00,
+              .server=0x0a000001, .seconds=120, .renew=60, .rebind=105}};
+    fake.negotiating = &w;
+    fake.blockAck = udpPeer; fake.sequence = 4090; // Wraps during the run.
+    fake.txRefuse = !udpPeer;
+    tunnel = (struct Tunnel){.control=-1, .fd=-1, .launcher=-1, .bench=true, .gateway=!udpPeer,
+                             .remote=udpPeer ? 0x0a000003 : 0x01010101};
+    bench.probes = 5; bench.durationUs = 300000; bench.waitUs = 1000000;
+    assert(!tunnelStart());
+    assert(ipTest(NULL, &w, &lease, 3) == 0);
+    assert(tunnel.fd == -1 && tunnel.control == -1 && bench.fd == -1 && !bench.running && bench.done);
+    assert(bench.peer == 0x0a000003 && bench.udp == udpPeer && bench.rttCount == 5);
+    if (udpPeer) {
+      assert(bench.up.measured && bench.up.received && bench.up.received <= bench.up.sent);
+      assert(bench.down.measured && bench.down.received && bench.down.received <= bench.down.sent);
+      assert(!bench.echo.measured && usbOut.frames > bench.up.received);
+      assert(fake.blockAck == 3 && w.baStats.accepted == 1 && w.baStats.held && !w.baStats.missing &&
+             !w.baStats.timeouts && !w.baStats.late && !w.baStats.discarded &&
+             w.baStats.mpdus == fake.sequence - 4090 && w.rxPn[4][0] == fake.benchPn);
+      kill(server, SIGTERM); assert(waitpid(server, NULL, 0) == server);
+      close(fake.benchSocket); close(output[0]);
+    } else assert(bench.echo.measured && bench.echo.received == bench.echo.sent && !bench.up.measured);
+    if (udpPeer) assert(fake.txAsked == 1 && w.baStats.txAccepted == 1 && w.baStats.txMpdus > bench.up.received);
+    else assert(fake.txAsked == 3 && !w.baStats.txAccepted && !w.baStats.txMpdus);
+    benchReport();
+    assert(bench.rttUs[2] < 20000); // Sorted; an idle loop that ignores the host adds about 50 ms.
+    wpaState(&w, WPA_DISCONNECTED); stopRxBa(&w);
+  }
+  tunnel = (struct Tunnel){.control=-1, .fd=-1, .launcher=-1, .remote=0x01010101, .seconds=30};
+  puts("PASS: real tunnel loop answers ADDBA and restores multi-record BlockAck transfers across sequence wrap");
+  puts("PASS: real tunnel loop asks for a transmit BlockAck agreement, aggregates after acceptance and sends plain frames after refusal or silence");
+  puts("PASS: fw-bench through the real tunnel loop with fake USB: bench-peer.py UDP and gateway ICMP-only runs");
+  reset(); eloop_destroy();
+  puts("PASS: established tunnel negotiation: heartbeat, queued/resumed TX, lease expiry, cancellation, timeout and cleanup");
+  puts("PASS: one general-mode session forwards two IPv4 peers bidirectionally with exact payload and gateway MAC checks");
+  puts("PASS: multicast TX uses mapped MAC and RX authenticates GTK before exact host delivery");
+  puts("PASS: limited/subnet broadcast uses all-ones MAC without ARP, with GTK-authenticated host delivery");
+  struct WpaSession lost = {.state=WPA_DISCONNECTED, .failure=SESSION_LINK_LOST};
+  struct LeaseState retained = {.start=monotonicMs(), .lease={.seconds=120}};
+  assert(releaseDhcp(NULL, &lost, &retained, 1, 3, LIBUSB_ERROR_ACCESS) == LIBUSB_ERROR_ACCESS);
+  assert(reconnectAgain(lost.failure, true, UINT_MAX, 0, false, true, true));
+  const int releaseOutcomes[] = {0, LIBUSB_ERROR_ACCESS, LIBUSB_ERROR_NO_DEVICE,
+    LIBUSB_ERROR_INTERRUPTED, SESSION_CLEANUP_FAILED, SESSION_LINK_LOST};
+  for (unsigned i = 0; i < COUNT(releaseOutcomes); i++) {
+    assert(releaseDhcp(NULL, &lost, &retained, 1, 3, releaseOutcomes[i]) ==
+      (releaseOutcomes[i] ? releaseOutcomes[i] : LIBUSB_ERROR_ACCESS));
+  }
+  assert(!fake.controls); // No protected TX or other USB access after lost keys.
+  struct WpaSession connected = {.state=WPA_COMPLETED};
+  retained.phase = LEASE_EXPIRED;
+  uint8_t noPacket[1] = {0};
+  assert(sendLeased(NULL, &connected, &retained, noPacket, noPacket, 0) == SESSION_LEASE_LOST);
+  assert(releaseDhcp(NULL, &connected, &retained, 1, 3, 0) == SESSION_LEASE_LOST);
+  assert(releaseDhcp(NULL, &connected, &retained, 1, 3, SESSION_CLEANUP_FAILED) == SESSION_CLEANUP_FAILED);
+  retained.start = UINT64_MAX;
+  assert(releaseDhcp(NULL, &connected, &retained, 1, 3, SESSION_LEASE_LOST) == SESSION_CLEANUP_FAILED);
+  assert(!fake.controls && !connected.txPn); // Expired address never reaches encryption/USB.
+  reset();
+  assert(openAdapter(NULL, &usb) == 0 && fake.frees == 1 && fake.claims == 1);
+  assert(openAdapter(NULL, &usb) == LIBUSB_ERROR_BUSY && fake.lists == 1);
+  finish(&usb);
+  reset(); fake.count = 2; fake.targets = 2; // Ignore an unrelated USB device.
+  assert(openAdapter(NULL, &usb) == 0 && fake.opens == 1); finish(&usb);
+  reset(); fake.count = 2; fake.targets = 3;
+  assert(openAdapter(NULL, &usb) == LIBUSB_ERROR_BUSY && !usb && !fake.opens && fake.frees == 1);
+  reset(); fake.targets = 0;
+  assert(openAdapter(NULL, &usb) == LIBUSB_ERROR_NO_DEVICE && !usb && fake.frees == 1);
+  reset(); fake.listError = LIBUSB_ERROR_IO;
+  assert(openAdapter(NULL, &usb) == LIBUSB_ERROR_IO && !usb && !fake.frees);
+  reset(); fake.descriptorError = LIBUSB_ERROR_IO;
+  assert(openAdapter(NULL, &usb) == LIBUSB_ERROR_IO && !usb && fake.frees == 1);
+  reset(); fake.descriptorError = LIBUSB_ERROR_NO_DEVICE;
+  assert(openAdapter(NULL, &usb) == LIBUSB_ERROR_NO_DEVICE && !usb && fake.frees == 1);
+  reset(); fake.openError = LIBUSB_ERROR_ACCESS;
+  assert(openAdapter(NULL, &usb) == LIBUSB_ERROR_ACCESS && !usb && !fake.closes && fake.frees == 1);
+  reset(); fake.claimError = LIBUSB_ERROR_BUSY;
+  assert(openAdapter(NULL, &usb) == LIBUSB_ERROR_BUSY && !usb && fake.closes == 1 && fake.frees == 1);
+  reset();
+  assert(openAdapter(NULL, &usb) == 0);
+  int cleanup = powerOff(usb);
+  assert(!reconnectAgain(cleanup, false, 1, 0, false, true, false));
+  assert(!reconnectAgain(cleanup, false, 1, 0, false, true, true));
+  assert(afterCancellation(cleanup, true) == SESSION_CLEANUP_FAILED);
+  finish(&usb);
+
+  int pair[2];
+  assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+  tunnel.control = pair[0];
+  reset(); fake.absent = 2;
+  assert(waitForAdapter(NULL, &usb, 2000) == 0 && fake.lists == 3 && fake.frees == 3);
+  char heartbeat[3];
+  assert(recv(pair[1], heartbeat, 3, MSG_WAITALL) == 3 && !memcmp(heartbeat, "HHH", 3));
+  finish(&usb);
+  reset(); fake.claimGone = 1;
+  assert(waitForAdapter(NULL, &usb, 2000) == 0 && fake.lists == 2 && fake.closes == 1);
+  finish(&usb);
+  reset(); fake.count = 0;
+  assert(waitForAdapter(NULL, &usb, 20) == LIBUSB_ERROR_TIMEOUT && !usb && fake.frees == 1);
+  assert(largestPollTimeout <= 20);
+  reset(); fake.listDelay = 5000;
+  assert(waitForAdapter(NULL, &usb, 1) == LIBUSB_ERROR_TIMEOUT && !usb && fake.closes == 1);
+  reset(); interrupted = 1;
+  assert(waitForAdapter(NULL, &usb, 2000) == LIBUSB_ERROR_INTERRUPTED && !fake.lists);
+  reset(); fake.cancel = true; fake.count = 0;
+  assert(waitForAdapter(NULL, &usb, 2000) == LIBUSB_ERROR_INTERRUPTED && fake.frees == 1);
+  reset(); fake.cancel = true;
+  assert(waitForAdapter(NULL, &usb, 2000) == LIBUSB_ERROR_INTERRUPTED && !usb && fake.closes == 1);
+  reset(); fake.openError = LIBUSB_ERROR_ACCESS;
+  assert(waitForAdapter(NULL, &usb, 2000) == LIBUSB_ERROR_ACCESS && fake.lists == 1);
+  reset(); fake.count = 0;
+  pid_t child = fork();
+  assert(child >= 0);
+  if (!child) {
+    close(pair[0]); usleep(20000);
+    _exit(send(pair[1], "E", 1, 0) == 1 ? 0 : 1);
+  }
+  assert(waitForAdapter(NULL, &usb, 2000) == LIBUSB_ERROR_IO && fake.lists == 1);
+  int status;
+  assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  char error;
+  assert(recv(pair[0], &error, 1, 0) == 1 && error == 'E');
+  reset(); tunnel.requested = true;
+  assert(waitForAdapter(NULL, &usb, 2000) == LIBUSB_ERROR_IO && !fake.lists);
+  tunnel.requested = false; tunnel.fd = pair[1];
+  assert(waitForAdapter(NULL, &usb, 2000) == LIBUSB_ERROR_IO && !fake.lists);
+  tunnel.fd = -1;
+  assert(send(pair[1], "E", 1, 0) == 1);
+  assert(waitForAdapter(NULL, &usb, 2000) == LIBUSB_ERROR_IO && !fake.lists);
+  close(pair[1]);
+  assert(waitForAdapter(NULL, &usb, 2000) == LIBUSB_ERROR_IO && !fake.lists);
+  close(pair[0]); tunnel.control = -1;
+  assert(waitForAdapter(NULL, &usb, 2000) == LIBUSB_ERROR_IO && !fake.lists);
+  puts("PASS: real USB discovery/wait with fake transport: ownership, duplicates, removal races, timeout, cancellation and cleanup/helper gates");
+  return 0;
+}

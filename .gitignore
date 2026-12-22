@@ -1,0 +1,13 @@
+build/
+references/
+artifacts/
+.agent-artifacts/
+.DS_Store
+__pycache__/
+*.pyc
+*.pyo
+*.pcap
+*.pcapng
+*.fifo
+*.log
+*.dSYM/

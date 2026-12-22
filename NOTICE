@@ -1,0 +1,75 @@
+RTL8821AU macOS driver development
+
+Register addresses, USB control protocol, efuse layout and hardware sequences
+are derived from rtw88, https://github.com/lwfinger/rtw88
+Reference revision: a56bcd26e770257612a0803249cbd4095fc6feca
+Relevant files: usb.c, usb.h, reg.h, efuse.c, fw.c, fw.h, main.c, main.h,
+phy.c, rx.c, rx.h, tx.c, tx.h, sec.c, sec.h, rtw88xxa.c, rtw88xxa.h,
+rtw8821a.c, rtw8821a_table.c.
+Those files are offered under GPL-2.0 OR BSD-3-Clause; this port chooses BSD-3-Clause.
+Copyright(c) 2018-2019, 2024 Realtek Corporation.
+Copyright (c) 2026 RTL8821AU macOS contributors.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+3. Neither the name of the copyright holder nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+wpa_supplicant 2.12, https://w1.fi/releases/wpa_supplicant-2.12.tar.gz
+Archive SHA256: 08e23937e16d0155e55cab2b51f51fbe10d80a1aa91c4e15442645059b737ef6
+Copyright (c) 2002-2026, Jouni Malinen <j@w1.fi> and contributors
+Copyright (c) 2015 Intel Deutschland GmbH
+All Rights Reserved.
+
+CCMP AAD/nonce framing is adapted from hostap wlantest/ccmp.c,
+Copyright (c) 2010-2012, Jouni Malinen <j@w1.fi>, under the BSD terms below.
+Reference: https://chromium.googlesource.com/chromiumos/third_party/hostap/+/refs/tags/hostap_2_3/wlantest/ccmp.c
+AES-CCM, BIP-CMAC-128, SAE ECC (Group 19), and 802.1X EAP/TLS (PEAP, TTLS,
+EAP-TLS) use the already-installed OpenSSL 3 libssl/libcrypto and pinned
+wpa_supplicant-2.12 modules.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+3. Neither the name(s) of the above-listed copyright holder(s) nor the
+   names of its contributors may be used to endorse or promote products
+   derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.

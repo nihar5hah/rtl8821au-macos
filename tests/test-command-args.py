@@ -1,0 +1,458 @@
+"""CLI checks without a controlling TTY: no password, USB or helper access."""
+from pathlib import Path
+import socket
+import struct
+import subprocess
+import sys
+import unittest
+import tempfile
+
+
+class CommandArgs(unittest.TestCase):
+    def test_help_flags_exit_zero(self):
+        root = Path(__file__).resolve().parents[1]
+        for binary in ("t2u", "t2u-sanitized"):
+            for flag in ("--help", "-h"):
+                result = subprocess.run([root / "build" / binary, flag],
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=3)
+                self.assertEqual(result.returncode, 0)
+                self.assertIn(b"usage:", result.stdout)
+                self.assertEqual(result.stderr, b"")
+                self.assertNotIn(b"interface_claimed", result.stdout)
+
+    def test_station_modes_accept_user_ssid(self):
+        root = Path(__file__).resolve().parents[1]
+        commands = ("join-test", "tx-report-test", "wpa-test", "data-test", "ip-test",
+                    "renew-test", "reconnect-test", "tunnel-test", "tunnel-reconnect-test",
+                    "qos-test", "qos-report-test", "ht-test", "ht-auto-test", "ht-sgi-test", "ht40-test",
+                    "ht40-auto-test", "fw-rate-test", "fw40-rate-test", "rekey-test",
+                    "fw-tunnel-test", "fw-tunnel-reconnect-test", "fw-connect", "fw40-connect",
+                    "vht40-rate-test", "vht80-rate-test", "vht40-connect", "vht80-connect", "connect")
+        for binary in ("t2u", "t2u-sanitized"):
+            for command in commands:
+                # Valid names stop at the private prompt. The two passwordless
+                # commands go straight to USB, so test only invalid names there.
+                cases = [("", 2), ("x" * 33, 2)]
+                if command not in ("join-test", "tx-report-test"):
+                    cases += [("Guest Wi-Fi", 1), ("é" * 16, 1), ("--bssid", 1)]
+                for ssid, expected in cases:
+                    result = subprocess.run([root / "build" / binary, command, "unused", ssid, "36"],
+                        stdin=subprocess.DEVNULL, capture_output=True, start_new_session=True, timeout=3)
+                    self.assertEqual(result.returncode, expected, (binary, command, ssid))
+                    self.assertNotIn(b"interface_claimed", result.stdout)
+                    self.assertNotIn(b"administrator", result.stdout)
+
+    def test_monitor_duration_and_filter(self):
+        root = Path(__file__).resolve().parents[1]
+        for binary in ("t2u", "t2u-sanitized"):
+            for seconds in ("0", "601", "3600", "-1", "1x", "4294967296"):
+                # An invalid BPF filter stops valid durations before file or USB access.
+                result = subprocess.run([root / "build" / binary, "monitor", "unused",
+                    "36", seconds, "unused", "not a valid bpf"], capture_output=True, timeout=3)
+                self.assertEqual(result.returncode, 1 if seconds in ("0", "601", "3600") else 2,
+                                 (binary, seconds))
+                self.assertNotIn(b"interface_claimed", result.stdout)
+            # Channel 14 is accepted for passive RX monitor (rejected before USB only by bad BPF).
+            ch14 = subprocess.run([root / "build" / binary, "monitor", "unused",
+                "14", "1", "unused", "not a valid bpf"], capture_output=True, timeout=3)
+            self.assertEqual(ch14.returncode, 1)
+            self.assertNotIn(b"interface_claimed", ch14.stdout)
+
+    def test_share_requires_inherited_root_control(self):
+        root = Path(__file__).resolve().parents[1]
+        for binary in ("t2u", "t2u-sanitized"):
+            for fd in ("", "0", "2", "-1", "999999", "3x"):
+                result = subprocess.run([root / "build" / binary, "ap-share-test", "unused",
+                    "test-ap", "1", fd], stdin=subprocess.DEVNULL, capture_output=True, timeout=3)
+                self.assertEqual(result.returncode, 2)
+                self.assertNotIn(b"interface_claimed", result.stdout)
+
+    def test_ap_arguments(self):
+        root = Path(__file__).resolve().parents[1]
+        for binary in ("t2u", "t2u-sanitized"):
+            help_result = subprocess.run([root / "build" / binary],
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=3)
+            ap_help = next(line for line in help_result.stderr.splitlines()
+                if line.startswith(b"ap-test FILE"))
+            self.assertIn(b"local DHCP", ap_help)
+            self.assertIn(b"one local reply", ap_help)
+            self.assertIn(b"no gateway/DNS/internet", ap_help)
+            local_help = next(line for line in help_result.stderr.splitlines()
+                if line.startswith(b"ap-local FILE"))
+            self.assertIn(b"until Ctrl-C or session failure", local_help)
+            self.assertIn(b"no gateway/DNS/internet", local_help)
+            for ssid, channel, suffix, expected in (
+                ("test-ap", "1", [], 1), ("test-ap", "36", [], 1),
+                ("test-ap", "6", [], 1), ("test-ap", "44", [], 1),
+                ("test-ap", "149", [], 1), ("test-ap", "165", [], 1),
+                ("test-ap", "52", [], 2), ("test-ap", "", [], 2), ("test-ap", "14", [], 2),
+                ("", "1", [], 2), ("x" * 33, "1", [], 2),
+                ("test-ap", "1", ["extra"], 2),
+                ("test-ap", "1", ["--bssid", "02:00:00:00:00:02"], 2),
+            ):
+                for command in ("ap-test", "ap-local"):
+                    result = subprocess.run([root / "build" / binary, command, "unused",
+                        ssid, channel, *suffix], stdin=subprocess.DEVNULL, capture_output=True,
+                        start_new_session=True, timeout=3)
+                    self.assertEqual(result.returncode, expected)
+                    self.assertNotIn(b"interface_claimed", result.stdout)
+
+    def test_injection_rejects_invalid_input_before_usb(self):
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as directory:
+            short = Path(directory) / "short.bin"
+            short.write_bytes(bytes(9))
+            valid_ctrl = Path(directory) / "ctrl.bin"
+            valid_ctrl.write_bytes(b"\xd4" + bytes(9))
+            for binary in ("t2u", "t2u-sanitized"):
+                for args in (
+                    ["inject", "unused", "52", str(valid_ctrl)],
+                    ["inject", "unused", "14", str(valid_ctrl)],
+                    ["inject", "unused", "1", str(short)],
+                    ["inject", "unused", "36", str(valid_ctrl), "0"],
+                    ["inject", "unused", "1", str(valid_ctrl), "44"],
+                    ["inject", "unused", "1", str(valid_ctrl), "20"],
+                    ["inject", "unused", "1", str(valid_ctrl), "12", "1", "0", "80"],
+                    ["inject", "unused", "36", str(valid_ctrl), "4", "1", "0", "160"],
+                    ["inject-test", "unused", "Any-SSID", "52", str(valid_ctrl), "4", "1"],
+                    ["inject-test", "unused", "Any-SSID", "36", str(valid_ctrl), "0", "1"],
+                    ["inject-test", "unused", "Any-SSID", "1", str(valid_ctrl), "0", "0"],
+                    ["inject-test", "unused", "Any-SSID", "1", str(short), "0", "1"],
+                ):
+                    result = subprocess.run([root / "build" / binary, *args],
+                        stdin=subprocess.DEVNULL, capture_output=True, timeout=3)
+                    self.assertEqual(result.returncode, 2, (binary, args))
+                    self.assertNotIn(b"interface_claimed", result.stdout)
+
+    def test_firmware_ht40_arguments(self):
+        for command in ("fw40-rate-test", "vht40-rate-test", "vht80-rate-test"):
+            self.check_firmware_wide_arguments(command)
+
+    def test_vht_prefix_accepts_only_wide_firmware_commands(self):
+        root = Path(__file__).resolve().parents[1]
+        for command in ("vht80-", "vht80-test", "vht160-rate-test", "vht80-tunnel-test", "vht80-rate-test" + "x" * 40):
+            result = subprocess.run([root / "build/t2u", command, "unused", "TEST_WIFI", "36"],
+                stdin=subprocess.DEVNULL, capture_output=True, start_new_session=True, timeout=3)
+            self.assertEqual(result.returncode, 2, command)
+
+    def check_firmware_wide_arguments(self, command):
+        root = Path(__file__).resolve().parents[1]
+        for binary in ("t2u", "t2u-sanitized"):
+            for channel in ("1", "36", "40", "44", "48", "52", "149", "161", "165", ""):
+                for suffix, expected in (([], 1), (["0"], 2), (["7"], 2),
+                    (["--bssid", "02:00:00:00:00:01"], 1)):
+                    result = subprocess.run(
+                        [root / "build" / binary, command, "unused", "TEST_WIFI", channel, *suffix],
+                        stdin=subprocess.DEVNULL, capture_output=True,
+                        start_new_session=True, timeout=3)
+                    valid_ch = ("36", "40", "44", "48", "149", "161") if command.startswith("vht") else ("1", "36", "40", "44", "48", "149", "161")
+                    self.assertEqual(result.returncode, expected if channel in valid_ch else 2)
+                    self.assertNotIn(b"interface_claimed", result.stdout)
+
+    def test_ht40_arguments(self):
+        self.check_ht40_arguments("ht40-test")
+
+    def test_ht40_adaptive_arguments(self):
+        self.check_ht40_arguments("ht40-auto-test")
+
+    def check_ht40_arguments(self, command):
+        root = Path(__file__).resolve().parents[1]
+        for binary in ("t2u", "t2u-sanitized"):
+            for channel in ("1", "36", "40", "44", "48", "52", "149", "161", "165", ""):
+                for suffix, expected in (([], 1), (["0"], 1), (["7"], 1),
+                    (["8"], 2), (["-1"], 2), ([""], 2), (["1x"], 2),
+                    (["0", "extra"], 2),
+                    (["0", "--bssid", "02:00:00:00:00:01"], 1)):
+                    with self.subTest(binary=binary, channel=channel, suffix=suffix):
+                        result = subprocess.run(
+                            [root / "build" / binary, command, "unused", "TEST_WIFI", channel, *suffix],
+                            stdin=subprocess.DEVNULL, capture_output=True,
+                            start_new_session=True, timeout=3)
+                        self.assertEqual(result.returncode, expected if channel in ("1", "36", "40", "44", "48", "149", "161") else 2)
+                        self.assertNotIn(b"interface_claimed", result.stdout)
+
+    def test_pairwise_rekey_arguments(self):
+        root = Path(__file__).resolve().parents[1]
+        for binary in ("t2u", "t2u-sanitized"):
+            for channel, suffix, expected in (("1", [], 1), ("36", [], 1),
+                ("6", [], 1), ("44", [], 1), ("100", [], 2), ("36", ["extra"], 2),
+                ("36", ["--bssid", "02:00:00:00:00:01"], 1)):
+                result = subprocess.run(
+                    [root / "build" / binary, "rekey-test", "unused", "TEST_WIFI", channel, *suffix],
+                    stdin=subprocess.DEVNULL, capture_output=True, start_new_session=True, timeout=3)
+                self.assertEqual(result.returncode, expected)
+                self.assertNotIn(b"interface_claimed", result.stdout)
+
+    def test_new_feature_cli_arguments(self):
+        root = Path(__file__).resolve().parents[1]
+        for binary in ("t2u", "t2u-sanitized"):
+            bad_cases = (
+                ["wpa-test", "unused", "TestNet", "6", "--open", "--wpa3"],
+                ["wpa-test", "unused", "TestNet", "6", "--wpa3", "--pmf", "off"],
+                ["wpa-test", "unused", "TestNet", "6", "--eap", "peap"],
+                ["wpa-test", "unused", "TestNet", "6", "--eap", "tls", "--identity", "u"],
+                ["wpa-test", "unused", "TestNet", "6", "--default-route"],
+                ["wpa-test", "unused", "TestNet", "6", "--dns", "auto"],
+                ["ibss", "unused", "AdHoc", "52"],
+                ["p2p-go", "unused", "ThisSuffixIsWayTooLongFor32Bytes", "6"],
+                ["p2p-scan", "unused", "0"],
+                ["monitor-inject", "unused", "1", "none", "--width", "80"],
+            )
+            for args in bad_cases:
+                with self.subTest(binary=binary, args=args):
+                    res = subprocess.run([root / "build" / binary, *args],
+                        stdin=subprocess.DEVNULL, capture_output=True, start_new_session=True, timeout=3)
+                    self.assertEqual(res.returncode, 2)
+                    self.assertNotIn(b"interface_claimed", res.stdout)
+            ok_prompt_cases = (
+                ["wpa-test", "unused", "TestNet", "6", "--wpa3", "--pmf", "required", "--hw-crypto"],
+                ["wpa-test", "unused", "TestNet", "6", "--eap", "peap", "--identity", "alice", "--no-ca-verify"],
+                ["connect", "unused", "TestNet", "36", "--default-route", "--dns", "auto"],
+                ["p2p-go", "unused", "TestGO", "6"],
+                ["--mac", "random", "wpa-test", "unused", "TestNet", "6"],
+                ["--mac", "02:11:22:33:44:55", "ap-local", "unused", "MyAP", "36", "5", "--ap-width", "80", "--wpa2-wpa3"],
+                ["ap-local", "unused", "MyAP", "36", "5", "--ap-width", "80", "--wpa3"],
+            )
+            for args in ok_prompt_cases:
+                with self.subTest(binary=binary, args=args):
+                    res = subprocess.run([root / "build" / binary, *args],
+                        stdin=subprocess.DEVNULL, capture_output=True, start_new_session=True, timeout=3)
+                    self.assertEqual(res.returncode, 1)
+                    self.assertNotIn(b"interface_claimed", res.stdout)
+            bad_max_cases = (
+                ["--mac", "01:00:00:00:00:01", "probe"],
+                ["--mac", "00:00:00:00:00:00", "probe"],
+                ["--mac", "not-a-mac", "probe"],
+                ["--passphrase-fd", "0", "probe"],
+                ["--passphrase-fd", "abc", "probe"],
+                ["--json", "monitor", "unused", "36", "1", "-"],
+                ["ap-local", "unused", "MyAP", "6", "5", "--ap-width", "80"],
+                ["ap-local", "unused", "MyAP", "36", "5", "--ap-width", "160"],
+                ["ap-local", "unused", "MyAP", "36", "5", "--open", "--wpa3"],
+                ["ap-local", "unused", "MyAP", "36", "5", "--wpa3", "--wpa2-wpa3"],
+            )
+            for args in bad_max_cases:
+                with self.subTest(binary=binary, args=args):
+                    res = subprocess.run([root / "build" / binary, *args],
+                        stdin=subprocess.DEVNULL, capture_output=True, start_new_session=True, timeout=3)
+                    self.assertEqual(res.returncode, 2)
+                    self.assertNotIn(b"interface_claimed", res.stdout)
+            # --passphrase-fd must reject regular files (only pipes/socketpairs allowed).
+            with tempfile.NamedTemporaryFile(mode="w+", prefix="t2u-regfd-") as regf:
+                regf.write("secret1234\n")
+                regf.flush()
+                regf.seek(0)
+                fd = regf.fileno()
+                res = subprocess.run(
+                    [root / "build" / binary, "--passphrase-fd", str(fd), "wpa-test", "unused", "TestNet", "6"],
+                    stdin=subprocess.DEVNULL, capture_output=True, pass_fds=(fd,),
+                    start_new_session=True, timeout=3)
+                self.assertEqual(res.returncode, 1)
+                self.assertIn(b"pipe", res.stderr.lower())
+
+    def test_bssid_selection_arguments(self):
+        root = Path(__file__).resolve().parents[1]
+        for binary in ("t2u", "t2u-sanitized"):
+            for address, expected in (("02:00:00:00:00:01", 1),
+                                      ("02:AA:BB:CC:DD:EE", 1),
+                                      ("00:00:00:00:00:00", 2),
+                                      ("01:00:00:00:00:01", 2),
+                                      ("ff:ff:ff:ff:ff:ff", 2),
+                                      ("02:00:00:00:00:01x", 2),
+                                      ("2:0:0:0:0:1", 2), ("", 2),
+                                      ("02:00:00:00:00:gg", 2)):
+                with self.subTest(binary=binary, address=address):
+                    result = subprocess.run(
+                        [root / "build" / binary, "ht-test", "unused", "TEST_WIFI", "36", "0",
+                         "--bssid", address], stdin=subprocess.DEVNULL, capture_output=True,
+                        start_new_session=True, timeout=3)
+                    self.assertEqual(result.returncode, expected)
+                    self.assertNotIn(b"interface_claimed", result.stdout)
+            for arguments in (("probe",), ("selftest",), ("monitor-channels",),
+                              ("scan", "unused", "test-ssid"),
+                              ("ht-test", "unused", "test-ssid", "36", "--bssid")):
+                result = subprocess.run(
+                    [root / "build" / binary, *arguments, "--bssid", "02:00:00:00:00:01"],
+                    stdin=subprocess.DEVNULL, capture_output=True, start_new_session=True, timeout=3)
+                self.assertEqual(result.returncode, 2)
+                self.assertNotIn(b"interface_claimed", result.stdout)
+
+    def test_short_gi_arguments(self):
+        root = Path(__file__).resolve().parents[1]
+        for binary in ("t2u", "t2u-sanitized"):
+            for channel in ("1", "36", "6", "44", "52"):
+                for suffix, expected in (([], 1), (["0"], 1), (["7"], 1),
+                                         (["8"], 2), (["-1"], 2), ([""], 2),
+                                         (["1x"], 2), (["0", "extra"], 2)):
+                    with self.subTest(binary=binary, channel=channel, suffix=suffix):
+                        result = subprocess.run(
+                            [root / "build" / binary, "ht-sgi-test", "unused", "TEST_WIFI", channel, *suffix],
+                            stdin=subprocess.DEVNULL, capture_output=True, start_new_session=True, timeout=3)
+                        self.assertEqual(result.returncode,
+                                         2 if channel in ("52",) else expected)
+                        self.assertNotIn(b"interface_claimed", result.stdout)
+                        self.assertNotIn(b"administrator", result.stdout)
+
+    def test_foreground_connection_arguments(self):
+        self.check_foreground_connection_arguments("fw-connect")
+
+    def test_foreground_ht40_connection_arguments(self):
+        self.check_foreground_connection_arguments("fw40-connect")
+
+    def test_foreground_vht80_connection_arguments(self):
+        self.check_foreground_connection_arguments("vht80-connect")
+
+    def check_foreground_connection_arguments(self, command):
+        root = Path(__file__).resolve().parents[1]
+        for binary in ("t2u", "t2u-sanitized"):
+            for suffix, expected in (
+                ([], 1), (["1.1.1.1"], 1), (["all"], 1), (["0.0.0.0"], 2), (["bad-ip"], 2),
+                (["127.0.0.1"], 2), (["224.0.0.1"], 2),
+                (["1.1.1.1", "0"], 2), (["1.1.1.1", "30"], 2),
+            ):
+                with self.subTest(binary=binary, suffix=suffix):
+                    result = subprocess.run(
+                        [root / "build" / binary, command, "unused", "TEST_WIFI", "36", *suffix],
+                        stdin=subprocess.DEVNULL, capture_output=True, start_new_session=True, timeout=3)
+                    self.assertEqual(result.returncode, expected)
+                    self.assertNotIn(b"interface_claimed", result.stdout)
+                    self.assertNotIn(b"administrator", result.stdout)
+
+            # fw40-connect is the HT40 profile: 36-48 and 149-161. fw-connect covers
+            # every non-DFS channel (2.4 GHz 1-13, 36-48 and 149-165).
+            cases = ((("36", 1), ("1", 2 if command.startswith("vht") else 1), ("40", 1), ("44", 1), ("52", 2), ("153", 1), ("165", 2), ("", 2))
+                     if command != "fw-connect" else
+                     (("1", 1), ("6", 1), ("40", 1), ("44", 1), ("52", 2), ("165", 1), ("auto", 2), ("", 2)))
+            for channel, expected in cases:
+                result = subprocess.run(
+                    [root / "build" / binary, command, "unused", "TEST_WIFI", channel,
+                     "--bssid", "02:00:00:00:00:01"], stdin=subprocess.DEVNULL,
+                    capture_output=True, start_new_session=True, timeout=3)
+                self.assertEqual(result.returncode, expected)
+                self.assertNotIn(b"interface_claimed", result.stdout)
+
+    def test_automatic_connection_arguments(self):
+        root = Path(__file__).resolve().parents[1]
+        for binary in ("t2u", "t2u-sanitized"):
+            for suffix, expected in (
+                ([], 1), (["1"], 1), (["44"], 1), (["161"], 1), (["165"], 1), (["auto"], 1),
+                (["52"], 2), (["144"], 2), (["14"], 2), ([""], 2), (["44x"], 2), (["44", "all"], 2),
+                (["--bssid", "02:00:00:00:00:01"], 1), (["44", "--bssid", "02:00:00:00:00:01"], 1),
+                (["--bssid", "bad"], 2),
+            ):
+                with self.subTest(binary=binary, suffix=suffix):
+                    result = subprocess.run(
+                        [root / "build" / binary, "connect", "unused", "Guest Wi-Fi", *suffix],
+                        stdin=subprocess.DEVNULL, capture_output=True, start_new_session=True, timeout=3)
+                    self.assertEqual(result.returncode, expected)
+                    self.assertNotIn(b"interface_claimed", result.stdout)
+                    self.assertNotIn(b"administrator", result.stdout)
+            refused = subprocess.run([root / "build" / binary, "connect", "unused", "é" * 17],
+                stdin=subprocess.DEVNULL, capture_output=True, start_new_session=True, timeout=3)
+            self.assertEqual(refused.returncode, 2)
+
+    def test_firmware_tunnel_arguments(self):
+        root = Path(__file__).resolve().parents[1]
+        for binary, command in (
+            (binary, command)
+            for binary in ("t2u", "t2u-sanitized")
+            for command in ("fw-tunnel-test", "fw-tunnel-reconnect-test")
+        ):
+            for suffix, expected in (
+                ([], 1), (["all"], 1), (["all", "90"], 1), (["0.0.0.0"], 2),
+                (["1.1.1.1"], 1), (["1.1.1.1", "90"], 1),
+                (["1.1.1.1", "1"], 1), (["1.1.1.1", "3600"], 1),
+                (["bad-ip"], 2), (["127.0.0.1"], 2), (["224.0.0.1"], 2),
+                (["1.1.1.1", "0"], 2), (["1.1.1.1", "3601"], 2),
+                (["1.1.1.1", "1x"], 2), (["1.1.1.1", ""], 2),
+            ):
+                with self.subTest(binary=binary, command=command, suffix=suffix):
+                    result = subprocess.run(
+                        [root / "build" / binary, command, "unused", "TEST_WIFI", "36", *suffix],
+                        stdin=subprocess.DEVNULL, capture_output=True, start_new_session=True, timeout=3)
+                    self.assertEqual(result.returncode, expected)
+                    self.assertNotIn(b"interface_claimed", result.stdout)
+                    self.assertNotIn(b"administrator", result.stdout)
+
+
+    def test_benchmark_arguments(self):
+        root = Path(__file__).resolve().parents[1]
+        for binary in ("t2u", "t2u-sanitized"):
+            for ssid, channel, suffix, expected in (
+                ("TEST_WIFI", "1", ["gateway"], 1),
+                ("TEST_WIFI", "44", ["gateway"], 1), ("TEST_WIFI", "36", ["10.0.0.3"], 1),
+                ("TEST_WIFI", "44", ["10.0.0.3", "1"], 1), ("TEST_WIFI", "44", ["gateway", "10"], 1),
+                ("TEST_WIFI", "44", ["gateway", "--bssid", "02:00:00:00:00:01"], 1),
+                ("TEST_WIFI", "44", ["gateway", "5", "--bssid", "02:00:00:00:00:01"], 1),
+                ("TEST_WIFI", "44", ["gateway", "--bssid", "01:00:00:00:00:01"], 2),
+                ("TEST_WIFI", "44", [], 2), ("TEST_WIFI", "44", ["all"], 2),
+                ("TEST_WIFI", "44", ["bad-ip"], 2), ("TEST_WIFI", "44", ["127.0.0.1"], 2),
+                ("TEST_WIFI", "44", ["224.0.0.1"], 2), ("TEST_WIFI", "44", ["gateway", "0"], 2),
+                ("TEST_WIFI", "44", ["gateway", "11"], 2), ("TEST_WIFI", "44", ["gateway", "1x"], 2),
+                ("TEST_WIFI", "44", ["gateway", ""], 2), ("TEST_WIFI", "44", ["gateway", "5", "x"], 2),
+                ("TEST_WIFI", "149", ["gateway"], 1), ("TEST_WIFI", "auto", ["gateway"], 2), ("TEST_WIFI", "52", ["gateway"], 2),
+                ("test-ssid", "44", ["gateway"], 1), ("Guest Wi-Fi", "44", ["10.0.0.3", "5"], 1),
+                ("", "44", ["gateway"], 2),
+            ):
+                for command in ("fw-bench", "fw40-bench", "vht40-bench", "vht80-bench", "auto-bench"):
+                    with self.subTest(binary=binary, command=command, ssid=ssid, channel=channel, suffix=suffix):
+                        result = subprocess.run(
+                            [root / "build" / binary, command, "unused", ssid, channel, *suffix],
+                            stdin=subprocess.DEVNULL, capture_output=True, start_new_session=True, timeout=3)
+                        self.assertEqual(result.returncode,
+                                         1 if command == "auto-bench" and channel == "auto" else
+                                         2 if command.startswith("vht") and channel == "1" else expected)
+                        self.assertNotIn(b"interface_claimed", result.stdout)
+                        self.assertNotIn(b"administrator", result.stdout)
+
+    def test_bench_peer_requires_token_and_counts_once(self):
+        peer = subprocess.Popen([sys.executable, Path(__file__).with_name("bench-peer.py"),
+                                 "0", "127.0.0.1", "1"],
+                                stdout=subprocess.PIPE, text=True)
+        try:
+            port = int(peer.stdout.readline().split()[-1])
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+                client.connect(("127.0.0.1", port))
+
+                def ask(kind, token, a=0, b=0, c=0, size=28, magic=0x54325542, wait=2, run=7):
+                    client.settimeout(wait)
+                    client.send(struct.pack("!7I", magic, kind, run, token, a, b, c).ljust(size, b"\0"))
+                    try:
+                        return struct.unpack("!7I", client.recv(2048)[:28])
+                    except TimeoutError:
+                        return None
+
+                token = ask(1, 0)[3]
+                self.assertIsNone(ask(1, 0, magic=1, wait=0.1))
+                self.assertIsNone(ask(4, token ^ 1, 100, 1400, 1000, wait=0.1))  # No reflection.
+                self.assertIsNone(ask(3, token ^ 1, wait=0.1))
+                for bad in ((60001, 1400, 1000), (100, 9000, 1000), (100, 1400, 0), (0, 1400, 1000)):
+                    self.assertIsNone(ask(4, token, *bad, wait=0.1))
+                for sequence, size in ((0, 1400), (1, 1400), (1, 1400), (2, 100), (1 << 22, 1400)):
+                    self.assertIsNone(ask(2, token, sequence, size=size, wait=0.05))
+                self.assertEqual(ask(3, token)[1:5], (0x83, 7, token, 2))
+                first = ask(4, token, 50, 1400, 1000000)
+                self.assertEqual(first[1:5], (0x84, 7, token, 0))
+                received = 1
+                client.settimeout(0.3)
+                try:
+                    while client.recv(2048):
+                        received += 1
+                except TimeoutError:
+                    pass
+                self.assertLessEqual(received, 5)  # The peer's 1 Mbit/s replaces the request.
+                self.assertEqual(ask(5, token)[1:5], (0x85, 7, token, received))
+                self.assertEqual(ask(4, token, 30000, 1400, 1000, run=8)[1], 0x84)
+                answer = ask(1, 0, run=9)  # A new run ends the abandoned download.
+                for _ in range(200):
+                    if answer[1] != 0x84:
+                        break
+                    answer = struct.unpack("!7I", client.recv(2048)[:28])
+                self.assertEqual(answer[1:4], (0x81, 9, token))
+        finally:
+            peer.terminate()
+            peer.communicate()
+
+
+if __name__ == "__main__":
+    unittest.main()
