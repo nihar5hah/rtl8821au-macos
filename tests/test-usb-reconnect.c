@@ -1993,20 +1993,33 @@ int main(int argc, char **argv) {
       assert((fake.rfRegisters[0x18] & 0xff) == 36 && fake.registers[0x522] == 0xff);
       assert(w.csaPaused && !w.csa.pending && w.state == WPA_DISCONNECTED && w.failure == SESSION_LINK_LOST);
     }
-    // 8. Valid opt-in DFS client CSA (36 -> 52) switches with capped DFS TXAGC (<= 30 = 15 dBm).
+    // 8. Valid opt-in DFS client CSA (36 -> 52) switches with capped DFS TXAGC (<= 30 = 15 dBm)
+    //    and keeps TX paused (listen-before-talk) until a valid AP beacon is heard on ch 52.
     {
       reset(); fake.registerIo = true; fake.iqWidth = 20;
       fake.registers[0x41a] = 0x30; fake.registers[0x522] = 0x6b;
       fake.rfRegisters[0x18] = 36 | 0xc00;
-      struct Beacon ap = {.bssid={2,0,0,0,0,1}, .channel=36};
+      struct Beacon ap = {.bssid={2,0,0,0,0,1}, .channel=36, .ssid="DfsAp", .ssidLength=5};
       struct WpaSession w = {.ap=&ap, .own={2,0,0,0,0,2}, .state=WPA_COMPLETED, .lastLinkMs=t0};
       dfsClientOptIn = true;
       assert(staCsaObserve(&w.csa, 1, 52, 0, 20, 0, t0));
       assert(serviceStaCsa(NULL, csaEfuse, &w, t0) == 0);
       dfsClientOptIn = false;
       assert((fake.rfRegisters[0x18] & 0xff) == 52 && ap.channel == 52 &&
-             fake.registers[0x522] == 0x6b && !w.csaPaused && w.csa.events == 1);
+             fake.registers[0x522] == 0xff && w.csaPaused && w.dfsBeaconWait && w.csa.events == 1);
       for (unsigned reg = 0xc24; reg <= 0xc33; reg++) assert(fake.registers[reg] <= 30);
+      // Hearing a valid AP beacon on ch 52 clears dfsBeaconWait and resumes TX queues.
+      uint8_t bcn[64] = {0x80, 0, 0, 0, 0xff,0xff,0xff,0xff,0xff,0xff,
+                         2,0,0,0,0,1, 2,0,0,0,0,1};
+      size_t blen = 36;
+      bcn[blen++] = 0; bcn[blen++] = 5; memcpy(bcn + blen, "DfsAp", 5); blen += 5;
+      bcn[blen++] = 3; bcn[blen++] = 1; bcn[blen++] = 52;
+      WPA_PUT_LE32(bcn + blen, (uint32_t)crc32(0, bcn, (uInt)blen));
+      blen += 4;
+      uint8_t plain[4096];
+      (void)receiveWpa(&w, bcn, blen, plain);
+      assert(w.dfsBeaconReady && serviceStaCsa(NULL, csaEfuse, &w, t0 + 100) == 0);
+      assert(fake.registers[0x522] == 0x6b && !w.csaPaused && !w.dfsBeaconWait);
     }
     puts("PASS: fake-USB STA CSA countdown, immediate, quiet TX pause/expiry, readback abort, VHT80 downgrade, invalid target rejection and DFS cap");
   }

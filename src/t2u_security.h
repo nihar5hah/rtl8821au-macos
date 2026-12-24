@@ -234,11 +234,14 @@ static int oweDeriveKeys(struct crypto_ecdh *ecdh, const uint8_t ownPub[32],
   if (!ecdh || !ownPub || !peerPub || !outPmk || !outPmkid) return -1;
   if (!memcmp(ownPub, peerPub, 32)) return -1; // Reject reflected public key.
   struct wpabuf *secret = crypto_ecdh_set_peerkey(ecdh, 0, peerPub, 32);
-  if (secret) secret = wpabuf_zeropad(secret, 32);
-  if (!secret || wpabuf_len(secret) != 32) {
+  if (!secret || wpabuf_len(secret) > 32) {
     if (secret) wpabuf_clear_free(secret);
     return -1;
   }
+  uint8_t z[32];
+  memset(z, 0, sizeof(z));
+  memcpy(z + (32 - wpabuf_len(secret)), wpabuf_head(secret), wpabuf_len(secret));
+  wpabuf_clear_free(secret);
   const uint8_t *c = isApRole ? peerPub : ownPub;
   const uint8_t *a = isApRole ? ownPub : peerPub;
   uint8_t pmkidHash[32], hkey[66], prk[32];
@@ -250,16 +253,16 @@ static int oweDeriveKeys(struct crypto_ecdh *ecdh, const uint8_t ownPub[32],
     memcpy(hkey, c, 32);
     memcpy(hkey + 32, a, 32);
     WPA_PUT_LE16(hkey + 64, OWE_DH_GROUP);
-    if (!hmac_sha256(hkey, sizeof(hkey), wpabuf_head(secret), wpabuf_len(secret), prk) &&
+    if (!hmac_sha256(hkey, sizeof(hkey), z, sizeof(z), prk) &&
         !hmac_sha256_kdf(prk, sizeof(prk), NULL, (const uint8_t *)info, sizeof(info) - 1, outPmk, 32)) {
       memcpy(outPmkid, pmkidHash, 16);
       res = 0;
     }
   }
+  forced_memzero(z, sizeof(z));
   forced_memzero(pmkidHash, sizeof(pmkidHash));
   forced_memzero(hkey, sizeof(hkey));
   forced_memzero(prk, sizeof(prk));
-  wpabuf_clear_free(secret);
   return res;
 }
 
@@ -283,11 +286,18 @@ static int oweProcessAssocResp(const struct Beacon *ap, const uint8_t *frame, si
     }
     p += (size_t)n + 2;
   }
-  if (rsnIe) {
+  if (!rsnIe) {
+    oweClearPending();
+    return -1;
+  }
+  {
     struct wpa_ie_data sec;
     if (wpa_parse_wpa_ie_rsn(rsnIe, rsnLen, &sec) ||
         !(sec.key_mgmt & WPA_KEY_MGMT_OWE) ||
-        !(sec.capabilities & WPA_CAPABILITY_MFPC)) {
+        !(sec.capabilities & WPA_CAPABILITY_MFPC) ||
+        !(sec.group_cipher & WPA_CIPHER_CCMP) ||
+        !(sec.pairwise_cipher & WPA_CIPHER_CCMP) ||
+        (sec.mgmt_group_cipher && !(sec.mgmt_group_cipher & WPA_CIPHER_AES_128_CMAC))) {
       oweClearPending();
       return -1;
     }
@@ -392,8 +402,8 @@ static bool selectApSecurity(const struct Beacon *ap, int *outAkm, unsigned *out
       akm = WPA_KEY_MGMT_PSK_SHA256;
     } else if ((sec.key_mgmt & WPA_KEY_MGMT_SAE) && secCfg.hasPassphrase) {
       akm = WPA_KEY_MGMT_SAE;
-    } else if (!tdWpa3 && (sec.key_mgmt & WPA_KEY_MGMT_OWE)) {
-      // Automatic upgrade on OWE (00:0f:ac:18) beacons when no PSK/SAE is offered.
+    } else if (!tdWpa3 && !secCfg.hasPassphrase && (sec.key_mgmt & WPA_KEY_MGMT_OWE)) {
+      // Automatic upgrade on OWE (00:0f:ac:18) beacons only when no passphrase was supplied.
       akm = WPA_KEY_MGMT_OWE;
     } else {
       return false;
@@ -494,7 +504,10 @@ static bool bipVerify(struct WpaSession *w, const uint8_t *frame, size_t length)
   const uint8_t *addr[3] = {aad, frame + 24, zeroMic};
   size_t len[3] = {sizeof(aad), (size_t)(mmie + 10 - (frame + 24)), sizeof(zeroMic)};
   uint8_t mac[16];
-  if (omac1_aes_128_vector(w->igtk[slot], 3, addr, len, mac)) return false;
+  if (omac1_aes_128_vector(w->igtk[slot], 3, addr, len, mac)) {
+    forced_memzero(mac, sizeof(mac));
+    return false;
+  }
   uint8_t diff = 0;
   for (unsigned i = 0; i < 8; i++) diff |= mac[i] ^ mmie[10 + i];
   forced_memzero(mac, sizeof(mac));
@@ -519,7 +532,10 @@ static size_t bipProtect(const uint8_t igtk[16], uint16_t keyId, uint64_t ipn,
   const uint8_t *addr[2] = {aad, frame + 24};
   size_t len[2] = {sizeof(aad), (lenNoFcs - 24) + 18};
   uint8_t mac[16];
-  if (omac1_aes_128_vector(igtk, 2, addr, len, mac)) return 0;
+  if (omac1_aes_128_vector(igtk, 2, addr, len, mac)) {
+    forced_memzero(mac, sizeof(mac));
+    return 0;
+  }
   memcpy(mmie + 10, mac, 8);
   forced_memzero(mac, sizeof(mac));
   return lenNoFcs + 18;
@@ -1208,10 +1224,13 @@ static int securitySelftest(void) {
   // RSN IE: CCMP group/pairwise, AKM = OWE (00:0f:ac:18), MFPC|MFPR, PMKID=0, BIP-CMAC-128.
   const uint8_t oweRsn[] = {48,26, 1,0, 0,15,172,4, 1,0, 0,15,172,4, 1,0, 0,15,172,18, 0xc0,0, 0,0, 0,15,172,6};
   memcpy(oweAp.rsn, oweRsn, sizeof(oweRsn)); oweAp.rsnLength = sizeof(oweRsn);
-  secCfg = (struct SecurityConfig){0}; // Auto mode must upgrade on OWE beacon.
+  secCfg = (struct SecurityConfig){0}; // Auto mode must upgrade on OWE beacon when no passphrase is given.
   int oweAkm = 0; unsigned oweMfp = 0; bool oweH2e = false;
   bool oweOk = selectApSecurity(&oweAp, &oweAkm, &oweMfp, &oweH2e) &&
                oweAkm == WPA_KEY_MGMT_OWE && oweMfp == 2 && !oweH2e;
+  // Auto mode with a supplied passphrase must NOT downgrade to unauthenticated OWE.
+  secCfg.hasPassphrase = true;
+  if (selectApSecurity(&oweAp, &oweAkm, &oweMfp, &oweH2e)) oweOk = false;
   // --owe rejects PSK AP and PMF_OFF.
   secCfg = (struct SecurityConfig){.oweMode=true};
   if (selectApSecurity(&pmfAp, &oweAkm, &oweMfp, &oweH2e)) oweOk = false;
@@ -1243,13 +1262,18 @@ static int securitySelftest(void) {
   if (!apEcdh || !apPubBuf || wpabuf_len(apPubBuf) != 32) oweOk = false;
   else {
     memcpy(apPub, wpabuf_head(apPubBuf), 32);
-    if (oweDeriveKeys(apEcdh, apPub, staOwe.ownPub, true, apPmk, apPmkid)) oweOk = false;
+    // Construct AssocResp without RSN IE: must be rejected (RFC 8110 §4.2).
+    uint8_t noRsnResp[96] = {0x10};
+    size_t nrp = 30 + oweBuildDhIe(apPub, noRsnResp + 30, sizeof(noRsnResp) - 34);
+    if (!owePrepareAssocReq() && oweProcessAssocResp(&oweAp, noRsnResp, nrp + 4) == 0) oweOk = false;
+    if (owePrepareAssocReq()) oweOk = false;
     // Construct AssocResp (24B hdr + 6B fixed + OWE RSN IE + OWE DH IE + 4B FCS).
     uint8_t resp[160] = {0x10};
     size_t rp = 30;
     memcpy(resp + rp, oweRsn, sizeof(oweRsn)); rp += sizeof(oweRsn);
     rp += oweBuildDhIe(apPub, resp + rp, sizeof(resp) - rp - 4);
     size_t respLen = rp + 4;
+    if (oweDeriveKeys(apEcdh, apPub, staOwe.ownPub, true, apPmk, apPmkid)) oweOk = false;
     if (oweProcessAssocResp(&oweAp, resp, respLen) ||
         !oweConsumePending(staPmk, staPmkid, &reusedOwe) || reusedOwe ||
         memcmp(staPmk, apPmk, 32) || memcmp(staPmkid, apPmkid, 16))

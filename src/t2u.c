@@ -2175,7 +2175,8 @@ struct WpaSession {
   bool edcaDirty;
   uint64_t rxDataRates[128], rxDataWidths[4];
   struct StaCsa csa; // Pending Channel Switch Announcement from AP beacons or CSA Action frames.
-  bool csaPaused; // True while HW TX queues (0x522=0xff) are held paused for mode=1 quiet or failed retune.
+  bool csaPaused; // True while HW TX queues (0x522=0xff) are held paused for mode=1 quiet, DFS beacon wait, or failed retune.
+  bool dfsBeaconWait, dfsBeaconReady; // Listen-before-talk gate after CSA to a DFS channel.
   uint32_t csaOldPaused;
   struct RxBa rxBa[8]; // One per EDCA TID.
   struct RxHeld *rxLoan; // Backs the last record from nextRx until the next call.
@@ -3076,6 +3077,8 @@ static size_t receiveWpa(struct WpaSession *w, const uint8_t *frame, size_t leng
       w->edcaDirty = true;
     }
     w->activeProtection = beacon.htOperation[2] & 3;
+    if (w->dfsBeaconWait && (!beacon.channel || beacon.channel == w->ap->channel))
+      w->dfsBeaconReady = true;
     w->lastLinkMs = now; w->linkBeacons++;
     return 0; // Availability only; this profile does not authenticate beacons.
   }
@@ -8864,7 +8867,7 @@ static int flushEapol(libusb_device_handle *usb, struct WpaSession *w) {
   uint8_t request[BA_FRAME];
   if (!wpaLinkAlive(w, now)) return LIBUSB_ERROR_ACCESS;
   TRY(syncWpaCam(usb, w));
-  if (staCsaQuiet(&w->csa)) return 0; // IEEE 802.11 CSA mode=1: hold TX until switch completes.
+  if (staCsaQuiet(&w->csa) || w->dfsBeaconWait) return 0; // Hold TX during CSA mode=1 quiet or DFS post-CSA beacon wait.
   if (w->saQueryReplyLen) {
     size_t n = w->saQueryReplyLen;
     w->saQueryReplyLen = 0;
@@ -9045,7 +9048,7 @@ static int ipTest(libusb_device_handle *usb, struct WpaSession *w, struct LeaseS
     if ((result = serviceStaCsa(usb, efuse, w, now)) < 0) break;
     result = flushEapol(usb, w);
     if (result < 0) break;
-    bool dataReady = w->state == WPA_COMPLETED && !staCsaQuiet(&w->csa);
+    bool dataReady = w->state == WPA_COMPLETED && !staCsaQuiet(&w->csa) && !w->dfsBeaconWait;
     if (phase == 0 && sent == 3 && elapsed >= 3000 && now >= nextSendAt) {
       phase = 1; sent = 0; elapsed = 0; start = now; nextSendAt = 0;
     }
@@ -9332,7 +9335,7 @@ rxWait:
             result = SESSION_LEASE_LOST; goto done;
           }
           if (phase > 0 && operation == 1 && target == lease->address && replies < 16 &&
-              !staCsaQuiet(&w->csa)) {
+              !staCsaQuiet(&w->csa) && !w->dfsBeaconWait) {
             arpPacket(packet, 2, w->own, lease->address, plain + 16, source);
             result = sendLeased(usb, w, s, plain + 16, packet, 36);
             if (result < 0) goto done;
@@ -9549,7 +9552,7 @@ static int dataTest(libusb_device_handle *usb, struct WpaSession *w, unsigned da
     if ((result = serviceStaCsa(usb, efuse, w, loopNowMs)) < 0) goto done;
     result = flushEapol(usb, w);
     if (result < 0) goto done;
-    if (w->state == WPA_COMPLETED && !staCsaQuiet(&w->csa) &&
+    if (w->state == WPA_COMPLETED && !staCsaQuiet(&w->csa) && !w->dfsBeaconWait &&
         (!sent || (sent == 1 && elapsed >= 4000) || (sent == 2 && elapsed >= 12000))) {
       if (type == 3 && !sent) requestedAt = monotonicMs();
       size_t length = dhcpPacket(packet, w->own, xid, type, &lease);
@@ -9639,7 +9642,7 @@ static int wpaTest(libusb_device_handle *usb, const struct Beacon *ap,
                     const uint8_t own[6], const uint8_t pmk[32], unsigned dataMode,
                     unsigned *firmwareBox, const uint8_t efuse[512]) {
   sidecarKeylogWritten = false;
-  if (sidecarKeylogFd >= 0 && pmk && sidecarKeylogWritePmk(pmk)) return LIBUSB_ERROR_IO;
+  if (sidecarKeylogFd >= 0 && pmk) (void)sidecarKeylogWritePmk(pmk);
   if (eloop_init()) return LIBUSB_ERROR_OTHER;
   struct WpaSession w = {0};
   unsigned rekeyBaseline = 0;
@@ -9982,7 +9985,15 @@ static int joinTest(libusb_device_handle *usb, const uint8_t efuse[512], const s
       } else {
         hasPendingSaePmkid = true;
         pmk = saePmk;
-        if (reusedOwe) puts("PASS: OWE PMKSA cache hit; reused cached PMK");
+        if (reusedOwe) {
+          puts("PASS: OWE PMKSA cache hit; reused cached PMK");
+        } else {
+          if (ap->hasCachedPmkid)
+            pmksaCacheRemove(ap->bssid, ap->ssid, ap->ssidLength, WPA_KEY_MGMT_OWE,
+                             ap->cachedPmkid);
+          ap->hasCachedPmkid = false;
+          usedCachedPmksa = false;
+        }
       }
     }
     if (result == 0 && qosTest) {
@@ -10184,6 +10195,13 @@ static int programStaTxPower(libusb_device_handle *usb, const uint8_t efuse[512]
 static int serviceStaCsa(libusb_device_handle *usb, const uint8_t efuse[512],
                          struct WpaSession *w, uint64_t now) {
   if (interrupted || !efuse || !w || !w->ap) return 0;
+  if (w->dfsBeaconWait && w->dfsBeaconReady) {
+    int resume = writeReg(usb, 0x522, 1, w->csaOldPaused);
+    if (resume < 0) return resume;
+    w->csaPaused = false;
+    w->dfsBeaconWait = false;
+    w->dfsBeaconReady = false;
+  }
   if (staCsaExpired(&w->csa, now)) {
     w->csa.pending = false;
     if (w->csaPaused) {
@@ -10284,9 +10302,18 @@ static int serviceStaCsa(libusb_device_handle *usb, const uint8_t efuse[512],
     w->csa.pending = false;
     return result;
   }
-  result = writeReg(usb, 0x522, 1, w->csaOldPaused);
-  if (result < 0) { w->csa.pending = false; return result; }
-  w->csaPaused = false;
+  if (managedChannel(target)) {
+    result = writeReg(usb, 0x522, 1, w->csaOldPaused);
+    if (result < 0) { w->csa.pending = false; return result; }
+    w->csaPaused = false;
+    w->dfsBeaconWait = false;
+    w->dfsBeaconReady = false;
+  } else {
+    // Listen-before-talk: keep TX paused on DFS target until a valid AP beacon is heard there.
+    w->csaPaused = true;
+    w->dfsBeaconWait = true;
+    w->dfsBeaconReady = false;
+  }
   // w->ap points to joinTest's mutable stack `negotiated` Beacon (verified caller).
   struct Beacon *mutableAp = (struct Beacon *)(uintptr_t)w->ap;
   *mutableAp = targetAp;
@@ -11371,13 +11398,14 @@ int main(int argc, char **argv) {
     putchar('\n');
     return 0;
   }
+  int endFlagsAt = INT_MAX;
   // Parse global flags anywhere on the command line until "--" (--json, --mac, --passphrase-fd, --ap-width, --wpa2-wpa3, --csa).
   if (argc >= 2 && strcmp(argv[1], "monitor-channels") != 0) {
     int out = 1;
     bool endFlags = false;
     for (int i = 1; i < argc; ) {
       if (!endFlags && !strcmp(argv[i], "--")) {
-        endFlags = true; i++;
+        endFlags = true; endFlagsAt = out; i++;
       } else if (!endFlags && !strcmp(argv[i], "--json")) {
         jsonOutput = true; i++;
       } else if (!endFlags && !strcmp(argv[i], "--mac")) {
@@ -11416,7 +11444,9 @@ int main(int argc, char **argv) {
       strcmp(argv[1], "monitor-inject") != 0 && strcmp(argv[1], "inject") != 0) {
     int out = 4;
     for (int i = 4; i < argc; ) {
-      if (!strcmp(argv[i], "--bssid")) {
+      if (i >= endFlagsAt) {
+        argv[out++] = argv[i++];
+      } else if (!strcmp(argv[i], "--bssid")) {
         if (i + 1 >= argc) return 2;
         const char *address = argv[i + 1];
         if (strlen(address) != 17 || hwaddr_aton(address, selectedBssid) ||
@@ -11877,10 +11907,13 @@ int main(int argc, char **argv) {
   int result = 0;
   bool openCapture = monitoring || (monInject && strcmp(monTxConfig.outPath, "none") != 0); // survey writes NDJSON, never a pcap
   bool sidecarOpened = false;
-  if (dataMode == 3 && tunnelStart()) { result = LIBUSB_ERROR_ACCESS; goto done; }
-  if (openCapture && captureOpen(&monitor, monInject ? monTxConfig.outPath : argv[5], monitorFilter)) {
-    result = SESSION_SETUP_FAILED;
-    goto done;
+  if (sidecarPcapPath[0] && sidecarKeylogPath[0]) {
+    struct stat lsPcap, lsKey;
+    if (lstat(sidecarPcapPath, &lsPcap) == 0 && lstat(sidecarKeylogPath, &lsKey) == 0 &&
+        lsPcap.st_dev == lsKey.st_dev && lsPcap.st_ino == lsKey.st_ino) {
+      fputs("sidecar: --monitor-pcap and --keylog must be different files\n", stderr);
+      result = SESSION_SETUP_FAILED; goto done;
+    }
   }
   if (sidecarPcapPath[0]) {
     sidecar.fd = sidecarOpenOutput(sidecarPcapPath);
@@ -11907,6 +11940,11 @@ int main(int argc, char **argv) {
       perror("sidecar --monitor-pcap"); result = SESSION_SETUP_FAILED; goto done;
     }
     sidecarOpened = true;
+  }
+  if (dataMode == 3 && tunnelStart()) { result = LIBUSB_ERROR_ACCESS; goto done; }
+  if (openCapture && captureOpen(&monitor, monInject ? monTxConfig.outPath : argv[5], monitorFilter)) {
+    result = SESSION_SETUP_FAILED;
+    goto done;
   }
   result = libusb_init(&context);
   if (result < 0) goto done;

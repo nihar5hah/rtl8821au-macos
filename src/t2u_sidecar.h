@@ -126,11 +126,15 @@ static int sidecarWriteRecord(struct SidecarState *s, const struct RxRecord *rx,
   // Synthesized TX MPDUs have no hardware RX TSFT, so reuse the last RX TSFT without mutating it.
   uint64_t tsft = s->haveTsf ? s->tsfExt : 0;
   if (updateTsf) {
-    tsft = s->haveTsf
-      ? s->tsfExt + (uint64_t)(int64_t)(int32_t)(rx->tsf - (uint32_t)s->tsfExt)
-      : (uint64_t)rx->tsf;
-    s->tsfExt = tsft;
-    s->haveTsf = true;
+    if (!s->haveTsf) {
+      tsft = (uint64_t)rx->tsf;
+      s->tsfExt = tsft;
+      s->haveTsf = true;
+    } else {
+      int32_t diff = (int32_t)(rx->tsf - (uint32_t)s->tsfExt);
+      if (diff > 0) s->tsfExt += (uint64_t)(uint32_t)diff;
+      tsft = s->tsfExt;
+    }
   }
   WPA_PUT_LE64(out + 16 + 8, tsft);
   sidecarPcapRecordHeader(nowWallUs, length, out);
