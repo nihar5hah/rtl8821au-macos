@@ -636,16 +636,25 @@ static bool capturePlan(unsigned channel, unsigned width, unsigned *center, unsi
   return capturePlanEx(channel, width, 0, center, subchannel);
 }
 
+#include "t2u_mon_stats.h"
+static int rssiOffsetDbm; // User calibration offset vs reference receiver (0 = raw chip estimate).
+
 struct Monitor {
   unsigned channel, seconds, width, center, subchannel, l1Threshold;
   int secondaryDir;
   uint8_t hopChannels[COUNT(channels)];
   unsigned hopCount, hopMs;
-  bool streaming;
+  bool streaming, tsfTime, survey;
   pcap_t *pcap;
   pcap_dumper_t *dumper;
   struct bpf_program filter;
   uint64_t saved, types[4], badFcs, dataWidths[3], dataRates[3], tsft;
+  struct MonTsfClock tsfClock;
+  struct timeval tsfEpoch; // Wall clock at the first frame's TSF for --tsf pcap timestamps.
+  uint64_t filtered, unencodable, tsfAnchorUs, tsfLastHeaderUs;
+  uint64_t usbBytes, usbReads, usbTimeouts, usbErrors, usbOverflows, rxDmaOverflows;
+  uint64_t malformedBytes;
+  uint32_t rxDmaStatus, rxPktNum, rxDmaRxNum, rxFovwCount; // Last-read hardware status values.
 };
 
 static int captureHealth(struct Monitor *m) {
@@ -739,7 +748,7 @@ static size_t radiotapPacket(const struct RxRecord *rx, unsigned channel, uint8_
   WPA_PUT_LE16(packet + 2, headerLength);
   WPA_PUT_LE32(packet + 4, 0x0b | (legacy ? 4 : 0) | (ht ? 1u << 19 : 0) |
                (rx->hasSignal ? 1u << 5 : 0) | (vht ? 1u << 21 : 0));
-  WPA_PUT_LE64(packet + 8, rx->tsf);
+  WPA_PUT_LE64(packet + 8, rx->tsf); // Extended 64-bit hardware TSF; captureRecord overwrites with monotonic extension.
   packet[16] = 0x10; // Raw frame includes the FCS; never strip or decrypt it.
   if (rx->frame[1] & 0x40) packet[16] |= 4;
   uint32_t actual = (uint32_t)crc32(0, rx->frame, (uInt)rx->length - 4);
@@ -751,7 +760,7 @@ static size_t radiotapPacket(const struct RxRecord *rx, unsigned channel, uint8_
   if (ht || vht) flags |= channel > 14 ? 0x40 : 0x400; // OFDM, or 2.4 GHz mixed, as Linux.
   WPA_PUT_LE16(packet + 20, flags);
   if (rx->hasSignal) {
-    int dbm = rx->signalDbm;
+    int dbm = rx->signalDbm + rssiOffsetDbm; // User reference calibration offset (default 0 = raw chip estimate).
     packet[22] = (uint8_t)(int8_t)(dbm < -110 ? -110 : dbm > 17 ? 17 : dbm);
   }
   if (ht) {
@@ -781,16 +790,36 @@ static unsigned receivedChannel(const struct Monitor *m, const struct RxRecord *
   return (unsigned)((int)m->center + offsets[rx->subchannel]);
 }
 
+// Pure --tsf pcap header time mapping: anchor the first frame's extended TSF to
+// session wall clock (gettimeofday), then add TSF delta in microseconds. Keeps
+// pcap timestamps on a wall-clock timeline with hardware inter-frame spacing and
+// strictly non-decreasing per-frame times (clamped to >= last mapped time).
+static struct timeval monTsfHeaderTime(struct Monitor *m, uint64_t tsft) {
+  int64_t us = (int64_t)(tsft - m->tsfAnchorUs);
+  if (us < 0) us = 0;
+  uint64_t baseSec = m->tsfEpoch.tv_sec > 0 ? (uint64_t)m->tsfEpoch.tv_sec : 0;
+  uint64_t baseUsec = m->tsfEpoch.tv_usec > 0 ? (uint64_t)m->tsfEpoch.tv_usec : 0;
+  uint64_t totalUs = baseSec * 1000000ull + baseUsec + (uint64_t)us;
+  if (m->tsfLastHeaderUs && totalUs < m->tsfLastHeaderUs) totalUs = m->tsfLastHeaderUs;
+  m->tsfLastHeaderUs = totalUs;
+  return (struct timeval){.tv_sec=(time_t)(totalUs / 1000000ull), .tv_usec=(suseconds_t)(totalUs % 1000000ull)};
+}
+
 static int captureRecord(struct Monitor *m, const struct RxRecord *rx) {
   uint8_t packet[16419];
   size_t length = radiotapPacket(rx, receivedChannel(m, rx), packet);
-  if (!length) return 0;
+  if (!length) { m->unencodable++; return 0; }
+  uint64_t extended = monTsfExtend(&m->tsfClock, rx->tsf);
+  if (m->tsfTime && !m->tsfLastHeaderUs) {
+    if (gettimeofday(&m->tsfEpoch, NULL)) return -1;
+    m->tsfAnchorUs = extended;
+  }
+  m->tsft = extended; // Always carries the extended 64-bit hardware TSF.
+  WPA_PUT_LE64(packet + 8, extended);
   struct pcap_pkthdr header = {.caplen=(bpf_u_int32)length, .len=(bpf_u_int32)length};
-  if (gettimeofday(&header.ts, NULL)) return -1; // Host receive time; the radio clock is in TSFT.
-  // The descriptor has 32 bits; count the wraps, one every 71 minutes.
-  m->tsft = m->tsft ? m->tsft + (uint64_t)(int64_t)(int32_t)(rx->tsf - (uint32_t)m->tsft) : rx->tsf;
-  WPA_PUT_LE64(packet + 8, m->tsft);
-  if (!pcap_offline_filter(&m->filter, &header, packet)) return 0;
+  if (m->tsfTime) header.ts = monTsfHeaderTime(m, extended);
+  else if (gettimeofday(&header.ts, NULL)) return -1; // Host receive time; radio clock is in TSFT.
+  if (!pcap_offline_filter(&m->filter, &header, packet)) { m->filtered++; return 0; }
   pcap_dump((u_char *)m->dumper, &header, packet);
   if (ferror(pcap_dump_file(m->dumper))) return -1;
   // ponytail: backpressure ends the stream; add a bounded queue for burst buffering if needed.
@@ -807,6 +836,35 @@ static int captureRecord(struct Monitor *m, const struct RxRecord *rx) {
       else if (rx->rate < 44) m->dataRates[1]++;
       else if (rx->rate < 84) m->dataRates[2]++;
     }
+  }
+  return 0;
+}
+
+// Account one raw RX bulk buffer into frame/byte counters and optionally capture
+// each decoded non-C2H record in a single pass. Returns -1 only on capture I/O failure.
+static int monitorAccountBuffer(struct Monitor *m, const uint8_t *buf, int received,
+                                bool capture, uint64_t *frames, uint64_t *malformed,
+                                uint64_t *events) {
+  if (received <= 0) return 0;
+  m->usbBytes += (uint64_t)received;
+  m->usbReads++;
+  if (received >= 32768 /* RX_BYTES bulk buffer */) m->usbOverflows++; // Full-size USB URB may have truncated the burst.
+  size_t offset = 0;
+  while (offset + 24 <= (size_t)received) {
+    struct RxRecord rx;
+    if (decodeRx(buf + offset, (size_t)received - offset, &rx)) {
+      (*malformed)++;
+      m->malformedBytes += (uint64_t)((size_t)received - offset);
+      return 0;
+    }
+    offset += rx.consumed;
+    if (rx.c2h) { (*events)++; continue; }
+    (*frames)++;
+    if (capture && captureRecord(m, &rx)) return -1;
+  }
+  if (offset < (size_t)received) { // Trailing fragment shorter than a 24-byte RX descriptor.
+    (*malformed)++;
+    m->malformedBytes += (uint64_t)((size_t)received - offset);
   }
   return 0;
 }
@@ -961,6 +1019,7 @@ static int monitorSelftest(void) {
   if (!m.dumper) goto done;
   uint8_t frame[48] = {0x80}, packet[16419];
   frame[4] = 2; frame[10] = 4;
+  uint8_t descriptor[72] = {48};
   struct RxRecord rx = {.frame=frame, .length=sizeof(frame), .rate=4};
   WPA_PUT_LE32(frame + 44, (uint32_t)crc32(0, frame, 44));
   rx.tsf = 0x89abcdef;
@@ -979,12 +1038,15 @@ static int monitorSelftest(void) {
       m.types[2] != 1 || m.badFcs || m.dataWidths[0] != 1 || m.dataRates[0] != 1) goto done;
   frame[47] ^= 1;
   rx.tsf = 5; // The 32-bit clock wrapped since the last frame.
-  if (captureRecord(&m, &rx) || m.tsft != 0x100000005 || m.badFcs != 1 || m.dataWidths[0] != 1) goto done;
+  if (captureRecord(&m, &rx) || m.tsft != 0x100000005 || m.tsfClock.wraps != 1 ||
+      m.badFcs != 1 || m.dataWidths[0] != 1) goto done;
+  WPA_PUT_LE32(frame + 44, (uint32_t)crc32(0, frame, 44)); frame[1] = 0;
   rx.rate = 84; // Unknown rate is omitted, never relabeled as a legacy rate.
-  if (radiotapPacket(&rx, 1, packet) != 70 || WPA_GET_LE32(packet + 4) != 11 ||
+  if (radiotapPacket(&rx, 1, packet) != 70 || WPA_GET_LE32(packet + 4) != 0x0b ||
       WPA_GET_LE16(packet + 18) != 2412 || WPA_GET_LE16(packet + 20) != 0x80) goto done;
   rx.rate = 12;
-  if (radiotapPacket(&rx, 1, packet) != 73 || WPA_GET_LE16(packet + 20) != 0x480) goto done;
+  if (radiotapPacket(&rx, 1, packet) != 73 || WPA_GET_LE16(packet + 20) != 0x480 ||
+      WPA_GET_LE32(packet + 4) != 0x8000b) goto done;
   rx.rate = 84;
   rx.c2h = true;
   if (radiotapPacket(&rx, 1, packet)) goto done;
@@ -993,7 +1055,7 @@ static int monitorSelftest(void) {
   pcap_freecode(&m.filter);
   if (pcap_compile(m.pcap, &m.filter, "wlan type mgt", 1, PCAP_NETMASK_UNKNOWN)) goto done;
   rx.length = 48;
-  if (captureRecord(&m, &rx) || m.saved != 4 || pcap_dump_flush(m.dumper)) goto done;
+  if (captureRecord(&m, &rx) || m.saved != 4 || m.filtered != 1 || pcap_dump_flush(m.dumper)) goto done;
   if (fseek(file, 0, SEEK_SET)) goto done;
   char error[PCAP_ERRBUF_SIZE];
   reader = pcap_open_offline(descriptorPath, error);
@@ -1010,13 +1072,17 @@ static int monitorSelftest(void) {
   if (pcap_next_ex(reader, &header, &data) != -2) goto done;
   pcap_freecode(&m.filter);
   if (pcap_compile(m.pcap, &m.filter, "wlan type data", 1, PCAP_NETMASK_UNKNOWN)) goto done;
-  frame[0] = 8; frame[1] = 0;
-  WPA_PUT_LE32(frame + 44, (uint32_t)crc32(0, frame, 44));
-  uint8_t descriptor[72] = {48};
-  memcpy(descriptor + 24, frame, sizeof(frame));
+
+  // Strict present-bit-only walker: walks ONLY it_present per radiotap spec
+  // align/size and verifies no unexplained bytes exist between fields or before MPDU.
+  const struct { uint8_t align, size; } specs[22] = {
+    [0]={8,8}, [1]={1,1}, [2]={1,1}, [3]={2,4}, [5]={1,1}, [19]={1,3}, [21]={2,12}
+  };
   for (unsigned rate = 0; rate < 128; rate++) {
     for (unsigned bw = 0; bw < 4; bw++) {
-      WPA_PUT_LE32(descriptor + 12, 0xffffff80u | rate);
+      frame[0] = 8; frame[1] = 0; WPA_PUT_LE32(frame + 44, (uint32_t)crc32(0, frame, 44));
+      memcpy(descriptor + 24, frame, sizeof(frame));
+      WPA_PUT_LE32(descriptor, (1u << 26) | 48); WPA_PUT_LE32(descriptor + 12, rate);
       WPA_PUT_LE32(descriptor + 16, 0xffffffcfu | (bw << 4));
       struct RxRecord decoded;
       unsigned expectedBw = rate < 4 ? 0 : bw;
@@ -1024,15 +1090,43 @@ static int monitorSelftest(void) {
           decoded.bandwidth != expectedBw) goto done;
       bool ht = rate >= 12 && rate < 44;
       bool vht = rate >= 44 && rate < 84;
-      size_t radioLength = vht ? 34 : ht ? 25 : 22;
-      if (radiotapPacket(&decoded, 36, packet) != radioLength + sizeof(frame) ||
-          WPA_GET_LE16(packet + 2) != radioLength ||
-          WPA_GET_LE16(packet + 20) != (rate < 4 ? 0x120 : rate < 84 ? 0x140 : 0x100) ||
-          WPA_GET_LE32(packet + 4) != (0x0bu | (rate < 12 ? 4u : 0) | (ht ? 1u << 19 : 0) |
-                                      (vht ? 1u << 21 : 0)) ||
-          memcmp(packet + radioLength, frame, sizeof(frame))) goto done;
-      if (ht && (packet[22] != (0x16 | (bw < 2 ? 1 : 0)) ||
-                 packet[23] != (0x14 | (bw < 2 ? bw : 0)) || packet[24] != rate - 12)) goto done;
+      decoded.hasSignal = (rate & 1) && rate < 84;
+      decoded.signalDbm = -55;
+      for (int rssiOff = -3; rssiOff <= 3; rssiOff += 6) {
+        rssiOffsetDbm = rssiOff;
+        uint32_t wantPresent = 0x0b | (rate < 12 ? 4u : 0) | (ht ? 1u << 19 : 0) |
+                               (vht ? 1u << 21 : 0) | (decoded.hasSignal ? 32u : 0);
+        if (radiotapPacket(&decoded, 36, packet) == 0) goto done;
+        uint32_t gotPresent = WPA_GET_LE32(packet + 4);
+        uint16_t hlen = WPA_GET_LE16(packet + 2);
+        if (gotPresent != wantPresent) goto done;
+        size_t pos = 8;
+        for (unsigned bit = 0; bit < 22; bit++) {
+          if (!(gotPresent & (1u << bit))) continue;
+          pos = (pos + specs[bit].align - 1) & ~(size_t)(specs[bit].align - 1);
+          if (bit == 0 && WPA_GET_LE64(packet + pos) != decoded.tsf) goto done;
+          if (bit == 1) {
+            uint8_t wantFlags = 0x10 | ((frame[1] & 0x40) ? 4 : 0);
+            if (decoded.crcError || (uint32_t)crc32(0, frame, (uInt)sizeof(frame) - 4) != WPA_GET_LE32(frame + sizeof(frame) - 4)) wantFlags |= 0x40;
+            if (packet[pos] != wantFlags) goto done;
+          }
+          if (bit == 2 && rate >= 12) goto done;
+          if (bit == 3 && (WPA_GET_LE16(packet + pos) != 5180 || !(WPA_GET_LE16(packet + pos + 2) & 0x100))) goto done;
+          if (bit == 5) {
+            int dbm = decoded.signalDbm + rssiOffsetDbm;
+            if (packet[pos] != (uint8_t)(int8_t)dbm) goto done;
+          }
+          if (bit == 19 && (packet[pos] != (0x16 | (expectedBw < 2 ? 1 : 0)) ||
+                            packet[pos + 2] != rate - 12)) goto done;
+          if (bit == 21 && (WPA_GET_LE16(packet + pos) != (expectedBw < 3 ? 0x45 : 5) ||
+                            packet[pos + 3] != (expectedBw < 3 ? (const uint8_t[]){0,1,4}[expectedBw] : 0) ||
+                            packet[pos + 4] != (((rate - 44) % 10 << 4) | ((rate - 44) / 10 + 1)))) goto done;
+          pos += specs[bit].size;
+        }
+        if (pos != hlen || hlen + sizeof(frame) > sizeof(packet) ||
+            memcmp(packet + hlen, frame, sizeof(frame))) goto done;
+      }
+      rssiOffsetDbm = 0;
       memset(m.dataWidths, 0, sizeof(m.dataWidths)); memset(m.dataRates, 0, sizeof(m.dataRates));
       uint64_t saved = m.saved;
       if (captureRecord(&m, &decoded) || m.saved != saved + 1) goto done;
@@ -1041,7 +1135,6 @@ static int monitorSelftest(void) {
           m.dataRates[2] != (rate >= 44 && rate < 84)) goto done;
     }
   }
-  memset(m.dataWidths, 0, sizeof(m.dataWidths)); memset(m.dataRates, 0, sizeof(m.dataRates));
   for (unsigned rate = 12; rate < 44; rate++) {
     for (unsigned bits = 0; bits < 32; bits++) {
       unsigned bw = bits >> 3, coding = bits & 7;
@@ -1051,7 +1144,7 @@ static int monitorSelftest(void) {
       if (decodeRx(descriptor, sizeof(descriptor), &decoded)) goto done;
       for (unsigned signal = 0; signal < 2; signal++) {
         decoded.hasSignal = signal; decoded.signalDbm = -50;
-        size_t off = 22 + signal;
+        size_t off = 22 + signal; // CHANNEL(18..21), DBM(22), MCS align 1 -> 22+signal.
         if (radiotapPacket(&decoded, 36, packet) != off + 3 + sizeof(frame) ||
             packet[off] != (bw < 2 ? 0x17 : 0x16) ||
             packet[off + 1] != ((bw < 2 ? bw : 0) | (coding & 1 ? 4 : 0) |
@@ -1071,7 +1164,7 @@ static int monitorSelftest(void) {
           decoded.codingFlags != coding || decoded.bandwidth != bw) goto done;
       for (unsigned signal = 0; signal < 2; signal++) {
         decoded.hasSignal = signal; decoded.signalDbm = -50;
-        unsigned off = signal ? 24 : 22;
+        unsigned off = signal ? 24 : 22; // VHT align 2.
         if (radiotapPacket(&decoded, 36, packet) != off + 12 + sizeof(frame) ||
             WPA_GET_LE16(packet + off) != (bw < 3 ? 0x45 : 5) ||
             packet[off + 2] != (((coding & 1) << 2) | ((coding >> 2) & 1)) ||
@@ -1146,6 +1239,113 @@ static int monitorSelftest(void) {
       memcmp(packet + 36, maximumFrame, sizeof(maximumFrame))) goto done;
   rx.length++;
   if (radiotapPacket(&rx, 36, packet)) goto done;
+  // --tsf pcap timestamp mapping uses hardware inter-frame deltas and stays monotonic.
+  m.tsfTime = true; m.tsfClock = (struct MonTsfClock){0};
+  m.tsfEpoch = (struct timeval){0}; m.tsfLastHeaderUs = 0; m.tsfAnchorUs = 0;
+  rx = (struct RxRecord){.frame=frame, .length=48, .rate=12, .tsf=1000};
+  frame[0] = 8;
+  if (captureRecord(&m, &rx) || !m.tsfLastHeaderUs) goto done;
+  uint64_t firstHdr = m.tsfLastHeaderUs;
+  rx.tsf = 3500;
+  if (captureRecord(&m, &rx) || m.tsfLastHeaderUs - firstHdr != 2500) goto done;
+  m.tsfTime = false;
+  if (monStatsSelftest()) goto done;
+  // Pure buffer loss accounting: malformed descriptor tail, truncated <24B tail, and exact identity.
+  uint8_t rawBuf[512] = {0};
+  WPA_PUT_LE32(rawBuf, 48); WPA_PUT_LE32(rawBuf + 12, 4); WPA_PUT_LE32(rawBuf + 20, 1000);
+  memcpy(rawBuf + 24, frame, 48);
+  size_t rec1 = 72; // (24+48+7)&~7 = 72
+  WPA_PUT_LE32(rawBuf + rec1, 400); WPA_PUT_LE32(rawBuf + rec1 + 12, 4); // Malformed second record.
+  struct Monitor bm = {.channel=36, .width=20};
+  uint64_t bframes = 0, bmal = 0, bev = 0;
+  if (monitorAccountBuffer(&bm, rawBuf, (int)(rec1 + 40), false, &bframes, &bmal, &bev) ||
+      bframes != 1 || bmal != 1 || bm.usbBytes != rec1 + 40 || bm.malformedBytes != 40) goto done;
+  if (monitorAccountBuffer(&bm, rawBuf, (int)(rec1 + 10), false, &bframes, &bmal, &bev) ||
+      bframes != 2 || bmal != 2 || bm.malformedBytes != 50) goto done;
+  struct SurveySample ss0 = {.ofdmFa=100, .ofdmCca=500, .igi=40}, ss1 = {.ofdmFa=130, .ofdmCca=800, .igi=42};
+  unsigned bPct; uint32_t faD, ccD; int rD, nD; bool hasR; double fRate;
+  surveyCompute(&ss0, &ss1, 500, 0, 0, 0, &bPct, &faD, &ccD, &rD, &hasR, &nD, &fRate);
+  if (faD != 30 || ccD != 300 || bPct != 3 || hasR || !(fRate > 59.0 && fRate < 61.0) || nD != -68) goto done;
+  // Extended TSF in PCAP + monotonic --tsf pcap header timestamps across 32-bit wrap and small backward step.
+  FILE *tsfFile = tmpfile();
+  pcap_t *tsfDead = pcap_open_dead(DLT_IEEE802_11_RADIO, 65535);
+  bool tsfOk = false;
+  struct Monitor tm = {.channel=36, .width=20, .tsfTime=true, .pcap=tsfDead};
+  if (tsfFile && tsfDead && !pcap_compile(tsfDead, &tm.filter, "", 1, PCAP_NETMASK_UNKNOWN)) {
+    char tsfFdPath[32];
+    snprintf(tsfFdPath, sizeof(tsfFdPath), "/dev/fd/%d", fileno(tsfFile));
+    tm.dumper = pcap_dump_open(tsfDead, tsfFdPath);
+    if (tm.dumper) {
+      rx = (struct RxRecord){.frame=frame, .length=48, .rate=12};
+      uint32_t tsfVals[3] = {0xfffffff0u, 0x40u, 0x10u};
+      tsfOk = true;
+      for (unsigned i = 0; i < 3; i++) {
+        rx.tsf = tsfVals[i];
+        if (captureRecord(&tm, &rx)) { tsfOk = false; break; }
+      }
+      if (tsfOk && (pcap_dump_flush(tm.dumper) < 0 || fseek(tsfFile, 0, SEEK_SET))) tsfOk = false;
+      if (tsfOk) {
+        pcap_t *tsfReader = pcap_open_offline(tsfFdPath, error);
+        if (!tsfReader) tsfOk = false;
+        else {
+          uint64_t prevHeaderUs = 0, prevTsft = 0;
+          for (unsigned i = 0; i < 3; i++) {
+            struct pcap_pkthdr *th; const u_char *td;
+            if (pcap_next_ex(tsfReader, &th, &td) != 1) { tsfOk = false; break; }
+            uint64_t hu = (uint64_t)th->ts.tv_sec * 1000000ull + (uint64_t)th->ts.tv_usec;
+            uint64_t rt = WPA_GET_LE64(td + 8);
+            if ((i && (hu < prevHeaderUs || rt < prevTsft)) || (i == 1 && rt != 0x100000040ull)) tsfOk = false;
+            prevHeaderUs = hu; prevTsft = rt;
+          }
+          pcap_close(tsfReader);
+        }
+      }
+    }
+  }
+  if (captureClose(&tm)) tsfOk = false;
+  if (tsfFile && fclose(tsfFile)) tsfOk = false;
+  if (!tsfOk) goto done;
+  // Optional export of synthetic radiotap headers for external tcpdump/Python verification.
+  const char *exportPath = getenv("T2U_SELFTEST_EXPORT_PCAP");
+  if (exportPath) {
+    uint8_t ef[64] = {8, 0}; // Data frame, non-null body, valid FCS.
+    WPA_PUT_LE32(ef + 24, 0x08070605u);
+    for (unsigned i = 28; i < 44; i++) ef[i] = (uint8_t)(i * 3);
+    WPA_PUT_LE32(ef + 44, (uint32_t)crc32(0, ef, 44));
+    struct RxRecord sample = {.frame=ef, .length=48, .rate=4, .tsf=1000000};
+    struct { unsigned rate, bw, coding; int dbm; int corruptCrc; uint32_t tsf; } rows[] = {
+      {4,0,0,-45,0,1000000u}, {0,0,0,0,0,1001200u}, {0,0,0,-72,0,1002400u}, {4,0,0,-60,1,1003600u},
+      {12,0,0,-60,0,1004800u}, {15,1,1,-58,0,1006000u}, {12,0,0,0,0,1007200u},
+      {15,1,3,-52,0,1008400u}, // HT40+signal+SGI+LDPC
+      {44,0,0,-70,0,1009600u}, {48,1,4,-64,0,1010800u}, // VHT20, VHT40+STBC
+      {46,2,3,-68,0,0x80000000u}, {53,2,1,0,0,0xfffffff0u}, // VHT80+SGI+LDPC, VHT80+SGI before 32-bit wrap
+      {4,0,0,-45,0,0x40u} // Corrupt payload after CRC computed -> bad CRC, wrapped 64-bit TSF (0x100000040).
+    };
+    pcap_dumper_t *ed = pcap_dump_open(m.pcap, exportPath);
+    if (!ed) goto done;
+    struct MonTsfClock expClock = {0};
+    bool expOk = true;
+    for (unsigned i = 0; i < COUNT(rows); i++) {
+      uint8_t efLocal[64];
+      memcpy(efLocal, ef, sizeof(efLocal));
+      sample.frame = efLocal; sample.length = 48;
+      sample.rate = (uint8_t)rows[i].rate; sample.bandwidth = (uint8_t)rows[i].bw;
+      sample.codingFlags = (uint8_t)rows[i].coding;
+      sample.hasSignal = rows[i].dbm != 0; sample.signalDbm = (int8_t)rows[i].dbm;
+      sample.crcError = rows[i].corruptCrc != 0;
+      if (i == COUNT(rows) - 1) efLocal[30] ^= 1; // Corrupt payload after CRC computed -> bad CRC.
+      sample.tsf = rows[i].tsf;
+      uint8_t pkt[16419];
+      size_t len = radiotapPacket(&sample, rows[i].rate < 12 ? 1 : 36, pkt);
+      if (!len) { expOk = false; break; }
+      WPA_PUT_LE64(pkt + 8, monTsfExtend(&expClock, rows[i].tsf));
+      struct pcap_pkthdr ph = {.ts={1700000000 + (time_t)i, (suseconds_t)(i * 1200)}, .caplen=(bpf_u_int32)len, .len=(bpf_u_int32)len};
+      pcap_dump((u_char *)ed, &ph, pkt);
+    }
+    if (pcap_dump_flush(ed) < 0) expOk = false;
+    pcap_dump_close(ed);
+    if (!expOk) goto done;
+  }
   // Empty filter compiles as match-all and existing regular capture files are overwritten (symlinks refused).
   char capDir[] = "/tmp/t2u-capopen.XXXXXX";
   if (!mkdtemp(capDir)) goto done;
@@ -9128,7 +9328,227 @@ static int monitorReadback(libusb_device_handle *usb, const struct Monitor *m) {
   return radioChannelReadbackDir(usb, m->channel, m->width, m->secondaryDir, m->l1Threshold);
 }
 
+// Non-aborting RX DMA / FIFO read-only counter snapshot. Never fails monitor on
+// counter-read hiccups; counts read failures into usbErrors. Registers:
+// 0x0284 REG_RXPKT_NUM, 0x0288 REG_RXDMA_STATUS, 0x00bc HISR1 (bit8 RXFOVW is
+// sticky interrupt status on PCI/SDIO; on USB we only report its raw read value
+// and never write-clear it).
+static void monitorReadLossCounters(libusb_device_handle *usb, struct Monitor *m) {
+  uint32_t v;
+  if (!readReg(usb, 0x0284, 4, &v)) { m->rxPktNum = v; m->rxDmaRxNum = v & 0xffffu; }
+  else m->usbErrors++;
+  if (!readReg(usb, 0x0288, 4, &v)) m->rxDmaStatus = v;
+  else m->usbErrors++;
+  if (!readReg(usb, 0x00bc, 4, &v)) m->rxFovwCount += (v >> 8) & 1u;
+  else m->usbErrors++;
+}
+
+static void monitorPrintSummary(const struct Monitor *m, uint64_t frames, uint64_t malformed,
+                                uint64_t events, uint64_t hops, uint64_t durationMs) {
+  printf("monitor summary: received=%llu saved=%llu management=%llu control=%llu data=%llu "
+         "other=%llu bad_fcs=%llu malformed=%llu firmware_events=%llu hops=%llu\n",
+         (unsigned long long)frames, (unsigned long long)m->saved,
+         (unsigned long long)m->types[0], (unsigned long long)m->types[1],
+         (unsigned long long)m->types[2], (unsigned long long)m->types[3],
+         (unsigned long long)m->badFcs, (unsigned long long)malformed, (unsigned long long)events,
+         (unsigned long long)hops);
+  printf("captured valid payload data, RX descriptor reports: bw20=%llu bw40=%llu bw80=%llu "
+         "legacy=%llu HT=%llu VHT=%llu; not measured throughput\n",
+         (unsigned long long)m->dataWidths[0], (unsigned long long)m->dataWidths[1],
+         (unsigned long long)m->dataWidths[2], (unsigned long long)m->dataRates[0],
+         (unsigned long long)m->dataRates[1], (unsigned long long)m->dataRates[2]);
+  printf("monitor loss/clock accounting: saved=%llu filtered=%llu unencodable=%llu "
+         "(received=%llu = saved+filtered+unencodable) malformed_bytes=%llu "
+         "usb_bytes=%llu usb_reads=%llu usb_timeouts=%llu usb_errors=%llu usb_overflows=%llu "
+         "rx_dma_status=0x%08x rx_pkt_num=%u rx_fovw_observations=%llu "
+         "tsft_wraps=%llu tsf_last=%llu tsf_pcap_time=%s rssi_offset_dbm=%d "
+         "rssi_source=%s reorder_held=0 reorder_dropped=0\n",
+         (unsigned long long)m->saved, (unsigned long long)m->filtered,
+         (unsigned long long)m->unencodable, (unsigned long long)frames,
+         (unsigned long long)m->malformedBytes, (unsigned long long)m->usbBytes,
+         (unsigned long long)m->usbReads, (unsigned long long)m->usbTimeouts,
+         (unsigned long long)m->usbErrors, (unsigned long long)m->usbOverflows,
+         m->rxDmaStatus, m->rxDmaRxNum, (unsigned long long)m->rxFovwCount,
+         (unsigned long long)m->tsfClock.wraps, (unsigned long long)m->tsfClock.tsft,
+         m->tsfTime ? "tsf" : "host", rssiOffsetDbm, rssiOffsetDbm ? "user_calibrated" : "chip_estimate");
+  if (jsonOutput) {
+    printf("{\"type\":\"monitor_summary\",\"received\":%llu,\"saved\":%llu,\"filtered\":%llu,"
+           "\"unencodable\":%llu,\"management\":%llu,\"control\":%llu,\"data\":%llu,\"other\":%llu,"
+           "\"bw20\":%llu,\"bw40\":%llu,\"bw80\":%llu,\"legacy\":%llu,\"ht\":%llu,\"vht\":%llu,"
+           "\"hops\":%llu,\"malformed\":%llu,\"malformed_bytes\":%llu,"
+           "\"firmware_events\":%llu,\"bad_fcs\":%llu,\"usb_bytes\":%llu,\"usb_reads\":%llu,"
+           "\"usb_timeouts\":%llu,\"usb_errors\":%llu,\"usb_overflows\":%llu,"
+           "\"rx_dma_status\":%u,\"rx_pkt_num\":%u,\"rx_fovw_observations\":%llu,"
+           "\"tsf_wraps\":%llu,\"tsft_us\":%llu,"
+           "\"tsf_pcap_time\":%s,\"rssi_offset_dbm\":%d,\"rssi_source\":\"%s\",\"duration_ms\":%llu}\n",
+           (unsigned long long)frames, (unsigned long long)m->saved,
+           (unsigned long long)m->filtered, (unsigned long long)m->unencodable,
+           (unsigned long long)m->types[0], (unsigned long long)m->types[1],
+           (unsigned long long)m->types[2], (unsigned long long)m->types[3],
+           (unsigned long long)m->dataWidths[0], (unsigned long long)m->dataWidths[1],
+           (unsigned long long)m->dataWidths[2], (unsigned long long)m->dataRates[0],
+           (unsigned long long)m->dataRates[1], (unsigned long long)m->dataRates[2],
+           (unsigned long long)hops, (unsigned long long)malformed,
+           (unsigned long long)m->malformedBytes, (unsigned long long)events,
+           (unsigned long long)m->badFcs, (unsigned long long)m->usbBytes,
+           (unsigned long long)m->usbReads, (unsigned long long)m->usbTimeouts,
+           (unsigned long long)m->usbErrors, (unsigned long long)m->usbOverflows,
+           m->rxDmaStatus, m->rxDmaRxNum, (unsigned long long)m->rxFovwCount,
+           (unsigned long long)m->tsfClock.wraps, (unsigned long long)m->tsfClock.tsft,
+           m->tsfTime ? "true" : "false", rssiOffsetDbm,
+           rssiOffsetDbm ? "user_calibrated" : "chip_estimate", (unsigned long long)durationMs);
+  }
+}
+
+// Read-only channel survey snapshots: pure read-only register reads and unsigned 16-bit wrap deltas
+// (no CCA control writes or counter-reset toggles in survey). Noise proxy uses BB IGI (0x0c50).
+static int surveySnapshot(libusb_device_handle *usb, struct SurveySample *out) {
+  uint32_t rxpsel = 0, ofdmFa = 0, cckFa = 0, ccaOfdm = 0, ccaCck = 0, igi = 0;
+  TRY(readReg(usb, 0x0808, 4, &rxpsel));
+  TRY(readReg(usb, 0x0f48, 2, &ofdmFa)); // REG_FA_OFDM
+  out->cckEnable = (rxpsel & (1u << 28)) != 0;
+  if (out->cckEnable) TRY(readReg(usb, 0x0a5c, 2, &cckFa)); // REG_FA_CCK
+  TRY(readReg(usb, 0x0f08, 4, &ccaOfdm)); // REG_CCA_OFDM: high word is OFDM CCA count (rtw88xxa.c:1720).
+  if (out->cckEnable) TRY(readReg(usb, 0x0fcc, 4, &ccaCck)); // REG_CCA_CCK: low word (rtw88xxa.c:1724).
+  TRY(readReg(usb, 0x0c50, 1, &igi));
+  out->ofdmFa = (uint16_t)ofdmFa; out->cckFa = (uint16_t)cckFa;
+  out->ofdmCca = (uint16_t)(ccaOfdm >> 16); out->cckCca = (uint16_t)(ccaCck & 0xffffu);
+  out->igi = (uint8_t)(igi & 0x7f);
+  return 0;
+}
+
+static int surveyRadio(libusb_device_handle *usb, const uint8_t efuse[512], struct Monitor *m) {
+  TRY(writeReg(usb, 0x522, 1, 0xff)); // Pause all TX queues for the whole survey.
+  TRY(updateReg(usb, 0x100, 4, 0x30040, 0x40)); // No-link role, shared MAC RX engine enabled.
+  TRY(updateReg(usb, 0x680, 2, 0x0c, 0)); // No hardware crypto/IV stripping.
+  unsigned firstCenter = 0, firstSub = 0;
+  if (!capturePlanEx(m->channel, m->width, m->secondaryDir, &firstCenter, &firstSub))
+    return LIBUSB_ERROR_INVALID_PARAM;
+  // Passive read-only survey: never invoke calibrateRadio() (IQK emits internal tones
+  // and refuses DFS/ch14/non-center channels).
+  TRY(setRadioChannelDir(usb, efuse, m->channel, m->width, m->secondaryDir, &m->l1Threshold));
+  TRY(writeReg(usb, 0x608, 4, 0x90003b2f)); // Raw all-type RX + PHY/FCS (passive beacons/frames).
+  TRY(writeReg(usb, 0x6a0, 2, 0xffff));
+  TRY(writeReg(usb, 0x6a2, 2, 0xffff));
+  TRY(writeReg(usb, 0x6a4, 2, 0xffff));
+  TRY(aggregateRx(usb));
+  TRY(monitorReadback(usb, m));
+  uint64_t start = monotonicMs();
+  if (start == UINT64_MAX) return LIBUSB_ERROR_IO;
+  unsigned hopTotal = m->hopCount ? m->hopCount : 1;
+  if (m->seconds)
+    printf("survey started: channels=%u width=%u duration=%us dwell_ms=500; no-link mode, all TX queues paused\n",
+           hopTotal, m->width, m->seconds);
+  else
+    printf("survey started: channels=%u width=%u duration=unlimited dwell_ms=500; no-link mode, all TX queues paused\n",
+           hopTotal, m->width);
+  int result = rxStart(usb);
+  if (result) return result;
+  unsigned hopIndex = 0;
+  uint64_t dwellStart = monotonicMs(), channelFrames = 0, signalSum = 0;
+  if (dwellStart == UINT64_MAX) { result = LIBUSB_ERROR_IO; goto stop; }
+  unsigned signalCount = 0;
+  struct SurveySample s0 = {0};
+  bool haveSnapshot = surveySnapshot(usb, &s0) == 0;
+  uint8_t *buffer = NULL;
+  while (result == 0) {
+    uint64_t now = monotonicMs();
+    if (now == UINT64_MAX || now < start) { result = LIBUSB_ERROR_IO; break; }
+    if (interrupted || (m->seconds && now - start >= (uint64_t)m->seconds * 1000)) break;
+    if (now >= dwellStart && now - dwellStart >= 500) {
+      struct SurveySample s1 = {0};
+      if (surveySnapshot(usb, &s1) != 0) { result = LIBUSB_ERROR_IO; break; }
+      if (monitorReadback(usb, m)) { result = LIBUSB_ERROR_IO; break; }
+      unsigned busyPct = 0, dwellMs = (unsigned)(now - dwellStart);
+      uint32_t faDelta = 0, ccaDelta = 0;
+      int rssiDbm = 0, noiseDbm = -100;
+      bool hasRssi = false;
+      double faRate = 0;
+      if (haveSnapshot)
+        surveyCompute(&s0, &s1, dwellMs, signalSum, signalCount, rssiOffsetDbm,
+                      &busyPct, &faDelta, &ccaDelta, &rssiDbm, &hasRssi, &noiseDbm, &faRate);
+      unsigned ch = m->hopCount ? m->hopChannels[hopIndex] : m->channel;
+      if (hasRssi)
+        printf("survey channel=%u dwell_ms=%u busy_pct=%u busy_source=cca_proxy fa=%u fa_per_s=%.1f "
+               "cca=%u rssi_dbm=%d rssi_source=%s noise_dbm=%d noise_source=igi_proxy frames=%llu\n",
+               ch, dwellMs, busyPct, faDelta, faRate, ccaDelta, rssiDbm,
+               rssiOffsetDbm ? "user_calibrated" : "chip_estimate", noiseDbm,
+               (unsigned long long)channelFrames);
+      else
+        printf("survey channel=%u dwell_ms=%u busy_pct=%u busy_source=cca_proxy fa=%u fa_per_s=%.1f "
+               "cca=%u rssi_dbm=none rssi_source=none noise_dbm=%d noise_source=igi_proxy frames=%llu\n",
+               ch, dwellMs, busyPct, faDelta, faRate, ccaDelta, noiseDbm,
+               (unsigned long long)channelFrames);
+      if (jsonOutput) {
+        if (hasRssi)
+          printf("{\"type\":\"survey\",\"channel\":%u,\"width\":%u,\"dwell_ms\":%u,\"busy_pct\":%u,"
+                 "\"busy_source\":\"cca_proxy\",\"fa\":%u,\"fa_rate_per_s\":%.1f,\"cca\":%u,"
+                 "\"rssi_dbm\":%d,\"rssi_source\":\"%s\",\"noise_dbm\":%d,"
+                 "\"noise_source\":\"igi_proxy\",\"frames\":%llu}\n",
+                 ch, m->width, dwellMs, busyPct, faDelta, faRate, ccaDelta, rssiDbm,
+                 rssiOffsetDbm ? "user_calibrated" : "chip_estimate", noiseDbm,
+                 (unsigned long long)channelFrames);
+        else
+          printf("{\"type\":\"survey\",\"channel\":%u,\"width\":%u,\"dwell_ms\":%u,\"busy_pct\":%u,"
+                 "\"busy_source\":\"cca_proxy\",\"fa\":%u,\"fa_rate_per_s\":%.1f,\"cca\":%u,"
+                 "\"rssi_dbm\":null,\"rssi_source\":\"none\",\"noise_dbm\":%d,"
+                 "\"noise_source\":\"igi_proxy\",\"frames\":%llu}\n",
+                 ch, m->width, dwellMs, busyPct, faDelta, faRate, ccaDelta, noiseDbm,
+                 (unsigned long long)channelFrames);
+      }
+      fflush(stdout);
+      channelFrames = 0; signalSum = 0; signalCount = 0;
+      if (hopTotal > 1) {
+        hopIndex = (hopIndex + 1) % hopTotal;
+        unsigned nextCh = m->hopChannels[hopIndex], nextCenter = 0, nextSub = 0;
+        if (!capturePlanEx(nextCh, m->width, m->secondaryDir, &nextCenter, &nextSub)) {
+          result = LIBUSB_ERROR_INVALID_PARAM; break;
+        }
+        if (setRadioChannelDir(usb, efuse, nextCh, m->width, m->secondaryDir, &m->l1Threshold) < 0) {
+          result = LIBUSB_ERROR_IO; break;
+        }
+        m->channel = nextCh; m->center = nextCenter; m->subchannel = nextSub;
+        // Take a fresh baseline after retuning so transition counts and cckEnable stay isolated.
+        haveSnapshot = surveySnapshot(usb, &s0) == 0;
+        dwellStart = monotonicMs();
+        if (dwellStart == UINT64_MAX) { result = LIBUSB_ERROR_IO; break; }
+      } else {
+        s0 = s1; haveSnapshot = true; dwellStart = now;
+      }
+      continue;
+    }
+    int received = 0;
+    result = rxRead(usb, &buffer, &received, -1, -1, 50);
+    if (result == LIBUSB_ERROR_TIMEOUT) {
+      m->usbTimeouts++;
+      result = 0;
+    } else if (result < 0) {
+      m->usbErrors++;
+      break;
+    }
+    if (received < 0 || received > RX_BYTES) { result = LIBUSB_ERROR_IO; break; }
+    for (size_t offset = 0; offset + 24 <= (size_t)received;) {
+      struct RxRecord rx;
+      if (decodeRx(buffer + offset, (size_t)received - offset, &rx)) break;
+      offset += rx.consumed;
+      if (rx.c2h) continue;
+      channelFrames++;
+      if (rx.hasSignal) {
+        int dbm = rx.signalDbm < -110 ? -110 : rx.signalDbm > 17 ? 17 : rx.signalDbm;
+        signalSum += (uint64_t)(dbm + 120);
+        signalCount++;
+      }
+    }
+  }
+stop:
+  result = afterCleanup(result, rxStop());
+  if (result == 0) result = monitorReadback(usb, m);
+  if (result == 0 && interrupted) result = LIBUSB_ERROR_INTERRUPTED;
+  return result;
+}
+
 static int monitorRadio(libusb_device_handle *usb, const uint8_t efuse[512], struct Monitor *m) {
+  if (m->survey) return surveyRadio(usb, efuse, m);
   TRY(writeReg(usb, 0x522, 1, 0xff));
   // Clearing MACTXEN also stopped reception (0 frames vs 7147 with only that
   // bit restored). Keep the shared engine enabled, no-link role and paused
@@ -9176,6 +9596,7 @@ static int monitorRadio(libusb_device_handle *usb, const uint8_t efuse[512], str
     if ((unsigned)(elapsed / 1000) > checkedSecond) {
       result = monitorReadback(usb, m);
       if (result < 0) break;
+      monitorReadLossCounters(usb, m);
       if (pcap_dump_flush(m->dumper) < 0) { result = LIBUSB_ERROR_IO; break; }
       checkedSecond = (unsigned)(elapsed / 1000);
     }
@@ -9186,34 +9607,32 @@ static int monitorRadio(libusb_device_handle *usb, const uint8_t efuse[512], str
     }
     int received = 0;
     result = rxRead(usb, &buffer, &received, -1, -1, waitMs);
-    if (result < 0 && result != LIBUSB_ERROR_TIMEOUT) break;
-    result = 0;
-    if (received < 0 || received > RX_BYTES) { result = LIBUSB_ERROR_IO; break; }
-    for (size_t offset = 0; offset + 24 <= (size_t)received;) {
-      struct RxRecord rx;
-      if (decodeRx(buffer + offset, received - offset, &rx)) { malformed++; break; }
-      offset += rx.consumed;
-      if (rx.c2h) { events++; continue; }
-      frames++;
-      if (captureRecord(m, &rx)) { result = LIBUSB_ERROR_IO; break; }
+    if (result == LIBUSB_ERROR_TIMEOUT) {
+      m->usbTimeouts++;
+      result = 0;
+    } else if (result < 0) {
+      m->usbErrors++;
+      break;
     }
-    if (result < 0) break;
+    if (received < 0 || received > RX_BYTES) { result = LIBUSB_ERROR_IO; break; }
+    if (monitorAccountBuffer(m, buffer, received, true, &frames, &malformed, &events)) {
+      result = LIBUSB_ERROR_IO;
+      break;
+    }
   }
   result = afterCleanup(result, rxStop());
   if (result == 0) result = monitorReadback(usb, m);
+  if (result == 0) monitorReadLossCounters(usb, m);
   if (result == 0 && interrupted) result = LIBUSB_ERROR_INTERRUPTED;
-  printf("monitor summary: received=%llu saved=%llu management=%llu control=%llu data=%llu "
-         "other=%llu bad_fcs=%llu malformed=%llu firmware_events=%llu hops=%llu\n",
-         (unsigned long long)frames, (unsigned long long)m->saved,
-         (unsigned long long)m->types[0], (unsigned long long)m->types[1],
-         (unsigned long long)m->types[2], (unsigned long long)m->types[3],
-         (unsigned long long)m->badFcs, (unsigned long long)malformed, (unsigned long long)events,
-         (unsigned long long)hops);
-  printf("captured valid payload data, RX descriptor reports: bw20=%llu bw40=%llu bw80=%llu "
-         "legacy=%llu HT=%llu VHT=%llu; not measured throughput\n",
-         (unsigned long long)m->dataWidths[0], (unsigned long long)m->dataWidths[1],
-         (unsigned long long)m->dataWidths[2], (unsigned long long)m->dataRates[0],
-         (unsigned long long)m->dataRates[1], (unsigned long long)m->dataRates[2]);
+  if (!monLossIdentityHolds(frames, m->saved, m->filtered, m->unencodable)) {
+    fprintf(stderr, "capture accounting mismatch: frames=%llu saved=%llu filtered=%llu unencodable=%llu\n",
+            (unsigned long long)frames, (unsigned long long)m->saved,
+            (unsigned long long)m->filtered, (unsigned long long)m->unencodable);
+    if (result == 0) result = LIBUSB_ERROR_IO;
+  }
+  uint64_t endMs = monotonicMs();
+  monitorPrintSummary(m, frames, malformed, events, hops,
+                      endMs != UINT64_MAX && endMs >= start ? endMs - start : 0);
   return result;
 }
 
@@ -9868,7 +10287,8 @@ static int waitForAdapter(libusb_context *context, libusb_device_handle **usb,
 
 static void printUsage(FILE *stream, const char *program) {
   fprintf(stream, "usage: %s probe|efuse|selftest OR firmware-test FILE OR scan FILE [SSID] OR calibrate|join-test|tx-report-test|wpa-test|data-test|ip-test|renew-test|reconnect-test FILE SSID CHANNEL OR tunnel-test|tunnel-reconnect-test FILE SSID CHANNEL [TEST_IP [SECONDS]] OR monitor FILE CHANNEL SECONDS OUT.pcap ['FILTER' [WIDTH]]\n", program);
-  fputs("monitor takes CHANNEL|ch1,ch2|2g|5g|all, SECONDS (0=until Ctrl-C), OUT.pcap|'-', optional BPF filter, width 20|40|40+|40-|80, and optional --hop MS\n", stream);
+  fputs("monitor takes CHANNEL|ch1,ch2|2g|5g|all, SECONDS (0=until Ctrl-C), OUT.pcap|'-', optional BPF filter, width 20|40|40+|40-|80, optional --hop MS, --tsf (pcap timestamps from extended hardware TSF), --rssi-offset N (user reference calibration dBm)\n", stream);
+  fputs("survey FILE CHANNELS SECONDS [WIDTH] [--rssi-offset N]: passive read-only FA/CCA/RSSI/IGI channel survey (NDJSON with --json); TX queues paused, no TX\n", stream);
   fputs("monitor-inject FILE CHANNELS OUT.pcap|'none' ['FILTER'] [--tx PCAP|'-'] [--width 20|40|40+|40-|80] [--hop MS] [--seconds S] [--rate R] [--ack]: simultaneous RX+TX with live hopping and Radiotap-in PCAP\n", stream);
   fputs("monitor output '-' streams PCAP to a pipe; keep stderr separate from the capture stream\n", stream);
   fputs("power-off verifies the adapter and runs radio/firmware shutdown without starting a session\n", stream);
@@ -9963,8 +10383,8 @@ int main(int argc, char **argv) {
   }
   // Parse optional trailing/interleaved station/AP flags (after command, FILE, SSID).
   bool anySecFlag = false;
-  if (argc >= 5 && strcmp(argv[1], "monitor") != 0 && strcmp(argv[1], "monitor-inject") != 0 &&
-      strcmp(argv[1], "inject") != 0) {
+  if (argc >= 5 && strcmp(argv[1], "monitor") != 0 && strcmp(argv[1], "survey") != 0 &&
+      strcmp(argv[1], "monitor-inject") != 0 && strcmp(argv[1], "inject") != 0) {
     int out = 4;
     for (int i = 4; i < argc; ) {
       if (!strcmp(argv[i], "--bssid")) {
@@ -10077,11 +10497,30 @@ int main(int argc, char **argv) {
   }
   bool directInject = argc >= 5 && argc <= 9 && !strcmp(argv[1], "inject");
   unsigned monitorHopMs = 0;
-  if (argc >= 8 && !strcmp(argv[1], "monitor") && !strcmp(argv[argc - 2], "--hop")) {
-    char *end; unsigned long ms = strtoul(argv[argc - 1], &end, 10);
-    if (argv[argc - 1][0] < '0' || argv[argc - 1][0] > '9' || *end || ms < 10 || ms > 3600000) return 2;
-    monitorHopMs = (unsigned)ms;
-    argc -= 2;
+  bool monitorTsf = false, surveying = false;
+  // Interleaved monitor options anywhere after argv[4] (and --tsf / --rssi-offset N).
+  if (argc >= 5 && (!strcmp(argv[1], "monitor") || !strcmp(argv[1], "survey"))) {
+    int out = 5;
+    for (int i = 5; i < argc;) {
+      if (!strcmp(argv[i], "--tsf") && !strcmp(argv[1], "monitor")) { monitorTsf = true; i++; }
+      else if (!strcmp(argv[i], "--rssi-offset") && i + 1 < argc) {
+        const char *val = argv[i + 1];
+        size_t startIdx = (val[0] == '-' || val[0] == '+') ? 1 : 0;
+        if (!(val[startIdx] >= '0' && val[startIdx] <= '9')) return 2;
+        char *end; long off = strtol(val, &end, 10);
+        if (*end || off < -60 || off > 60) return 2;
+        rssiOffsetDbm = (int)off; i += 2;
+      } else if (!strcmp(argv[i], "--hop") && i + 1 < argc && !strcmp(argv[1], "monitor")) {
+        char *end; unsigned long ms = strtoul(argv[i + 1], &end, 10);
+        if (argv[i + 1][0] < '0' || argv[i + 1][0] > '9' || *end || ms < 10 || ms > 3600000) return 2;
+        monitorHopMs = (unsigned)ms; i += 2;
+      } else if (argv[i][0] == '-' && argv[i][1] == '-') {
+        return 2; // Unknown or incomplete monitor/survey option.
+      } else {
+        argv[out++] = argv[i++];
+      }
+    }
+    argc = out;
   }
   bool monitoring = argc >= 6 && argc <= 8 && strcmp(argv[1], "monitor") == 0;
   bool injecting = argc == 8 && !strcmp(argv[1], "inject-test");
@@ -10143,8 +10582,36 @@ int main(int argc, char **argv) {
     injection.secondaryDir = secondaryDir;
     injection.intervalMs = (unsigned)intervalMs; injection.direct = directInject;
   }
-  monitorOnly = monitoring;
+  bool surveyCmd = argc >= 2 && !strcmp(argv[1], "survey");
+  unsigned surveySeconds = 0, surveyWidth = 20, surveyHopCount = 0;
+  int surveyDir = 0;
+  uint8_t surveyHopChannels[COUNT(channels)] = {0};
+  if (surveyCmd) {
+    // survey FILE CHANNELS SECONDS [WIDTH] -> map onto Monitor fields, output file "none" (no pcap).
+    if (argc < 5 || argc > 6) return 2;
+    surveying = true;
+    char *end; unsigned long s = strtoul(argv[4], &end, 10);
+    if (argv[4][0] < '0' || argv[4][0] > '9' || *end || s > UINT_MAX) return 2;
+    surveySeconds = (unsigned)s;
+    if (argc == 6) {
+      if (!parseWidthSpec(argv[5], &surveyWidth, &surveyDir)) return 2;
+    }
+    struct HopList sh;
+    if (!parseChannelSpec(argv[3], surveyWidth, surveyDir, &sh)) return 2;
+    surveyHopCount = sh.count;
+    memcpy(surveyHopChannels, sh.channels, sh.count);
+    // Reuses monitor firmware path: firmwareTest opens argv[2] (FILE) and monitor->survey dispatches surveyRadio.
+  }
   struct Monitor monitor = {.width=20};
+  monitor.tsfTime = monitorTsf;
+  if (surveying) {
+    monitor.seconds = surveySeconds; monitor.width = surveyWidth; monitor.secondaryDir = surveyDir;
+    monitor.hopCount = surveyHopCount;
+    memcpy(monitor.hopChannels, surveyHopChannels, surveyHopCount);
+    monitor.channel = surveyHopChannels[0]; monitor.survey = true;
+    if (!capturePlanEx(monitor.channel, monitor.width, monitor.secondaryDir, &monitor.center, &monitor.subchannel)) return 2;
+  }
+  monitorOnly = monitoring || surveying;
   const char *monitorFilter = "";
   if (monitoring) {
     char *end;
@@ -10281,8 +10748,8 @@ int main(int argc, char **argv) {
     if (ht40Test && (!capturePlan(calibrationChannel, 40, &center, &side) ||
                      (vhtTest && band24(calibrationChannel)))) return 2;
   }
-  bool scan = monitoring || monInject || directInject || modesCfg.p2pScan || calibrate || ((argc == 3 || argc == 4) && strcmp(argv[1], "scan") == 0);
-  const char *ssid = !monitoring && !monInject && !directInject && !modesCfg.p2pScan && scan && argc >= 4 ? argv[3] : NULL;
+  bool scan = monitoring || surveying || monInject || directInject || modesCfg.p2pScan || calibrate || ((argc == 3 || argc == 4) && strcmp(argv[1], "scan") == 0);
+  const char *ssid = !monitoring && !surveying && !monInject && !directInject && !modesCfg.p2pScan && scan && argc >= 4 ? argv[3] : NULL;
   if (ssid && (!strlen(ssid) || strlen(ssid) > 32)) return 2;
   if (modesCfg.p2pGo && (!ssid || strlen(ssid) > 22)) return 2; // DIRECT-XX- (10B) + <=22B <= 32B.
   if (monitoring && jsonOutput && !strcmp(argv[5], "-")) return 2; // Keep PCAP pipe binary-clean.
@@ -10310,7 +10777,7 @@ int main(int argc, char **argv) {
     return 2;
   }
   uint8_t pmk[32] = {0};
-  if (authenticate || monitoring || monInject || injecting || directInject) {
+  if (authenticate || monitoring || surveying || monInject || injecting || directInject) {
     struct rlimit noCore = {0,0};
     if (setrlimit(RLIMIT_CORE, &noCore)) { perror("disable core dump"); return 1; }
   }
@@ -10350,7 +10817,7 @@ int main(int argc, char **argv) {
   }
   libusb_context *context = NULL;
   int result = 0;
-  bool openCapture = monitoring || (monInject && strcmp(monTxConfig.outPath, "none") != 0);
+  bool openCapture = monitoring || (monInject && strcmp(monTxConfig.outPath, "none") != 0); // survey writes NDJSON, never a pcap
   if (dataMode == 3 && tunnelStart()) { result = LIBUSB_ERROR_ACCESS; goto done; }
   if (openCapture && captureOpen(&monitor, monInject ? monTxConfig.outPath : argv[5], monitorFilter)) {
     result = SESSION_SETUP_FAILED;
@@ -10390,7 +10857,7 @@ int main(int argc, char **argv) {
         bool poweredDown;
         sessionReadyAt = 0; memset(autoChosen, 0, sizeof(autoChosen));
         result = firmwareTest(usb, argv[2], scan ? efuse : NULL, ssid, calibrationChannel, associate,
-                               needPmk ? pmk : NULL, dataMode, (monitoring || monInject) ? &monitor : NULL,
+                               needPmk ? pmk : NULL, dataMode, (monitoring || surveying || monInject) ? &monitor : NULL,
                                &poweredDown);
         result = afterCancellation(result, interrupted);
         if (attempts < UINT_MAX) attempts++;
