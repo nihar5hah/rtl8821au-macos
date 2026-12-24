@@ -153,6 +153,14 @@ static bool reconnectAgain(int result, bool poweredDown, unsigned attempts,
      (hotplug && result == LIBUSB_ERROR_NO_DEVICE));
 }
 
+// Bounded exponential retry delay: 1s, 2s, 4s, 8s, 16s cap, plus up to 25% jitter.
+static unsigned reconnectBackoffMs(unsigned attempts, uint64_t randomJitterMs) {
+  unsigned step = attempts > 1 ? attempts - 1 : 0;
+  if (step > 4) step = 4;
+  unsigned base = 1000u << step;
+  return base + (unsigned)(randomJitterMs % (base / 4u + 1u));
+}
+
 struct Tunnel {
   int control, fd;
   pid_t launcher;
@@ -6628,6 +6636,24 @@ static int selftest(void) {
     }
   }
   puts("PASS: reconnect retry whitelist, cleanup gate, attempt/success bounds and cancellation");
+  const unsigned backoffBase[] = {1000, 1000, 2000, 4000, 8000, 16000, 16000, 16000};
+  for (unsigned i = 0; i < COUNT(backoffBase); i++) {
+    unsigned base = backoffBase[i];
+    if (reconnectBackoffMs(i, 0) != base ||
+        reconnectBackoffMs(i, UINT64_MAX) < base || reconnectBackoffMs(i, UINT64_MAX) > base + base / 4 ||
+        reconnectBackoffMs(i, 123456789) < base || reconnectBackoffMs(i, 123456789) > base + base / 4 ||
+        reconnectBackoffMs(i, 250) != reconnectBackoffMs(i, 250)) return 1;
+  }
+  if (!reconnectAgain(SESSION_LINK_LOST, true, 1000, 1000, false, false, true) ||
+      reconnectAgain(SESSION_LINK_LOST, true, 1000, 1000, false, false, false) ||
+      !reconnectAgain(SESSION_LEASE_LOST, true, 1000, 1000, false, false, true) ||
+      reconnectAgain(SESSION_LEASE_LOST, true, 1000, 1000, false, false, false) ||
+      reconnectAgain(LIBUSB_ERROR_ACCESS, true, 1, 0, false, true, true) ||
+      reconnectAgain(SESSION_LINK_LOST, false, 1, 0, false, true, true) ||
+      !reconnectAgain(LIBUSB_ERROR_NO_DEVICE, false, 1000, 1000, false, true, true) ||
+      !reconnectAgain(0, true, 1, 0, false, false, true) ||
+      reconnectAgain(0, true, 1, 0, true, false, true)) return 1;
+  puts("PASS: bounded reconnect backoff (1-16s plus <=25% jitter) and maintained-session retry truth table");
   uint8_t logical[512];
   // Factory-map decoder: sparse words, extended offsets, later overrides.
   const uint8_t valid[] = {0x2e, 0x12, 0x34, 0x0f, 0x4e, 0x57, 0x23,
@@ -7603,10 +7629,11 @@ static int rxStop(void) {
     (void)libusb_handle_events_timeout_completed(usbContext, &wait, NULL);
   }
   for (unsigned i = 0; i < RX_SLOTS; i++) {
+    rxRing[i].busy = false; // The loop above already observed every slot idle.
     libusb_free_transfer(rxRing[i].transfer); rxRing[i].transfer = NULL;
     forced_memzero(rxRing[i].data, RX_BYTES);
   }
-  rxFdCount = 0;
+  rxHead = 0; rxHeld = false; rxFdCount = 0;
   return 0;
 }
 
@@ -8567,7 +8594,7 @@ static int dataTest(libusb_device_handle *usb, struct WpaSession *w, unsigned da
     clock_gettime(CLOCK_MONOTONIC, &now);
     int64_t elapsed = (now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000;
     if (interrupted || elapsed >= 20000) break;
-    if (wpaTick(w)) { result = LIBUSB_ERROR_ACCESS; goto done; }
+    if (wpaTick(w)) { result = w->failure ? w->failure : LIBUSB_ERROR_ACCESS; goto done; }
     result = flushEapol(usb, w);
     if (result < 0) goto done;
     if (w->state == WPA_COMPLETED &&
@@ -8683,7 +8710,7 @@ static int wpaTest(libusb_device_handle *usb, const struct Beacon *ap,
   clock_gettime(CLOCK_MONOTONIC, &start);
   int64_t deadlineMs = w.eapol ? 35000 : 15000;
   do {
-    if (wpaTick(&w)) { result = LIBUSB_ERROR_ACCESS; goto done; }
+    if (wpaTick(&w)) { result = w.failure ? w.failure : LIBUSB_ERROR_ACCESS; goto done; }
     result = flushEapol(usb, &w);
     if (result < 0) goto done;
     int received = 0;
@@ -8712,7 +8739,7 @@ static int wpaTest(libusb_device_handle *usb, const struct Beacon *ap,
       if (result < 0) goto done;
       if (w.received == before) continue;
       printf("WPA progress: received=%u sent=%u state=%d\n", w.received, w.sends, w.state);
-      if (w.state == WPA_DISCONNECTED) { result = LIBUSB_ERROR_ACCESS; goto done; }
+      if (w.state == WPA_DISCONNECTED) { result = w.failure ? w.failure : LIBUSB_ERROR_ACCESS; goto done; }
       if (w.state == WPA_COMPLETED && w.keySet[4] && w.keyInstalls >= 2) {
         if (pairwiseRekeyTest) {
           if (!rekeyBaseline) {
@@ -10437,9 +10464,12 @@ int main(int argc, char **argv) {
           puts("USB adapter reopened and original factory map verified; starting fresh session");
           continue;
         }
-        struct timespec remaining = {.tv_sec=1u << (attempts < 3 ? attempts : 3)}; // Cap retry delay at 8s.
-        printf("Waiting %lus before fresh association; Ctrl-C stops reconnect\n",
-               (unsigned long)remaining.tv_sec);
+        uint64_t jitter = 0;
+        if (os_get_random((uint8_t *)&jitter, sizeof(jitter))) jitter = monotonicMs();
+        unsigned delayMs = reconnectBackoffMs(attempts, jitter);
+        struct timespec remaining = {.tv_sec = delayMs / 1000u,
+                                     .tv_nsec = (long)(delayMs % 1000u) * 1000000L};
+        printf("Waiting %ums before fresh association; Ctrl-C stops reconnect\n", delayMs);
         while (!interrupted && nanosleep(&remaining, &remaining)) {
           if (errno != EINTR) { result = LIBUSB_ERROR_OTHER; break; }
         }
