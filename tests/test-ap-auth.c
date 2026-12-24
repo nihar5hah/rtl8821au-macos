@@ -1156,6 +1156,11 @@ int main(void) {
     wpa_deinit(auth);
   }
   handshake();
+  for (unsigned r = 0; r < 4; r++) assert(txAgcRegForRate(r) == 0xc20 + r);
+  for (unsigned r = 4; r < 12; r++) assert(txAgcRegForRate(r) == 0xc20 + r);
+  for (unsigned r = 12; r < 20; r++) assert(txAgcRegForRate(r) == 0xc2c + (r - 12));
+  for (unsigned r = 44; r < 54; r++) assert(txAgcRegForRate(r) == 0xc3c + (r - 44));
+  assert(txAgcRegForRate(53) == 0xc45);
   testApPmf();
   testApCsa();
   testApMaxFeatures();

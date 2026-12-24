@@ -1321,7 +1321,14 @@ static bool apRatePowersValid(const uint8_t efuse[512], unsigned channel, unsign
   return cck >= 0 && ofdm >= 0 && ht >= 0 && vht >= 0;
 }
 
-// Program per-rate TX power registers: 0xc20 CCK/OFDM, 0xc2c HT MCS0..7, 0xc3c VHT MCS8..9.
+// TXAGC byte address for a descriptor rate code (rtw88 rtw88xxa_set_tx_power_index_by_rate).
+static unsigned txAgcRegForRate(unsigned rate) {
+  unsigned rateIdx = rate & 0xfcu;
+  if (rate >= 44) rateIdx -= 0x10; // VHT1SS MCS0..9 -> 0xc3c..0xc45
+  return 0xc20 + rateIdx + (rate & 3u);
+}
+
+// Program per-rate TX power registers: 0xc20 CCK/OFDM, 0xc2c HT MCS0..7, 0xc3c..0xc45 VHT MCS0..9.
 static int apProgramRates(libusb_device_handle *usb, const uint8_t efuse[512],
                           const struct Beacon *profile, unsigned channel, unsigned width) {
   if (!apRatePowersValid(efuse, channel, width)) return LIBUSB_ERROR_NOT_SUPPORTED;
@@ -1350,13 +1357,14 @@ static int apProgramRates(libusb_device_handle *usb, const uint8_t efuse[512],
     if (!result && actual != index) result = LIBUSB_ERROR_IO;
   }
   if (!result && width == 80) {
-    // VHT 1SS MCS0..7 share 0xc2c..0xc33 with HT MCS0..7; VHT MCS8..9 live at 0xc3c..0xc3d.
-    for (unsigned vmcs = 8; !result && vmcs <= 9; vmcs++) {
+    // VHT 1SS MCS0..9 have their own bank 0xc3c..0xc45 (0xc3c..0xc43 MCS0..7, 0xc44/0xc45 MCS8/9).
+    for (unsigned vmcs = 0; !result && vmcs < 10; vmcs++) {
       uint32_t actual, index = (uint32_t)ratePower(profile, 44 + vmcs, vht);
-      result = writeReg(usb, 0xc3c + (vmcs - 8), 1, index);
-      if (!result) result = readReg(usb, 0xc3c + (vmcs - 8), 1, &actual);
+      unsigned reg = txAgcRegForRate(44 + vmcs);
+      result = writeReg(usb, (uint16_t)reg, 1, index);
+      if (!result) result = readReg(usb, (uint16_t)reg, 1, &actual);
       if (!result && actual != index) {
-        fprintf(stderr, "AP VHT power reg 0x%04x readback 0x%x != 0x%x\n", 0xc3c + (vmcs - 8), actual, index);
+        fprintf(stderr, "AP VHT power reg 0x%04x readback 0x%x != 0x%x\n", reg, actual, index);
         result = LIBUSB_ERROR_IO;
       }
     }
