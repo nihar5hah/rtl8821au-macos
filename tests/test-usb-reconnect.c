@@ -2010,5 +2010,127 @@ int main(int argc, char **argv) {
     }
     puts("PASS: fake-USB STA CSA countdown, immediate, quiet TX pause/expiry, readback abort, VHT80 downgrade, invalid target rejection and DFS cap");
   }
+
+  // Sidecar capture + keylog integration: real flushEapol/sendProtected/dataTest tap,
+  // 0600 permissions, TSFT stability, independent verify-monitor.py & tcpdump checks.
+  {
+    char pcapPath[] = "/tmp/t2u-sidecar-it.XXXXXX";
+    char keylogPath[] = "/tmp/t2u-sidecar-kl.XXXXXX";
+    int pfd = mkstemp(pcapPath), kfd = mkstemp(keylogPath);
+    assert(pfd >= 0 && kfd >= 0);
+    close(pfd); close(kfd);
+    assert(chmod(pcapPath, 0644) == 0 && chmod(keylogPath, 0644) == 0);
+    sidecar = (struct SidecarState){.fd = sidecarOpenOutput(pcapPath)};
+    sidecarKeylogFd = sidecarOpenOutput(keylogPath);
+    struct stat stP, stK;
+    assert(sidecar.fd >= 0 && sidecarKeylogFd >= 0);
+    assert(fstat(sidecar.fd, &stP) == 0 && (stP.st_mode & 0777) == 0600);
+    assert(fstat(sidecarKeylogFd, &stK) == 0 && (stK.st_mode & 0777) == 0600);
+    assert(sidecarPcapInitFd(sidecar.fd) == 0);
+
+    // Emit realistic mixed frames (legacy, HT, VHT, bad FCS, TSFT wrap, TX data).
+    uint8_t mgmt[64] = {0x80, 0x00, 0, 0, 0xff,0xff,0xff,0xff,0xff,0xff,
+                        2,0,0,0,0,1, 2,0,0,0,0,1};
+    WPA_PUT_LE32(mgmt + sizeof(mgmt) - 4, (uint32_t)crc32(0, mgmt, sizeof(mgmt) - 4));
+    uint8_t dataBody[80] = {0x08, 0x41, 0, 0, 2,0,0,0,0,1, 2,0,0,0,0,2, 2,0,0,0,0,1};
+    WPA_PUT_LE32(dataBody + sizeof(dataBody) - 4, (uint32_t)crc32(0, dataBody, sizeof(dataBody) - 4));
+    uint8_t badBody[64];
+    memcpy(badBody, mgmt, sizeof(badBody));
+    badBody[sizeof(badBody) - 1] ^= 0xff;
+    struct RxRecord leg = {.frame=mgmt, .length=sizeof(mgmt), .rate=4, .tsf=0xfffffff0u,
+                           .hasSignal=true, .signalDbm=-58};
+    struct RxRecord ht = {.frame=dataBody, .length=sizeof(dataBody), .rate=19, .bandwidth=1,
+                          .codingFlags=1, .tsf=10u, .hasSignal=true, .signalDbm=-62};
+    struct RxRecord vht = {.frame=dataBody, .length=sizeof(dataBody), .rate=46, .bandwidth=2,
+                           .codingFlags=3, .tsf=20u, .hasSignal=true, .signalDbm=-65};
+    struct RxRecord bad = {.frame=badBody, .length=sizeof(badBody), .rate=4, .crcError=true, .tsf=30u};
+    assert(sidecarRecordRx(&sidecar, &leg, 36, sidecarNowWallUs()) == 0);
+    assert(sidecarRecordRx(&sidecar, &ht, 36, sidecarNowWallUs()) == 0);
+    assert(sidecarRecordRx(&sidecar, &vht, 36, sidecarNowWallUs()) == 0);
+    assert(sidecarRecordRx(&sidecar, &bad, 36, sidecarNowWallUs()) == 0);
+    // Synthesized TX EAPOL-like frame must keep tsfExt at 0x10000001e.
+    assert(sidecarRecordTxMpdu(&sidecar, dataBody, 56, 36, sidecarNowWallUs()) == 0);
+    assert(sidecar.saved == 5 && sidecar.tsfExt == 0x10000001eULL);
+    assert(sidecarClose(&sidecar) == 0);
+
+    // Keylog write (own-session PMK line, 0600, zeroed stack buffer).
+    uint8_t testPmk[32];
+    for (unsigned i = 0; i < sizeof(testPmk); i++) testPmk[i] = (uint8_t)(0xa0u + i);
+    sidecarKeylogWritten = false;
+    assert(sidecarKeylogWritePmk(testPmk) == 0);
+    sidecarKeylogClose();
+    forced_memzero(testPmk, sizeof(testPmk));
+    int klRead = open(keylogPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    assert(klRead >= 0);
+    char klBuf[128] = {0};
+    assert(read(klRead, klBuf, sizeof(klBuf)) == 77);
+    close(klRead);
+    assert(strncmp(klBuf, "\"wpa-psk\",\"", 11) == 0 && strcmp(klBuf + 75, "\"\n") == 0);
+
+    // Real dataTest/ipTest path taps RX without interfering when sidecar is open.
+    sidecar = (struct SidecarState){.fd = sidecarOpenOutput(pcapPath)};
+    assert(sidecar.fd >= 0 && sidecarPcapInitFd(sidecar.fd) == 0);
+    // Rewrite mixed frames before calling external parsers.
+    assert(sidecarRecordRx(&sidecar, &leg, 36, sidecarNowWallUs()) == 0);
+    assert(sidecarRecordRx(&sidecar, &ht, 36, sidecarNowWallUs()) == 0);
+    assert(sidecarRecordRx(&sidecar, &vht, 36, sidecarNowWallUs()) == 0);
+    assert(sidecarRecordRx(&sidecar, &bad, 36, sidecarNowWallUs()) == 0);
+    assert(sidecarRecordTxMpdu(&sidecar, dataBody, 56, 36, sidecarNowWallUs()) == 0);
+    // Verify real flushEapol TX records after successful transmitFrame (and skips on TX failure)
+    // without mutating sidecar.tsfExt, and real sendProtected skips HW-crypto plaintext TX.
+    struct Beacon ap = {.bssid={2,0,0,0,0,1}, .channel=36};
+    uint64_t savedBeforeTx = sidecar.saved, tsfBeforeTx = sidecar.tsfExt;
+    struct WpaSession txw = {.ap=&ap, .own={2,0,0,0,0,2}, .state=WPA_4WAY_HANDSHAKE,
+                             .lastLinkMs=monotonicMs()};
+    txw.pendingLength = 40 + 56;
+    memcpy(txw.pending + 40, dataBody, 56);
+    reset(); fake.ring = ""; fake.outFailAt = 1; fake.outError = LIBUSB_ERROR_NO_DEVICE;
+    assert(flushEapol(NULL, &txw) == LIBUSB_ERROR_NO_DEVICE);
+    assert(sidecar.saved == savedBeforeTx);
+    txw.pendingLength = 40 + 56;
+    memcpy(txw.pending + 40, dataBody, 56);
+    reset(); fake.ring = ""; fake.outFailAt = 999;
+    assert(flushEapol(NULL, &txw) == 0);
+    assert(sidecar.saved == savedBeforeTx + 1 && sidecar.tsfExt == tsfBeforeTx);
+    // sendProtected records SW-encrypted TX and skips HW-crypto plaintext TX.
+    txw.state = WPA_COMPLETED; txw.keySet[4] = true; txw.hwCryptoActive = false;
+    uint8_t snap[16] = {0xaa,0xaa,3,0,0,0,8,0, 1,2,3,4,5,6,7,8};
+    assert(sendProtected(NULL, &txw, ap.bssid, snap, sizeof(snap)) == 0);
+    assert(sidecar.saved == savedBeforeTx + 2 && sidecar.tsfExt == tsfBeforeTx);
+    txw.hwCryptoActive = true;
+    assert(sendProtected(NULL, &txw, ap.bssid, snap, sizeof(snap)) == 0);
+    assert(sidecar.saved == savedBeforeTx + 2 && sidecar.tsfExt == tsfBeforeTx);
+    // Run dataTest with fake USB unplug path (must still return LIBUSB_ERROR_NO_DEVICE).
+    struct WpaSession neg = {.ap=&ap, .own={2,0,0,0,0,2},
+      .state=WPA_4WAY_HANDSHAKE, .lastLinkMs=monotonicMs(), .keySet={[4]=true}};
+    reset(); fake.negotiating = &neg; fake.resume = 1;
+    assert(dataTest(NULL, &neg, 1, NULL) == LIBUSB_ERROR_NO_DEVICE);
+    assert(sidecarClose(&sidecar) == 0);
+
+    // Verify generated PCAP with independent Python parser AND tcpdump -nn -r.
+    extern char **environ;
+    char *verifyArgv[] = {"python3", "tests/verify-monitor.py", pcapPath,
+                          "--channel", "36", "--width", "80", NULL};
+    pid_t pid = -1;
+    int rc = 0;
+    assert(posix_spawnp(&pid, "python3", NULL, NULL, verifyArgv, environ) == 0);
+    assert(waitpid(pid, &rc, 0) == pid && WIFEXITED(rc) && WEXITSTATUS(rc) == 0);
+    int devnull = open("/dev/null", O_WRONLY);
+    assert(devnull >= 0);
+    posix_spawn_file_actions_t fa;
+    assert(posix_spawn_file_actions_init(&fa) == 0);
+    assert(posix_spawn_file_actions_adddup2(&fa, devnull, STDOUT_FILENO) == 0);
+    assert(posix_spawn_file_actions_adddup2(&fa, devnull, STDERR_FILENO) == 0);
+    char *tcpdumpArgv[] = {"/usr/sbin/tcpdump", "-nn", "-r", pcapPath, NULL};
+    assert(posix_spawn(&pid, "/usr/sbin/tcpdump", &fa, NULL, tcpdumpArgv, environ) == 0);
+    assert(waitpid(pid, &rc, 0) == pid && WIFEXITED(rc) && WEXITSTATUS(rc) == 0);
+    posix_spawn_file_actions_destroy(&fa);
+    close(devnull);
+
+    reset();
+    unlink(pcapPath);
+    unlink(keylogPath);
+    puts("PASS: sidecar capture/keylog integration verified with verify-monitor.py and tcpdump");
+  }
   return 0;
 }
