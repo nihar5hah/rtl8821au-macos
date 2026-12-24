@@ -44,6 +44,7 @@
 #include "crypto/aes_wrap.h"
 #include "utils/eloop.h"
 #include "rtl8821a-tables.h"
+#include "t2u_kvr.h"
 
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 static volatile sig_atomic_t interrupted;
@@ -2699,6 +2700,21 @@ static size_t receiveWpa(struct WpaSession *w, const uint8_t *frame, size_t leng
     return 0;
   }
   if (length >= 26 && frame[0] == 0xd0) {
+    if (!(frame[1] & 0x40) && w->ap) {
+      struct BtmInfo kvrBtmInfo;
+      if (kvrParseBtmRequest(frame, length, w->own, w->ap->bssid, &kvrBtmInfo)) {
+        kvrBtmFrames++;
+        if (jsonOutput) kvrPrintBtmJson(&kvrBtmInfo);
+      }
+      struct NeighborInfo kvrNeighbors[KVR_MAX_NEIGHBORS];
+      unsigned kvrTruncated = 0;
+      unsigned kvrCount = kvrParseNeighborFrame(frame, length, w->own,
+          w->ap->bssid, kvrNeighbors, &kvrTruncated);
+      if (kvrCount) {
+        kvrNeighborFrames++;
+        if (jsonOutput) for (unsigned i = 0; i < kvrCount; i++) kvrPrintNeighborJson(&kvrNeighbors[i]);
+      }
+    }
     if (frame[1] & 0x40) {
       if (w->pmfActive && w->keySet[4]) {
         uint8_t decMgmt[4096];
@@ -6971,7 +6987,7 @@ static int selftest(void) {
     (void)decodeBeacon(record, length, &beacon);
   }
   puts("PASS: conditional radio tables, RX descriptor bounds and beacon IE bounds");
-  return phyDmSelftest() || hwAccelSelftest() || ipv6Selftest() || modesSelftest() || monitorSelftest() || monTxSelftest() || securitySelftest() || ccmpSelftest() || nd6Selftest() || dhcpSelftest() || leaseSelftest() || ipSelftest() || benchSelftest() || blockAckSelftest() || txBlockAckSelftest() || wpaSelftest();
+  return phyDmSelftest() || hwAccelSelftest() || ipv6Selftest() || modesSelftest() || monitorSelftest() || monTxSelftest() || securitySelftest() || ccmpSelftest() || nd6Selftest() || dhcpSelftest() || leaseSelftest() || ipSelftest() || benchSelftest() || blockAckSelftest() || txBlockAckSelftest() || wpaSelftest() || kvrSelftest();
 }
 
 static bool removed; // Set by rxFailure; cleared by any register success or a reopen.
