@@ -500,5 +500,21 @@ class CommandArgs(unittest.TestCase):
             peer.communicate()
 
 
+    def test_owe_flag_validation(self):
+        root = Path(__file__).resolve().parents[1]
+        for binary in ("t2u", "t2u-sanitized"):
+            for args in (
+                ["wpa-test", "unused", "OweNet", "36", "--owe", "--open"],
+                ["wpa-test", "unused", "OweNet", "36", "--owe", "--wpa3"],
+                ["wpa-test", "unused", "OweNet", "36", "--owe", "--pmf", "off"],
+                ["wpa-test", "unused", "OweNet", "36", "--owe", "--eap", "peap", "--identity", "a"],
+                ["ap-test", "unused", "OweAp", "36", "--owe"],
+            ):
+                result = subprocess.run([root / "build" / binary, *args],
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=3)
+                self.assertEqual(result.returncode, 2, (binary, args))
+                self.assertNotIn(b"interface_claimed", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

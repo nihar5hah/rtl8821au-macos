@@ -1,11 +1,14 @@
 // Wi-Fi Security subsystem: Open STA, PMF (802.11w BIP-CMAC-128 + CCMP mgmt + SA Query),
-// WPA3-SAE (Group 19 H&P + H2E + anti-clogging), and 802.1X Enterprise (PEAP/TTLS/TLS).
+// WPA3-SAE (Group 19 H&P + H2E + anti-clogging + Transition Disable), PMKSA cache,
+// OWE (RFC 8110 Group 19), and 802.1X Enterprise (PEAP/TTLS/TLS).
 // Included by src/t2u.c after WpaSession, ccmpEncrypt/ccmpDecrypt, and management helpers.
 #ifndef T2U_SECURITY_H
 #define T2U_SECURITY_H
 
 #include <openssl/provider.h>
 #include "common/sae.h"
+#include "crypto/crypto.h"
+#include "crypto/sha256.h"
 #include "eapol_supp/eapol_supp_sm.h"
 #include "eap_peer/eap_config.h"
 #include "eap_peer/eap_methods.h"
@@ -14,6 +17,326 @@
 // Pre-authentication is not used; avoid linking l2_packet.
 void rsn_preauth_deinit(struct wpa_sm *sm) { (void)sm; }
 void rsn_preauth_candidate_process(struct wpa_sm *sm) { (void)sm; }
+
+// Bounded in-memory PMKSA cache across station reconnects (never persisted).
+#define PMKSA_CACHE_MAX 16
+#define PMKSA_MAX_LIFETIME_SEC (7u * 86400u)
+struct PmksaEntry {
+  bool valid;
+  uint8_t bssid[6], ssid[32], ssidLen;
+  int akm;
+  uint8_t pmk[32], pmkid[16];
+  uint64_t expiresMs;
+};
+static struct PmksaEntry staPmksaCache[PMKSA_CACHE_MAX];
+
+static void pmksaCacheClear(void) {
+  forced_memzero(staPmksaCache, sizeof(staPmksaCache));
+}
+
+static bool pmksaKeyMatch(const struct PmksaEntry *e, const uint8_t bssid[6],
+                          const uint8_t *ssid, uint8_t ssidLen, int akm) {
+  return e->valid && e->akm == akm && e->ssidLen == ssidLen &&
+         !memcmp(e->bssid, bssid, 6) && (!ssidLen || !memcmp(e->ssid, ssid, ssidLen));
+}
+
+static int pmksaCacheAdd(const uint8_t bssid[6], const uint8_t *ssid, uint8_t ssidLen,
+                         int akm, const uint8_t pmk[32], const uint8_t pmkid[16],
+                         uint32_t lifetimeSec, uint64_t nowMs) {
+  if (!bssid || (bssid[0] & 1) || !memcmp(bssid, "\0\0\0\0\0\0", 6) ||
+      (ssidLen && !ssid) || ssidLen > 32 || !akm || !pmk || !pmkid ||
+      !lifetimeSec || nowMs == UINT64_MAX)
+    return -1;
+  uint64_t ttlSec = lifetimeSec > PMKSA_MAX_LIFETIME_SEC ? PMKSA_MAX_LIFETIME_SEC : lifetimeSec;
+  uint64_t ttlMs = ttlSec * 1000u;
+  uint64_t expiresMs = ttlMs >= (UINT64_MAX - 1u - nowMs) ? (UINT64_MAX - 1u) : nowMs + ttlMs;
+  struct PmksaEntry *slot = NULL;
+  for (unsigned i = 0; i < PMKSA_CACHE_MAX; i++) {
+    struct PmksaEntry *e = &staPmksaCache[i];
+    if (e->valid && nowMs >= e->expiresMs) forced_memzero(e, sizeof(*e));
+    if (pmksaKeyMatch(e, bssid, ssid, ssidLen, akm)) { slot = e; break; }
+  }
+  if (!slot) {
+    for (unsigned i = 0; i < PMKSA_CACHE_MAX; i++) {
+      if (!staPmksaCache[i].valid) { slot = &staPmksaCache[i]; break; }
+    }
+  }
+  if (!slot) {
+    // ponytail: 16-entry earliest-expiry eviction; grow if roaming across large ESSes.
+    slot = &staPmksaCache[0];
+    for (unsigned i = 1; i < PMKSA_CACHE_MAX; i++)
+      if (staPmksaCache[i].expiresMs < slot->expiresMs) slot = &staPmksaCache[i];
+  }
+  forced_memzero(slot, sizeof(*slot));
+  slot->valid = true;
+  memcpy(slot->bssid, bssid, 6);
+  if (ssidLen) memcpy(slot->ssid, ssid, ssidLen);
+  slot->ssidLen = ssidLen;
+  slot->akm = akm;
+  memcpy(slot->pmk, pmk, 32);
+  memcpy(slot->pmkid, pmkid, 16);
+  slot->expiresMs = expiresMs;
+  return 0;
+}
+
+static bool pmksaCacheLookup(const uint8_t bssid[6], const uint8_t *ssid, uint8_t ssidLen,
+                             int akm, uint8_t outPmk[32], uint8_t outPmkid[16], uint64_t nowMs) {
+  if (!bssid || (ssidLen && !ssid) || ssidLen > 32 || !akm || nowMs == UINT64_MAX)
+    return false;
+  bool found = false;
+  for (unsigned i = 0; i < PMKSA_CACHE_MAX; i++) {
+    struct PmksaEntry *e = &staPmksaCache[i];
+    if (!e->valid) continue;
+    if (nowMs >= e->expiresMs) { forced_memzero(e, sizeof(*e)); continue; }
+    if (!found && pmksaKeyMatch(e, bssid, ssid, ssidLen, akm)) {
+      if (outPmk) memcpy(outPmk, e->pmk, 32);
+      if (outPmkid) memcpy(outPmkid, e->pmkid, 16);
+      found = true;
+    }
+  }
+  return found;
+}
+
+static void pmksaCacheRemove(const uint8_t bssid[6], const uint8_t *ssid, uint8_t ssidLen,
+                             int akm, const uint8_t *pmkid) {
+  if (!bssid) return;
+  for (unsigned i = 0; i < PMKSA_CACHE_MAX; i++) {
+    struct PmksaEntry *e = &staPmksaCache[i];
+    if (!e->valid || memcmp(e->bssid, bssid, 6)) continue;
+    if (akm && (e->akm != akm || e->ssidLen != ssidLen ||
+                (ssidLen && (!ssid || memcmp(e->ssid, ssid, ssidLen)))))
+      continue;
+    if (pmkid && memcmp(e->pmkid, pmkid, 16)) continue;
+    forced_memzero(e, sizeof(*e));
+  }
+}
+
+static int pmksaCacheStoreCb(struct WpaSession *w, const uint8_t *bssid,
+                             const uint8_t *id, const uint8_t *pmk,
+                             size_t length, uint32_t lifetime, int akmp) {
+  if (!w || !w->ap || length != 32) return -1;
+  return pmksaCacheAdd(bssid, w->ap->ssid, w->ap->ssidLength, akmp, pmk, id, lifetime, monotonicMs());
+}
+
+static void pmksaCacheRemoveCb(struct WpaSession *w, const uint8_t *bssid, const uint8_t *id) {
+  (void)w;
+  pmksaCacheRemove(bssid, NULL, 0, 0, id);
+}
+
+// Session-scoped WFA Transition Disable set (received in MIC-verified EAPOL-Key M3).
+#define TD_MAX_ENTRIES 16
+struct TransitionDisableEntry {
+  bool valid;
+  uint8_t ssid[32], ssidLen, bitmap;
+};
+static struct TransitionDisableEntry tdEntries[TD_MAX_ENTRIES];
+static unsigned tdNextSlot;
+
+static void tdClear(void) {
+  forced_memzero(tdEntries, sizeof(tdEntries));
+  tdNextSlot = 0;
+}
+
+static void tdRecord(const uint8_t *ssid, uint8_t ssidLen, uint8_t bitmap) {
+  if (!ssid || !ssidLen || ssidLen > 32 || !bitmap) return;
+  for (unsigned i = 0; i < TD_MAX_ENTRIES; i++) {
+    if (tdEntries[i].valid && tdEntries[i].ssidLen == ssidLen &&
+        !memcmp(tdEntries[i].ssid, ssid, ssidLen)) {
+      tdEntries[i].bitmap |= bitmap;
+      return;
+    }
+  }
+  // ponytail: 16-SSID FIFO set for current session; no persistent storage.
+  unsigned idx = TD_MAX_ENTRIES;
+  for (unsigned i = 0; i < TD_MAX_ENTRIES; i++)
+    if (!tdEntries[i].valid) { idx = i; break; }
+  if (idx == TD_MAX_ENTRIES) idx = tdNextSlot++ % TD_MAX_ENTRIES;
+  forced_memzero(&tdEntries[idx], sizeof(tdEntries[idx]));
+  tdEntries[idx].valid = true;
+  tdEntries[idx].ssidLen = ssidLen;
+  memcpy(tdEntries[idx].ssid, ssid, ssidLen);
+  tdEntries[idx].bitmap = bitmap;
+}
+
+static uint8_t tdLookup(const uint8_t *ssid, uint8_t ssidLen) {
+  if (!ssid || !ssidLen || ssidLen > 32) return 0;
+  for (unsigned i = 0; i < TD_MAX_ENTRIES; i++) {
+    if (tdEntries[i].valid && tdEntries[i].ssidLen == ssidLen &&
+        !memcmp(tdEntries[i].ssid, ssid, ssidLen))
+      return tdEntries[i].bitmap;
+  }
+  return 0;
+}
+
+static void wpaTransitionDisable(void *ctx, uint8_t bitmap) {
+  struct WpaSession *w = ctx;
+  if (!w || !w->ap || !bitmap) return;
+  tdRecord(w->ap->ssid, w->ap->ssidLength, bitmap);
+  if (bitmap & TRANSITION_DISABLE_WPA3_PERSONAL)
+    puts("INFO: WFA Transition Disable (WPA3-Personal) recorded; refusing WPA2-PSK downgrade this session");
+  if (bitmap & TRANSITION_DISABLE_ENHANCED_OPEN)
+    puts("INFO: WFA Transition Disable (Enhanced Open) recorded; refusing plaintext Open downgrade this session");
+  if (bitmap & TRANSITION_DISABLE_WPA3_ENTERPRISE)
+    puts("INFO: WFA Transition Disable (WPA3-Enterprise) recorded; requiring SHA256+PMF 802.1X this session");
+}
+
+// OWE (RFC 8110) ephemeral ECDH P-256 (group 19) state, zeroed after association.
+static struct {
+  struct crypto_ecdh *ecdh;
+  uint8_t ownPub[32], pmk[32], pmkid[16];
+  bool ready, hasPending, reusedCache;
+} staOwe;
+
+static void oweClearPending(void) {
+  if (staOwe.ecdh) crypto_ecdh_deinit(staOwe.ecdh);
+  forced_memzero(&staOwe, sizeof(staOwe));
+}
+
+static int owePrepareAssocReq(void) {
+  oweClearPending();
+  struct crypto_ecdh *ecdh = crypto_ecdh_init(OWE_DH_GROUP);
+  if (!ecdh) return -1;
+  struct wpabuf *pub = crypto_ecdh_get_pubkey(ecdh, 0);
+  if (pub) pub = wpabuf_zeropad(pub, 32);
+  if (!pub || wpabuf_len(pub) != 32) {
+    wpabuf_free(pub);
+    crypto_ecdh_deinit(ecdh);
+    return -1;
+  }
+  memcpy(staOwe.ownPub, wpabuf_head(pub), 32);
+  wpabuf_free(pub);
+  staOwe.ecdh = ecdh;
+  staOwe.ready = true;
+  return 0;
+}
+
+static size_t oweBuildDhIe(const uint8_t pub[32], uint8_t *out, size_t cap) {
+  // Ext IE 255, len 35 (1B ext + 2B LE group + 32B P-256 x-coord), ext 32, group 19.
+  if (!pub || !out || cap < 37) return 0;
+  out[0] = WLAN_EID_EXTENSION;
+  out[1] = 35;
+  out[2] = WLAN_EID_EXT_OWE_DH_PARAM;
+  WPA_PUT_LE16(out + 3, OWE_DH_GROUP);
+  memcpy(out + 5, pub, 32);
+  return 37;
+}
+
+static size_t oweAppendAssocReqIe(uint8_t *out, size_t cap) {
+  if (!staOwe.ready) return 0;
+  return oweBuildDhIe(staOwe.ownPub, out, cap);
+}
+
+// RFC 8110 §4.4: PMKID = Truncate-128(SHA-256(C || A)),
+// PRK = HMAC-SHA256(C || A || le16(19), z), PMK = HKDF-Expand(PRK, "OWE Key Generation", 32).
+static int oweDeriveKeys(struct crypto_ecdh *ecdh, const uint8_t ownPub[32],
+                         const uint8_t peerPub[32], bool isApRole,
+                         uint8_t outPmk[32], uint8_t outPmkid[16]) {
+  if (!ecdh || !ownPub || !peerPub || !outPmk || !outPmkid) return -1;
+  if (!memcmp(ownPub, peerPub, 32)) return -1; // Reject reflected public key.
+  struct wpabuf *secret = crypto_ecdh_set_peerkey(ecdh, 0, peerPub, 32);
+  if (secret) secret = wpabuf_zeropad(secret, 32);
+  if (!secret || wpabuf_len(secret) != 32) {
+    if (secret) wpabuf_clear_free(secret);
+    return -1;
+  }
+  const uint8_t *c = isApRole ? peerPub : ownPub;
+  const uint8_t *a = isApRole ? ownPub : peerPub;
+  uint8_t pmkidHash[32], hkey[66], prk[32];
+  const uint8_t *addr[2] = {c, a};
+  size_t lens[2] = {32, 32};
+  static const char info[] = "OWE Key Generation";
+  int res = -1;
+  if (!sha256_vector(2, addr, lens, pmkidHash)) {
+    memcpy(hkey, c, 32);
+    memcpy(hkey + 32, a, 32);
+    WPA_PUT_LE16(hkey + 64, OWE_DH_GROUP);
+    if (!hmac_sha256(hkey, sizeof(hkey), wpabuf_head(secret), wpabuf_len(secret), prk) &&
+        !hmac_sha256_kdf(prk, sizeof(prk), NULL, (const uint8_t *)info, sizeof(info) - 1, outPmk, 32)) {
+      memcpy(outPmkid, pmkidHash, 16);
+      res = 0;
+    }
+  }
+  forced_memzero(pmkidHash, sizeof(pmkidHash));
+  forced_memzero(hkey, sizeof(hkey));
+  forced_memzero(prk, sizeof(prk));
+  wpabuf_clear_free(secret);
+  return res;
+}
+
+static int oweProcessAssocResp(const struct Beacon *ap, const uint8_t *frame, size_t length) {
+  if (!ap || !frame || length < 34 || !staOwe.ready || !staOwe.ecdh) {
+    oweClearPending();
+    return -1;
+  }
+  size_t end = length - 4;
+  const uint8_t *rsnIe = NULL, *dhParam = NULL;
+  size_t rsnLen = 0, dhLen = 0;
+  for (size_t p = 30; p < end;) {
+    if (end - p < 2 || frame[p + 1] > end - p - 2) { oweClearPending(); return -1; }
+    uint8_t id = frame[p], n = frame[p + 1];
+    if (id == WLAN_EID_RSN) {
+      if (rsnIe) { oweClearPending(); return -1; }
+      rsnIe = frame + p; rsnLen = (size_t)n + 2;
+    } else if (id == WLAN_EID_EXTENSION && n >= 1 && frame[p + 2] == WLAN_EID_EXT_OWE_DH_PARAM) {
+      if (dhParam) { oweClearPending(); return -1; }
+      dhParam = frame + p + 3; dhLen = (size_t)n - 1;
+    }
+    p += (size_t)n + 2;
+  }
+  if (rsnIe) {
+    struct wpa_ie_data sec;
+    if (wpa_parse_wpa_ie_rsn(rsnIe, rsnLen, &sec) ||
+        !(sec.key_mgmt & WPA_KEY_MGMT_OWE) ||
+        !(sec.capabilities & WPA_CAPABILITY_MFPC)) {
+      oweClearPending();
+      return -1;
+    }
+    // RFC 8110 §4.5: if AP accepted our cached PMKID, reuse the cached PMK.
+    if (ap->hasCachedPmkid && sec.num_pmkid == 1 && sec.pmkid &&
+        !memcmp(sec.pmkid, ap->cachedPmkid, 16)) {
+      uint8_t cachedPmk[32], cachedPmkid[16];
+      if (pmksaCacheLookup(ap->bssid, ap->ssid, ap->ssidLength, WPA_KEY_MGMT_OWE,
+                           cachedPmk, cachedPmkid, monotonicMs()) &&
+          !memcmp(cachedPmkid, ap->cachedPmkid, 16)) {
+        crypto_ecdh_deinit(staOwe.ecdh);
+        staOwe.ecdh = NULL;
+        staOwe.ready = false;
+        memcpy(staOwe.pmk, cachedPmk, 32);
+        memcpy(staOwe.pmkid, cachedPmkid, 16);
+        forced_memzero(cachedPmk, sizeof(cachedPmk));
+        staOwe.hasPending = true;
+        staOwe.reusedCache = true;
+        return 0;
+      }
+      forced_memzero(cachedPmk, sizeof(cachedPmk));
+    }
+  }
+  if (!dhParam || dhLen != 34 || WPA_GET_LE16(dhParam) != OWE_DH_GROUP) {
+    oweClearPending();
+    return -1;
+  }
+  uint8_t pmk[32], pmkid[16];
+  int r = oweDeriveKeys(staOwe.ecdh, staOwe.ownPub, dhParam + 2, false, pmk, pmkid);
+  crypto_ecdh_deinit(staOwe.ecdh);
+  staOwe.ecdh = NULL;
+  staOwe.ready = false;
+  if (r) { oweClearPending(); return -1; }
+  memcpy(staOwe.pmk, pmk, 32);
+  memcpy(staOwe.pmkid, pmkid, 16);
+  forced_memzero(pmk, sizeof(pmk));
+  staOwe.hasPending = true;
+  staOwe.reusedCache = false;
+  return 0;
+}
+
+static bool oweConsumePending(uint8_t outPmk[32], uint8_t outPmkid[16], bool *outReusedCache) {
+  if (!staOwe.hasPending || !outPmk || !outPmkid) { oweClearPending(); return false; }
+  memcpy(outPmk, staOwe.pmk, 32);
+  memcpy(outPmkid, staOwe.pmkid, 16);
+  if (outReusedCache) *outReusedCache = staOwe.reusedCache;
+  oweClearPending();
+  return true;
+}
 
 // Decide AKM and PMF level (0=off, 1=optional/capable, 2=required) for an AP.
 // Returns true if the AP is compatible with current secCfg.
@@ -25,7 +348,9 @@ static bool selectApSecurity(const struct Beacon *ap, int *outAkm, unsigned *out
       !memcmp(ap->bssid, "\0\0\0\0\0\0", 6) || !ap->rateCount ||
       ap->rateCount > sizeof(ap->rates) || ap->ssidLength > sizeof(ap->ssid))
     return false;
+  uint8_t td = tdLookup(ap->ssid, ap->ssidLength);
   if (secCfg.openMode) {
+    if (td & TRANSITION_DISABLE_ENHANCED_OPEN) return false;
     if (ap->privacy || ap->rsnLength) return false;
     return true;
   }
@@ -41,35 +366,46 @@ static bool selectApSecurity(const struct Beacon *ap, int *outAkm, unsigned *out
   int akm = 0;
   bool h2e = (ap->rsnxeLength >= 3) && ((ap->rsnxe[2] & 0x20) != 0);
   if (secCfg.eapMode != EAP_MODE_NONE) {
+    bool tdEnt = (td & TRANSITION_DISABLE_WPA3_ENTERPRISE) != 0;
     if ((sec.key_mgmt & WPA_KEY_MGMT_IEEE8021X_SHA256) &&
-        (apMfpr || secCfg.pmfMode == PMF_REQUIRED))
+        (tdEnt || apMfpr || secCfg.pmfMode == PMF_REQUIRED))
       akm = WPA_KEY_MGMT_IEEE8021X_SHA256;
-    else if (sec.key_mgmt & WPA_KEY_MGMT_IEEE8021X)
+    else if (!tdEnt && (sec.key_mgmt & WPA_KEY_MGMT_IEEE8021X))
       akm = WPA_KEY_MGMT_IEEE8021X;
     else if (sec.key_mgmt & WPA_KEY_MGMT_IEEE8021X_SHA256)
       akm = WPA_KEY_MGMT_IEEE8021X_SHA256;
     else
       return false;
+  } else if (secCfg.oweMode) {
+    if (!(sec.key_mgmt & WPA_KEY_MGMT_OWE)) return false;
+    akm = WPA_KEY_MGMT_OWE;
   } else if (secCfg.wpa3Mode) {
     if (!(sec.key_mgmt & WPA_KEY_MGMT_SAE)) return false;
     akm = WPA_KEY_MGMT_SAE;
   } else {
-    // Auto: prefer WPA2-PSK if offered alongside SAE unless AP is WPA3-SAE-only.
-    if (sec.key_mgmt & WPA_KEY_MGMT_PSK) {
+    bool tdWpa3 = (td & TRANSITION_DISABLE_WPA3_PERSONAL) != 0;
+    // Auto: refuse WPA2-PSK downgrade once Transition Disable (WPA3-Personal) is recorded.
+    if (!tdWpa3 && (sec.key_mgmt & WPA_KEY_MGMT_PSK)) {
       akm = (apMfpr && (sec.key_mgmt & WPA_KEY_MGMT_PSK_SHA256))
         ? WPA_KEY_MGMT_PSK_SHA256 : WPA_KEY_MGMT_PSK;
-    } else if (sec.key_mgmt & WPA_KEY_MGMT_PSK_SHA256) {
+    } else if (!tdWpa3 && (sec.key_mgmt & WPA_KEY_MGMT_PSK_SHA256)) {
       akm = WPA_KEY_MGMT_PSK_SHA256;
     } else if ((sec.key_mgmt & WPA_KEY_MGMT_SAE) && secCfg.hasPassphrase) {
       akm = WPA_KEY_MGMT_SAE;
+    } else if (!tdWpa3 && (sec.key_mgmt & WPA_KEY_MGMT_OWE)) {
+      // Automatic upgrade on OWE (00:0f:ac:18) beacons when no PSK/SAE is offered.
+      akm = WPA_KEY_MGMT_OWE;
     } else {
       return false;
     }
   }
   unsigned mfp = 0;
-  if (akm == WPA_KEY_MGMT_SAE) {
+  if (akm == WPA_KEY_MGMT_SAE || akm == WPA_KEY_MGMT_OWE) {
     if (secCfg.pmfMode == PMF_OFF || (!apMfpc && !apMfpr)) return false;
-    mfp = 2; // WPA3-SAE mandates PMF.
+    mfp = 2; // WPA3-SAE and OWE (RFC 8110) mandate PMF.
+  } else if (secCfg.eapMode != EAP_MODE_NONE && (td & TRANSITION_DISABLE_WPA3_ENTERPRISE)) {
+    if (secCfg.pmfMode == PMF_OFF || (!apMfpc && !apMfpr)) return false;
+    mfp = 2;
   } else if (secCfg.pmfMode == PMF_REQUIRED || apMfpr) {
     mfp = 2;
   } else if (secCfg.pmfMode == PMF_OPTIONAL && apMfpc) {
@@ -98,6 +434,7 @@ static size_t buildAssocRsnIe(const struct Beacon *ap, uint8_t out[64],
   uint8_t akmType = 2; // WPA2-PSK default
   if (akm == WPA_KEY_MGMT_PSK_SHA256) akmType = 6;
   else if (akm == WPA_KEY_MGMT_SAE) akmType = 8;
+  else if (akm == WPA_KEY_MGMT_OWE) akmType = 18;
   else if (akm == WPA_KEY_MGMT_IEEE8021X) akmType = 1;
   else if (akm == WPA_KEY_MGMT_IEEE8021X_SHA256) akmType = 5;
   uint16_t caps = 0;
@@ -115,8 +452,13 @@ static size_t buildAssocRsnIe(const struct Beacon *ap, uint8_t out[64],
   WPA_PUT_LE16(out + pos, 1); pos += 2;
   out[pos++] = 0x00; out[pos++] = 0x0f; out[pos++] = 0xac; out[pos++] = akmType;
   WPA_PUT_LE16(out + pos, caps); pos += 2;
-  if (mfp) {
+  if (ap->hasCachedPmkid) {
+    WPA_PUT_LE16(out + pos, 1); pos += 2; // PMKID count = 1
+    memcpy(out + pos, ap->cachedPmkid, 16); pos += 16;
+  } else if (mfp) {
     WPA_PUT_LE16(out + pos, 0); pos += 2; // PMKID count = 0
+  }
+  if (mfp) {
     memcpy(out + pos, bip, 4); pos += 4;  // Group management cipher: BIP-CMAC-128
   }
   out[1] = (uint8_t)(pos - 2);
@@ -301,21 +643,24 @@ static size_t saeAuthFrame(uint8_t buffer[1024], const struct Beacon *ap, const 
 }
 
 // Extract SAE anti-clogging token from peer Auth(seq=1, status=76) body (bytes after status).
-// Handles both Hunting-and-Pecking (raw bytes) and H2E (Ext IE 255/93).
+// Per IEEE 802.11-2020 12.4.4.2 (and hostapd comeback_token.c), both H&P and H2E start
+// with the 2-byte LE Finite Cyclic Group, followed by raw token (H&P) or Ext IE 255/93 (H2E).
 static struct wpabuf *saeExtractToken(const uint8_t *body, size_t bodyLen, bool h2e) {
-  if (!body || !bodyLen) return NULL;
+  if (!body || bodyLen < 2 || WPA_GET_LE16(body) != 19) return NULL;
+  const uint8_t *p = body + 2;
+  size_t rem = bodyLen - 2;
+  if (!rem) return NULL;
   if (h2e) {
-    // Expect Extension Element ID 255, len >= 2, ext ID 93 (WLAN_EID_EXT_ANTI_CLOGGING_TOKEN).
-    for (size_t p = 0; p + 2 <= bodyLen;) {
-      uint8_t id = body[p], n = body[p + 1];
-      if (n > bodyLen - p - 2) break;
-      if (id == 255 && n >= 2 && body[p + 2] == 93)
-        return wpabuf_alloc_copy(body + p + 3, n - 1);
-      p += 2 + n;
+    for (size_t off = 0; off + 2 <= rem;) {
+      uint8_t id = p[off], n = p[off + 1];
+      if (n > rem - off - 2) break;
+      if (id == 255 && n >= 2 && p[off + 2] == 93)
+        return wpabuf_alloc_copy(p + off + 3, n - 1);
+      off += 2 + n;
     }
     return NULL;
   }
-  return wpabuf_alloc_copy(body, bodyLen);
+  return wpabuf_alloc_copy(p, rem);
 }
 
 // Run full WPA3-SAE Commit + Confirm exchange on USB before Association.
@@ -708,17 +1053,24 @@ static int securitySelftest(void) {
     if (pt) sae_deinit_pt(pt);
     if (!ok) return 1;
   }
-  // Anti-clogging token extraction (H&P raw + H2E Ext IE 255/93).
-  const uint8_t hpTok[4] = {0xde,0xad,0xbe,0xef};
-  const uint8_t h2eTok[7] = {255, 5, 93, 0xca, 0xfe, 0xba, 0xbe};
+  // Anti-clogging token extraction (2B LE group 19 + H&P raw or H2E Ext IE 255/93).
+  const uint8_t hpTok[6] = {19, 0, 0xde, 0xad, 0xbe, 0xef};
+  const uint8_t h2eTok[9] = {19, 0, 255, 5, 93, 0xca, 0xfe, 0xba, 0xbe};
+  const uint8_t badGrpTok[6] = {20, 0, 0xde, 0xad, 0xbe, 0xef};
   struct wpabuf *t1 = saeExtractToken(hpTok, sizeof(hpTok), false);
   struct wpabuf *t2 = saeExtractToken(h2eTok, sizeof(h2eTok), true);
-  bool tokOk = t1 && wpabuf_len(t1) == 4 && !memcmp(wpabuf_head(t1), hpTok, 4) &&
-               t2 && wpabuf_len(t2) == 4 && !memcmp(wpabuf_head(t2), h2eTok + 3, 4);
-  wpabuf_free(t1); wpabuf_free(t2);
+  struct wpabuf *t3 = saeExtractToken(badGrpTok, sizeof(badGrpTok), false);
+  struct wpabuf *t4 = saeExtractToken(hpTok, 2, false);
+  bool tokOk = t1 && wpabuf_len(t1) == 4 && !memcmp(wpabuf_head(t1), hpTok + 2, 4) &&
+               t2 && wpabuf_len(t2) == 4 && !memcmp(wpabuf_head(t2), h2eTok + 5, 4) &&
+               !t3 && !t4;
+  wpabuf_free(t1); wpabuf_free(t2); wpabuf_free(t3); wpabuf_free(t4);
   if (!tokOk) return 1;
 
   // 4. 802.1X EAPOL Supplicant init + EAP-Request/Identity -> EAP-Response/Identity.
+  pmksaCacheClear();
+  tdClear();
+  oweClearPending();
   if (eloop_init()) return 1;
   struct Beacon eapAp = {.bssid={2,0,0,0,0,1}, .ssid="CorpWiFi", .ssidLength=8, .channel=36,
     .rates={0x8c,18,0x98,36,0xb0,72,96,108}, .rateCount=8, .capability=0x11, .privacy=true};
@@ -743,10 +1095,243 @@ static int securitySelftest(void) {
     }
     stopWpa(&eapW);
   }
+  if (!eapOk) { eloop_destroy(); secCfg = savedCfg; return 1; }
+
+  // 5. PMKSA cache: hit/miss/expiry/eviction-at-16/zeroization + RSN IE PMKID list + 802.1X skip.
+  pmksaCacheClear();
+  uint8_t pmkA[32], idA[16], outPmk[32], outId[16];
+  memset(pmkA, 0x33, sizeof(pmkA)); memset(idA, 0x44, sizeof(idA));
+  if (pmksaCacheAdd(bssid, (const uint8_t *)"CacheNet", 8, WPA_KEY_MGMT_SAE, pmkA, idA, 10, 1000)) {
+    eloop_destroy(); secCfg = savedCfg; return 1;
+  }
+  // Hit before expiry, miss on wrong AKM/SSID, expiry at t=11000 zeros entry.
+  bool pmksaOk = pmksaCacheLookup(bssid, (const uint8_t *)"CacheNet", 8, WPA_KEY_MGMT_SAE, outPmk, outId, 10999) &&
+    !memcmp(outPmk, pmkA, 32) && !memcmp(outId, idA, 16) &&
+    !pmksaCacheLookup(bssid, (const uint8_t *)"CacheNet", 8, WPA_KEY_MGMT_PSK, outPmk, outId, 10999) &&
+    !pmksaCacheLookup(bssid, (const uint8_t *)"OtherNet", 8, WPA_KEY_MGMT_SAE, outPmk, outId, 10999) &&
+    !pmksaCacheLookup(bssid, (const uint8_t *)"CacheNet", 8, WPA_KEY_MGMT_SAE, outPmk, outId, 11000);
+  // Zeroization verified on expiry.
+  uint8_t zero32[32] = {0};
+  for (unsigned i = 0; i < PMKSA_CACHE_MAX; i++)
+    if (memcmp(staPmksaCache[i].pmk, zero32, 32)) pmksaOk = false;
+  // Bounded capacity eviction at 16 entries: oldest-expiring entry (bssid byte 5 = 1) evicted.
+  for (unsigned i = 1; i <= PMKSA_CACHE_MAX + 1; i++) {
+    uint8_t mac[6] = {2, 0, 0, 0, 0, (uint8_t)i};
+    uint8_t p[32], id[16];
+    memset(p, (int)i, 32); memset(id, (int)i, 16);
+    if (pmksaCacheAdd(mac, (const uint8_t *)"CapNet", 6, WPA_KEY_MGMT_SAE, p, id, 60 + i, 1000))
+      pmksaOk = false;
+  }
+  const uint8_t evictedMac[6] = {2, 0, 0, 0, 0, 1};
+  const uint8_t keptMac[6] = {2, 0, 0, 0, 0, PMKSA_CACHE_MAX + 1};
+  if (pmksaCacheLookup(evictedMac, (const uint8_t *)"CapNet", 6, WPA_KEY_MGMT_SAE, outPmk, outId, 1000) ||
+      !pmksaCacheLookup(keptMac, (const uint8_t *)"CapNet", 6, WPA_KEY_MGMT_SAE, outPmk, outId, 1000))
+    pmksaOk = false;
+  pmksaCacheClear();
+  for (unsigned i = 0; i < PMKSA_CACHE_MAX; i++)
+    if (staPmksaCache[i].valid || memcmp(staPmksaCache[i].pmk, zero32, 32)) pmksaOk = false;
+  // Wire check: startWpa -> wpa_sm_pmksa_cache_add -> wpaAddPmkid stores into staPmksaCache,
+  // and buildAssocRsnIe emits PMKID count=1 (with and without PMF), and 802.1X skips EAPOL.
+  struct Beacon pskCacheAp = eapAp;
+  pskCacheAp.hasCachedPmkid = true; memcpy(pskCacheAp.cachedPmkid, idA, 16);
+  pskCacheAp.selectedKeyMgmt = WPA_KEY_MGMT_IEEE8021X; pskCacheAp.selectedMfp = 0;
+  uint8_t rsnOut[64], rsnxeOut[8]; size_t rsnxeOutLen = 0;
+  size_t rsnOutLen = buildAssocRsnIe(&pskCacheAp, rsnOut, rsnxeOut, &rsnxeOutLen);
+  if (rsnOutLen != 40 || WPA_GET_LE16(rsnOut + 22) != 1 || memcmp(rsnOut + 24, idA, 16))
+    pmksaOk = false;
+  if (!startWpa(&eapW, &pskCacheAp, own, pmkA, 1000)) {
+    // Must skip startEapolSupplicant when cached PMKSA PMK is supplied.
+    if (eapW.eapol != NULL ||
+        !pmksaCacheLookup(pskCacheAp.bssid, pskCacheAp.ssid, pskCacheAp.ssidLength,
+                          WPA_KEY_MGMT_IEEE8021X, outPmk, outId, 2000) ||
+        memcmp(outPmk, pmkA, 32) || memcmp(outId, idA, 16))
+      pmksaOk = false;
+    stopWpa(&eapW);
+  } else {
+    pmksaOk = false;
+  }
+  // PMF + PMKID: group management cipher follows 16-byte PMKID.
+  struct Beacon saeCacheAp = pmfAp;
+  saeCacheAp.selectedKeyMgmt = WPA_KEY_MGMT_SAE; saeCacheAp.selectedMfp = 2; saeCacheAp.saeH2e = true;
+  saeCacheAp.hasCachedPmkid = true; memcpy(saeCacheAp.cachedPmkid, idA, 16);
+  rsnOutLen = buildAssocRsnIe(&saeCacheAp, rsnOut, rsnxeOut, &rsnxeOutLen);
+  const uint8_t bipSel[4] = {0x00,0x0f,0xac,0x06};
+  if (rsnOutLen != 44 || WPA_GET_LE16(rsnOut + 22) != 1 || memcmp(rsnOut + 24, idA, 16) ||
+      memcmp(rsnOut + 40, bipSel, 4) || rsnxeOutLen != 3 || rsnxeOut[0] != 244 || rsnxeOut[2] != 0x20)
+    pmksaOk = false;
+  pmksaCacheClear();
+  if (!pmksaOk) { eloop_destroy(); secCfg = savedCfg; return 1; }
+
+  // 6. WFA Transition Disable enforcement: refuse silent downgrade to WPA2-PSK, Open, or WPA2-Ent.
+  tdClear();
+  struct Beacon transAp = {.bssid={2,0,0,0,0,7}, .ssid="StrictNet", .ssidLength=9, .channel=36,
+    .rates={0x8c,18,0x98,36,0xb0,72,96,108}, .rateCount=8, .capability=0x11, .privacy=true};
+  // Transition-mode RSN IE: AKMs = PSK (2) and SAE (8), MFPC=1.
+  const uint8_t transRsn[] = {48,26, 1,0, 0,15,172,4, 1,0, 0,15,172,4, 2,0, 0,15,172,2, 0,15,172,8, 0x80,0, 0,0};
+  memcpy(transAp.rsn, transRsn, sizeof(transRsn)); transAp.rsnLength = sizeof(transRsn);
+  secCfg = (struct SecurityConfig){.hasPassphrase=true};
+  int tdAkm = 0; unsigned tdMfp = 0; bool tdH2e = false;
+  bool tdOk = selectApSecurity(&transAp, &tdAkm, &tdMfp, &tdH2e) && tdAkm == WPA_KEY_MGMT_PSK;
+  // Simulate M3 Transition Disable callback via wpa_sm_ctx.
+  struct WpaSession tdW = {.ap=&transAp};
+  wpaTransitionDisable(&tdW, TRANSITION_DISABLE_WPA3_PERSONAL);
+  // Same transition AP must now upgrade to SAE (never WPA2-PSK).
+  if (!selectApSecurity(&transAp, &tdAkm, &tdMfp, &tdH2e) || tdAkm != WPA_KEY_MGMT_SAE || tdMfp != 2)
+    tdOk = false;
+  // A WPA2-PSK-only AP with the same SSID must be refused entirely.
+  struct Beacon pskOnlyAp = pmfAp;
+  memcpy(pskOnlyAp.ssid, "StrictNet", 9); pskOnlyAp.ssidLength = 9;
+  if (selectApSecurity(&pskOnlyAp, &tdAkm, &tdMfp, &tdH2e)) tdOk = false;
+  // Enhanced Open TD refuses plaintext Open mode on that SSID.
+  struct Beacon openTdAp = openAp;
+  memcpy(openTdAp.ssid, "CafeNet", 7); openTdAp.ssidLength = 7;
+  struct WpaSession openTdW = {.ap=&openTdAp};
+  secCfg = (struct SecurityConfig){.openMode=true};
+  if (!selectApSecurity(&openTdAp, &tdAkm, &tdMfp, &tdH2e)) tdOk = false;
+  wpaTransitionDisable(&openTdW, TRANSITION_DISABLE_ENHANCED_OPEN);
+  if (selectApSecurity(&openTdAp, &tdAkm, &tdMfp, &tdH2e)) tdOk = false;
+  // WPA3-Enterprise TD refuses WPA2-Enterprise (AKM 1 without SHA256+PMF).
+  struct Beacon entTdAp = eapAp;
+  struct WpaSession entTdW = {.ap=&entTdAp};
+  secCfg = (struct SecurityConfig){.eapMode=EAP_MODE_PEAP};
+  if (!selectApSecurity(&entTdAp, &tdAkm, &tdMfp, &tdH2e)) tdOk = false;
+  wpaTransitionDisable(&entTdW, TRANSITION_DISABLE_WPA3_ENTERPRISE);
+  if (selectApSecurity(&entTdAp, &tdAkm, &tdMfp, &tdH2e)) tdOk = false;
+  tdClear();
+  if (!tdOk) { eloop_destroy(); secCfg = savedCfg; return 1; }
+
+  // 7. OWE (RFC 8110): beacon auto-upgrade, AssocReq/AssocResp DH round-trip, PMKSA reuse,
+  // negative validation, and wpa_sm WPA_KEY_MGMT_OWE + PTK/MIC derivation check.
+  struct Beacon oweAp = {.bssid={2,0,0,0,0,9}, .ssid="OweGuest", .ssidLength=8, .channel=36,
+    .rates={0x8c,18,0x98,36,0xb0,72,96,108}, .rateCount=8, .capability=0x11, .privacy=true};
+  // RSN IE: CCMP group/pairwise, AKM = OWE (00:0f:ac:18), MFPC|MFPR, PMKID=0, BIP-CMAC-128.
+  const uint8_t oweRsn[] = {48,26, 1,0, 0,15,172,4, 1,0, 0,15,172,4, 1,0, 0,15,172,18, 0xc0,0, 0,0, 0,15,172,6};
+  memcpy(oweAp.rsn, oweRsn, sizeof(oweRsn)); oweAp.rsnLength = sizeof(oweRsn);
+  secCfg = (struct SecurityConfig){0}; // Auto mode must upgrade on OWE beacon.
+  int oweAkm = 0; unsigned oweMfp = 0; bool oweH2e = false;
+  bool oweOk = selectApSecurity(&oweAp, &oweAkm, &oweMfp, &oweH2e) &&
+               oweAkm == WPA_KEY_MGMT_OWE && oweMfp == 2 && !oweH2e;
+  // --owe rejects PSK AP and PMF_OFF.
+  secCfg = (struct SecurityConfig){.oweMode=true};
+  if (selectApSecurity(&pmfAp, &oweAkm, &oweMfp, &oweH2e)) oweOk = false;
+  secCfg.pmfMode = PMF_OFF;
+  if (selectApSecurity(&oweAp, &oweAkm, &oweMfp, &oweH2e)) oweOk = false;
+  secCfg = (struct SecurityConfig){.oweMode=true};
+  oweAp.selectedKeyMgmt = WPA_KEY_MGMT_OWE; oweAp.selectedMfp = 2;
+  // Prepare STA keypair and verify AssocReq carries OWE RSN IE + Ext IE 255/35/32/19/0.
+  size_t oweAssocLen = owePrepareAssocReq() ? 0 : managementFrame(assocBuf, &oweAp, own, 0);
+  if (!oweAssocLen) oweOk = false;
+  bool foundOweDh = false;
+  for (size_t p = 40 + 28; p + 2 <= oweAssocLen;) {
+    uint8_t id = assocBuf[p], n = assocBuf[p + 1];
+    if (n > oweAssocLen - p - 2) break;
+    if (id == WLAN_EID_EXTENSION && n == 35 && assocBuf[p + 2] == WLAN_EID_EXT_OWE_DH_PARAM &&
+        WPA_GET_LE16(assocBuf + p + 3) == 19 && !memcmp(assocBuf + p + 5, staOwe.ownPub, 32)) {
+      foundOweDh = true; break;
+    }
+    p += (size_t)n + 2;
+  }
+  if (!foundOweDh) oweOk = false;
+  // Build AP keypair and derive AP-side PMK/PMKID in opposite role.
+  struct crypto_ecdh *apEcdh = crypto_ecdh_init(OWE_DH_GROUP);
+  struct wpabuf *apPubBuf = apEcdh ? crypto_ecdh_get_pubkey(apEcdh, 0) : NULL;
+  if (apPubBuf) apPubBuf = wpabuf_zeropad(apPubBuf, 32);
+  uint8_t apPub[32] = {0}, apPmk[32] = {0}, apPmkid[16] = {0};
+  uint8_t staPmk[32] = {0}, staPmkid[16] = {0};
+  bool reusedOwe = true;
+  if (!apEcdh || !apPubBuf || wpabuf_len(apPubBuf) != 32) oweOk = false;
+  else {
+    memcpy(apPub, wpabuf_head(apPubBuf), 32);
+    if (oweDeriveKeys(apEcdh, apPub, staOwe.ownPub, true, apPmk, apPmkid)) oweOk = false;
+    // Construct AssocResp (24B hdr + 6B fixed + OWE RSN IE + OWE DH IE + 4B FCS).
+    uint8_t resp[160] = {0x10};
+    size_t rp = 30;
+    memcpy(resp + rp, oweRsn, sizeof(oweRsn)); rp += sizeof(oweRsn);
+    rp += oweBuildDhIe(apPub, resp + rp, sizeof(resp) - rp - 4);
+    size_t respLen = rp + 4;
+    if (oweProcessAssocResp(&oweAp, resp, respLen) ||
+        !oweConsumePending(staPmk, staPmkid, &reusedOwe) || reusedOwe ||
+        memcmp(staPmk, apPmk, 32) || memcmp(staPmkid, apPmkid, 16))
+      oweOk = false;
+    // Feed derived PMK/PMKID into wpa_sm with WPA_KEY_MGMT_OWE + PMF required.
+    struct WpaSession oweW = {0};
+    hasPendingSaePmkid = true; memcpy(pendingSaePmkid, staPmkid, 16);
+    if (!startWpa(&oweW, &oweAp, own, staPmk, 2000)) {
+      if (!oweW.pmfActive || !pmksaCacheLookup(oweAp.bssid, oweAp.ssid, oweAp.ssidLength,
+                                               WPA_KEY_MGMT_OWE, outPmk, outId, 3000) ||
+          memcmp(outPmk, staPmk, 32) || memcmp(outId, staPmkid, 16))
+        oweOk = false;
+      stopWpa(&oweW);
+    } else {
+      oweOk = false;
+    }
+    forced_memzero(pendingSaePmkid, sizeof(pendingSaePmkid));
+    hasPendingSaePmkid = false;
+    // Verify wpa_pmk_to_ptk + wpa_eapol_key_mic work with CONFIG_OWE.
+    struct wpa_ptk ptk;
+    uint8_t n1[32] = {1}, n2[32] = {2}, mic[16];
+    if (wpa_pmk_to_ptk(staPmk, 32, "Pairwise key expansion", own, oweAp.bssid,
+                       n1, n2, &ptk, WPA_KEY_MGMT_OWE, WPA_CIPHER_CCMP, NULL, 0, 0) ||
+        ptk.hash_alg != RSN_HASH_SHA256 ||
+        wpa_eapol_key_mic(ptk.kck, ptk.kck_len, WPA_KEY_MGMT_OWE, ptk.hash_alg,
+                          WPA_KEY_INFO_TYPE_AKM_DEFINED, resp, 30, mic))
+      oweOk = false;
+    // RFC 8110 §4.5 PMKSA fast-reconnect via matching PMKID in AssocResp RSN IE (no DH IE).
+    uint8_t cacheResp[128] = {0x10};
+    size_t cp = 30;
+    uint8_t cacheRsn[44];
+    oweAp.hasCachedPmkid = true; memcpy(oweAp.cachedPmkid, staPmkid, 16);
+    size_t cRsnLen = buildAssocRsnIe(&oweAp, cacheRsn, NULL, NULL);
+    memcpy(cacheResp + cp, cacheRsn, cRsnLen); cp += cRsnLen;
+    if (owePrepareAssocReq() || oweProcessAssocResp(&oweAp, cacheResp, cp + 4) ||
+        !oweConsumePending(outPmk, outId, &reusedOwe) || !reusedOwe ||
+        memcmp(outPmk, staPmk, 32) || memcmp(outId, staPmkid, 16))
+      oweOk = false;
+    oweAp.hasCachedPmkid = false;
+    // Negative tests: missing DH, wrong group (20), bad length (33), reflected pubkey,
+    // off-curve P-256 point (x=1), >=p (0xff*32), duplicate DH IE, and downgraded non-OWE RSN IE.
+    uint8_t badResp[160] = {0x10};
+    size_t bp = 30;
+    memcpy(badResp + bp, oweRsn, sizeof(oweRsn)); bp += sizeof(oweRsn);
+    if (!owePrepareAssocReq() && !oweProcessAssocResp(&oweAp, badResp, bp + 4)) oweOk = false;
+    uint8_t grp20[37]; oweBuildDhIe(apPub, grp20, sizeof(grp20)); WPA_PUT_LE16(grp20 + 3, 20);
+    memcpy(badResp + bp, grp20, 37);
+    if (!owePrepareAssocReq() && !oweProcessAssocResp(&oweAp, badResp, bp + 37 + 4)) oweOk = false;
+    uint8_t badLen[38] = {WLAN_EID_EXTENSION, 36, WLAN_EID_EXT_OWE_DH_PARAM, 19, 0};
+    memcpy(badResp + bp, badLen, 38);
+    if (!owePrepareAssocReq() && !oweProcessAssocResp(&oweAp, badResp, bp + 38 + 4)) oweOk = false;
+    if (!owePrepareAssocReq()) {
+      uint8_t refl[37]; oweBuildDhIe(staOwe.ownPub, refl, sizeof(refl));
+      memcpy(badResp + bp, refl, 37);
+      if (!oweProcessAssocResp(&oweAp, badResp, bp + 37 + 4)) oweOk = false;
+    }
+    uint8_t offCurvePub[32] = {0}, badPointIe[37]; offCurvePub[31] = 1;
+    oweBuildDhIe(offCurvePub, badPointIe, sizeof(badPointIe));
+    memcpy(badResp + bp, badPointIe, 37);
+    if (!owePrepareAssocReq() && !oweProcessAssocResp(&oweAp, badResp, bp + 37 + 4)) oweOk = false;
+    memset(offCurvePub, 0xff, 32);
+    oweBuildDhIe(offCurvePub, badPointIe, sizeof(badPointIe));
+    memcpy(badResp + bp, badPointIe, 37);
+    if (!owePrepareAssocReq() && !oweProcessAssocResp(&oweAp, badResp, bp + 37 + 4)) oweOk = false;
+    uint8_t goodIe[37]; oweBuildDhIe(apPub, goodIe, sizeof(goodIe));
+    memcpy(badResp + bp, goodIe, 37); memcpy(badResp + bp + 37, goodIe, 37);
+    if (!owePrepareAssocReq() && !oweProcessAssocResp(&oweAp, badResp, bp + 74 + 4)) oweOk = false;
+    bp = 30;
+    memcpy(badResp + bp, eapRsn, sizeof(eapRsn)); bp += sizeof(eapRsn);
+    memcpy(badResp + bp, goodIe, 37); bp += 37;
+    if (!owePrepareAssocReq() && !oweProcessAssocResp(&oweAp, badResp, bp + 4)) oweOk = false;
+  }
+  wpabuf_free(apPubBuf);
+  if (apEcdh) crypto_ecdh_deinit(apEcdh);
+  forced_memzero(apPmk, sizeof(apPmk));
+  forced_memzero(staPmk, sizeof(staPmk));
+  pmksaCacheClear();
+  tdClear();
+  oweClearPending();
   eloop_destroy();
   secCfg = savedCfg;
-  if (!eapOk) return 1;
-  puts("PASS: Open STA, PMF (BIP-CMAC-128 + CCMP mgmt + SA Query), WPA3-SAE (H&P + H2E) and 802.1X EAPOL");
+  if (!oweOk) return 1;
+  puts("PASS: Open STA, PMF, WPA3-SAE (H&P/H2E + TD), PMKSA cache, OWE (RFC 8110) and 802.1X EAPOL");
   return 0;
 }
 
