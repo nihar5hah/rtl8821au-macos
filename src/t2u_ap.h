@@ -29,13 +29,62 @@ struct ApConfig {
   bool openMode;
   bool wpa3Mode;
   bool transitionMode; // WPA2-PSK + WPA3-SAE transition
+  unsigned csaAfter;   // --csa SECONDS:CHANNEL: announce after SECONDS (0 = off)
+  unsigned csaChannel; // --csa target channel (0 = off)
 };
 static struct ApConfig apCfg = {.width = 20};
+
+// Parse --csa SECONDS:CHANNEL (AP announces Channel Switch IE 37 after SECONDS on a managed channel).
+static bool parseCsaSpec(const char *spec, unsigned *seconds, unsigned *channel) {
+  if (!spec || !seconds || !channel) return false;
+  const char *colon = strchr(spec, ':');
+  if (!colon || colon == spec || !colon[1] || strchr(colon + 1, ':')) return false;
+  size_t ln = (size_t)(colon - spec), rn = strlen(colon + 1);
+  if (ln >= 12 || rn >= 12) return false;
+  char left[12], right[12];
+  memcpy(left, spec, ln); left[ln] = 0; memcpy(right, colon + 1, rn + 1);
+  for (const char *p = left; *p; p++) if (*p < '0' || *p > '9') return false;
+  for (const char *p = right; *p; p++) if (*p < '0' || *p > '9') return false;
+  unsigned long s = strtoul(left, NULL, 10), c = strtoul(right, NULL, 10);
+  if (s < 1 || s > 86400 || c > 200 || !apChannel((unsigned)c)) return false;
+  *seconds = (unsigned)s; *channel = (unsigned)c;
+  return true;
+}
+
+// AP Channel Switch Announcement state (--csa SECONDS:CHANNEL).
+struct ApCsaState {
+  bool active;           // countdown running: beacons carry IE 37 with periodsLeft
+  unsigned targetChannel;
+  unsigned periodsLeft;  // Channel Switch Count in the last beacon / CSA action frame
+};
+
+enum { AP_CSA_IE_ID = 37, AP_CSA_MODE = 1, AP_CSA_PERIODS = 10, AP_CSA_PERIOD_MS = 102 };
+
+// Channel Switch Announcement IE (ID 37, len 3): mode, new channel, switch count.
+static size_t apCsaIe(uint8_t out[5], unsigned channel, unsigned count) {
+  out[0] = AP_CSA_IE_ID; out[1] = 3; out[2] = AP_CSA_MODE;
+  out[3] = (uint8_t)channel;
+  out[4] = (uint8_t)(count > 255 ? 255 : count);
+  return 5;
+}
+
+// Advance the CSA countdown by one beacon period. Returns true once stations have seen
+// count 1 and the AP must retune now.
+static bool apCsaAdvance(struct ApCsaState *csa) {
+  if (!csa || !csa->active) return false;
+  if (csa->periodsLeft > 1) { csa->periodsLeft--; return false; }
+  csa->active = false; csa->periodsLeft = 0;
+  return true;
+}
 
 struct ApSta {
   bool inUse, authenticated, associated, authorized, open;
   bool qos, ht, htSgi, ht40, vht, vht80, vhtSgi, sleeping;
   bool saeUsed, saeConfirmed, camDirty;
+  bool pmfActive; // STA negotiated 802.11w management frame protection
+  uint64_t mgmtTxPn, mgmtRxPn; // CCMP-protected robust management frame PN counters
+  uint16_t saQueryMid;
+  uint64_t saQueryAtMs; // AP-initiated SA Query transaction ID / rate limit
   struct sae_data sae;
   uint8_t saePmkid[16];
   uint8_t mac[6], rsn[257], rsnxe[18];
@@ -68,7 +117,11 @@ struct ApSession {
   char passphrase[64];
   bool hasPassphrase, open, pmfEnabled, hwCryptoActive, gtkCamDirty;
   bool igtkSet[2];
+  unsigned igtkActive; // slot (0 -> keyid 4, 1 -> keyid 5) of the newest BIP IGTK
+  bool igtkActiveSet;
   uint64_t igtkIpn[2];
+  struct ApCsaState csa;
+  bool csaDone;
   unsigned groupIndex, installed, messages;
   uint64_t groupTxPn;
   uint8_t lastTimCtrl, lastTimPvb[3];
@@ -127,8 +180,10 @@ static size_t apAppendHtWmmIes(uint8_t *frame, size_t offset, size_t capacity,
 }
 
 // AP beacon body (no FCS/descriptor) with dynamic 3-byte TIM PVB covering AID 1..16.
-static size_t apBeaconTim(uint8_t frame[512], const struct Beacon *ap,
-                          uint8_t dtimCtrl, const uint8_t pvb[3], size_t *timOffsetOut) {
+// When csa is active, appends the Channel Switch Announcement IE (37) with its count.
+static size_t apBeaconTimEx(uint8_t frame[512], const struct Beacon *ap,
+                            uint8_t dtimCtrl, const uint8_t pvb[3], size_t *timOffsetOut,
+                            const struct ApCsaState *csa) {
   if (!ap || (!ap->open && (!ap->privacy || !ap->rsnLength)) || !ap->ssidLength ||
       !apChannel(ap->channel) || !ap->rateCount || ap->rateCount > 8) return 0;
   memset(frame, 0, 512); frame[0] = 0x80;
@@ -151,7 +206,17 @@ static size_t apBeaconTim(uint8_t frame[512], const struct Beacon *ap,
     memcpy(frame + offset, ap->rsn, ap->rsnLength); offset += ap->rsnLength;
   }
   offset = apAppendHtWmmIes(frame, offset, 512, ap);
+  if (csa && csa->active && offset + 5 <= 512) {
+    uint8_t ie[5];
+    apCsaIe(ie, csa->targetChannel, csa->periodsLeft);
+    memcpy(frame + offset, ie, 5); offset += 5;
+  }
   return offset;
+}
+
+static size_t apBeaconTim(uint8_t frame[512], const struct Beacon *ap,
+                          uint8_t dtimCtrl, const uint8_t pvb[3], size_t *timOffsetOut) {
+  return apBeaconTimEx(frame, ap, dtimCtrl, pvb, timOffsetOut, NULL);
 }
 
 static size_t apBeacon(uint8_t frame[512], const struct Beacon *ap) {
@@ -272,6 +337,8 @@ static int apSessionKey(void *ctx, int vlan, enum wpa_alg algorithm,
     sta->prevPtkValid = false;
     sta->pairwise = 0;
     sta->authorized = false;
+    sta->mgmtTxPn = 0;
+    sta->mgmtRxPn = 0;
     forced_memzero(sta->queued, sizeof(sta->queued));
     sta->queuedLength = 0;
     return 0;
@@ -283,6 +350,8 @@ static int apSessionKey(void *ctx, int vlan, enum wpa_alg algorithm,
     memcpy(s->igtk[slot], key, 16);
     s->igtkIpn[slot] = 0;
     s->igtkSet[slot] = true;
+    s->igtkActive = slot;
+    s->igtkActiveSet = true;
     return 0;
   }
   if (s->failure || vlan || algorithm != WPA_ALG_CCMP || length != 16 || !key)
@@ -315,6 +384,8 @@ static int apSessionKey(void *ctx, int vlan, enum wpa_alg algorithm,
       }
       memcpy(sta->ptk, key, 16);
       sta->pairwise = 2;
+      sta->mgmtTxPn = 0;
+      sta->mgmtRxPn = 0;
       sta->camDirty = true;
       return 0;
     }
@@ -377,7 +448,9 @@ static int apSessionGetSeqnum(void *ctx, const uint8_t *addr, int idx, uint8_t *
   struct ApSession *s = ctx;
   uint64_t pn = 0;
   if (!addr || is_broadcast_ether_addr(addr)) {
-    if ((unsigned)idx == s->groupIndex) pn = s->groupTxPn;
+    // wpa_auth requests GN (GTK, 1or2) and GN_igtk (IGTK, 4or5) sequence numbers here.
+    if (idx == 4 || idx == 5) pn = s->igtkIpn[idx - 4];
+    else if ((unsigned)idx == s->groupIndex) pn = s->groupTxPn;
   } else {
     struct ApSta *sta = apFindSta(s, addr);
     if (sta) pn = sta->txPn;
@@ -393,6 +466,258 @@ static void apSessionDisconnect(void *ctx, const uint8_t *addr, uint16_t reason)
   sta->authorized = false;
   sta->disconnectPending = true;
   sta->disconnectReason = reason ? reason : 2;
+}
+
+// AP-side IEEE 802.11w CCMP protection for unicast robust management frames (AP -> PMF STA).
+// Input is the plaintext 24B header + body (no FCS); output is a TX buffer with 40B descriptor.
+// Byte layout is identical to ccmpMgmtDecrypt's expectations on the station side.
+static size_t apMgmtProtect(struct ApSta *sta, const uint8_t *mgmtNoFcs, size_t mgmtLen,
+                            uint8_t buffer[4096], unsigned channel, unsigned queue) {
+  if (!sta || !sta->pmfActive || sta->pairwise != 2 || !mgmtNoFcs || mgmtLen < 26 ||
+      mgmtLen > 3900 || sta->mgmtTxPn >= UINT64_C(0xffffffffffff)) return 0;
+  uint64_t pn = ++sta->mgmtTxPn;
+  memset(buffer, 0, 80);
+  uint8_t *frame = buffer + 40;
+  memcpy(frame, mgmtNoFcs, 24);
+  frame[1] = (uint8_t)((frame[1] & 0xc7) | 0x40); // Protected bit.
+  uint8_t *iv = frame + 24;
+  iv[0] = (uint8_t)pn; iv[1] = (uint8_t)(pn >> 8); iv[2] = 0; iv[3] = 0x20; // Pairwise keyid 0 + ExtIV.
+  for (unsigned i = 2; i < 6; i++) iv[i + 2] = (uint8_t)(pn >> (8 * i));
+  uint8_t aad[22], nonce[13];
+  aad[0] = frame[0];
+  aad[1] = (uint8_t)((frame[1] & 0xc7) | 0x40);
+  memcpy(aad + 2, frame + 4, 18); // A1, A2, A3
+  aad[20] = frame[22] & 0x0f; aad[21] = 0;
+  nonce[0] = 0x10; // Management frame flag (IEEE 802.11-2020 12.5.3.3.4).
+  memcpy(nonce + 1, frame + 10, 6); // A2 (TA)
+  for (unsigned i = 0; i < 6; i++) nonce[12 - i] = (uint8_t)(pn >> (8 * i));
+  size_t bodyLen = mgmtLen - 24;
+  if (ccm(true, sta->ptk, nonce, aad, sizeof(aad), mgmtNoFcs + 24, bodyLen, iv + 8, iv + 8 + bodyLen))
+    return 0;
+  txDescriptor(buffer, 24 + 16 + bodyLen, channel, queue);
+  return 40 + 24 + 16 + bodyLen;
+}
+
+// Decrypt a CCMP-protected robust management frame from a PMF-active STA (frame retains 4B FCS).
+// Writes plaintext 24B header (Protected cleared) + body + 4B dummy FCS into out; returns total
+// length including FCS, or 0 when unprotected, forged or a replay (mgmtRxPn is monotonic).
+static size_t apMgmtUnprotect(struct ApSta *sta, const uint8_t *frame, size_t length,
+                              uint8_t out[4096]) {
+  if (!sta || !sta->pmfActive || sta->pairwise != 2 || !frame || length < 46 || length > 4096 ||
+      (frame[0] & 0x0c) != 0 || !(frame[1] & 0x40)) return 0;
+  const uint8_t *iv = frame + 24;
+  if (iv[2] || iv[3] != 0x20) return 0;
+  uint64_t pn = iv[0] | ((uint64_t)iv[1] << 8);
+  for (unsigned i = 2; i < 6; i++) pn |= (uint64_t)iv[i + 2] << (8 * i);
+  if (pn <= sta->mgmtRxPn) return 0;
+  size_t bodyLen = length - 24 - 20;
+  if (!bodyLen || 24 + bodyLen + 4 > 4096) return 0;
+  uint8_t aad[22], nonce[13], tag[8];
+  aad[0] = frame[0];
+  aad[1] = (uint8_t)((frame[1] & 0xc7) | 0x40);
+  memcpy(aad + 2, frame + 4, 18);
+  aad[20] = frame[22] & 0x0f; aad[21] = 0;
+  nonce[0] = 0x10;
+  memcpy(nonce + 1, frame + 10, 6);
+  for (unsigned i = 0; i < 6; i++) nonce[12 - i] = (uint8_t)(pn >> (8 * i));
+  memcpy(tag, frame + length - 12, 8);
+  memcpy(out, frame, 24);
+  out[1] &= (uint8_t)~0x40;
+  if (ccm(false, sta->ptk, nonce, aad, sizeof(aad), iv + 8, bodyLen, out + 24, tag)) return 0;
+  sta->mgmtRxPn = pn;
+  WPA_PUT_LE32(out + 24 + bodyLen, (uint32_t)crc32(0, out, (uInt)(24 + bodyLen)));
+  return 24 + bodyLen + 4;
+}
+
+// IEEE 802.11w BIP-CMAC-128 for a group-addressed robust management frame (AP -> broadcast).
+// Appends the 18B MMIE (EID 76, keyid 4/5, 6B IPN, 8B MIC) to frame (lenNoFcs) and consumes
+// one IPN from the active IGTK slot. Layout matches the station's bipVerify().
+static size_t apBipProtect(struct ApSession *s, uint8_t *frame, size_t lenNoFcs, size_t capacity) {
+  if (!s || !frame || lenNoFcs < 26 || lenNoFcs + 18 > capacity || !s->igtkActiveSet ||
+      s->igtkActive > 1) return 0;
+  unsigned slot = s->igtkActive;
+  if (!s->igtkSet[slot] || s->igtkIpn[slot] >= UINT64_C(0xffffffffffff)) return 0;
+  uint64_t ipn = s->igtkIpn[slot] + 1;
+  uint8_t *mmie = frame + lenNoFcs;
+  mmie[0] = 76; mmie[1] = 16; // WLAN_EID_MMIE
+  WPA_PUT_LE16(mmie + 2, (uint16_t)(4u + slot));
+  for (unsigned i = 0; i < 6; i++) mmie[4 + i] = (uint8_t)(ipn >> (8 * i));
+  memset(mmie + 10, 0, 8);
+  uint8_t aad[20];
+  aad[0] = frame[0];
+  aad[1] = (uint8_t)(frame[1] & 0xc7);
+  memcpy(aad + 2, frame + 4, 18);
+  const uint8_t *addr[2] = {aad, frame + 24};
+  size_t len[2] = {sizeof(aad), (lenNoFcs - 24) + 18};
+  uint8_t mac[16];
+  if (omac1_aes_128_vector(s->igtk[slot], 2, addr, len, mac)) return 0;
+  memcpy(mmie + 10, mac, 8);
+  forced_memzero(mac, sizeof(mac));
+  s->igtkIpn[slot] = ipn;
+  return lenNoFcs + 18;
+}
+
+// Plaintext Deauth (0xc0) / Disassoc (0xa0) body, 24B header + 2B reason, no FCS.
+static size_t apDisconnectRaw(uint8_t *raw, const uint8_t peer[6], const uint8_t bssid[6],
+                              uint8_t subtype, uint16_t reason) {
+  memset(raw, 0, 26);
+  raw[0] = subtype;
+  memcpy(raw + 4, peer, 6);
+  memcpy(raw + 10, bssid, 6);
+  memcpy(raw + 16, bssid, 6);
+  WPA_PUT_LE16(raw + 24, reason ? reason : 3);
+  return 26;
+}
+
+// Deauth frame to one station. PMF-active stations get a CCMP-protected frame (needs an active
+// PTK); returns the TX buffer length with 40B descriptor, or 0 when it cannot be protected.
+static size_t apDeauthToSta(struct ApSession *s, struct ApSta *sta, uint16_t reason,
+                            uint8_t buffer[4096]) {
+  uint8_t raw[26];
+  size_t rawLen = apDisconnectRaw(raw, sta->mac, s->ap.bssid, 0xc0, reason);
+  if (sta->pmfActive) return apMgmtProtect(sta, raw, rawLen, buffer, s->ap.channel, 18);
+  memset(buffer, 0, 80);
+  memcpy(buffer + 40, raw, rawLen);
+  txDescriptor(buffer, rawLen, s->ap.channel, 18);
+  return 40 + rawLen;
+}
+
+// Broadcast Deauth protected with BIP-CMAC-128 when PMF is enabled (plaintext otherwise).
+__attribute__((unused))
+static size_t apBroadcastDeauth(struct ApSession *s, uint16_t reason, uint8_t buffer[4096]) {
+  uint8_t raw[64];
+  memset(raw, 0, sizeof(raw));
+  raw[0] = 0xc0;
+  memset(raw + 4, 0xff, 6);
+  memcpy(raw + 10, s->ap.bssid, 6);
+  memcpy(raw + 16, s->ap.bssid, 6);
+  WPA_PUT_LE16(raw + 24, reason ? reason : 3);
+  size_t rawLen = 26;
+  if (s->pmfEnabled) {
+    rawLen = apBipProtect(s, raw, rawLen, sizeof(raw));
+    if (!rawLen) return 0;
+  }
+  memset(buffer, 0, 80);
+  memcpy(buffer + 40, raw, rawLen);
+  txDescriptor(buffer, rawLen, s->ap.channel, 18);
+  return 40 + rawLen;
+}
+
+// CCMP-protected SA Query Request (Category 8, Action 0, 2B transaction ID) to a PMF STA.
+static size_t apSaQueryRequest(struct ApSession *s, struct ApSta *sta, uint16_t mid,
+                               uint8_t buffer[4096]) {
+  uint8_t raw[28] = {0};
+  raw[0] = 0xd0;
+  memcpy(raw + 4, sta->mac, 6);
+  memcpy(raw + 10, s->ap.bssid, 6);
+  memcpy(raw + 16, s->ap.bssid, 6);
+  raw[24] = 8; raw[25] = 0;
+  WPA_PUT_LE16(raw + 26, mid);
+  return apMgmtProtect(sta, raw, sizeof(raw), buffer, s->ap.channel, 18);
+}
+
+// CCMP-protected SA Query Response (Category 8, Action 1) echoing reqPlain[26..27].
+static size_t apSaQueryResponse(struct ApSession *s, struct ApSta *sta, const uint8_t *reqPlain,
+                                uint8_t buffer[4096]) {
+  uint8_t raw[28] = {0};
+  raw[0] = 0xd0;
+  memcpy(raw + 4, sta->mac, 6);
+  memcpy(raw + 10, s->ap.bssid, 6);
+  memcpy(raw + 16, s->ap.bssid, 6);
+  raw[24] = 8; raw[25] = 1;
+  raw[26] = reqPlain[26]; raw[27] = reqPlain[27];
+  return apMgmtProtect(sta, raw, sizeof(raw), buffer, s->ap.channel, 18);
+}
+
+enum ApDisconnectResult {
+  AP_DISCONNECT_IGNORE = 0,    // not a client disconnect for this BSS / forged / replayed
+  AP_DISCONNECT_RESET = 1,     // valid disconnect: caller resets the station
+  AP_DISCONNECT_SA_QUERY = 2   // unprotected frame from PMF STA: ignored, SA Query queued
+};
+
+// Process a client Deauth (0xc0) / Disassoc (0xa0) MPDU (frame retains its 4B FCS).
+// A PMF-active station must send a CCMP-protected frame: unprotected ones are ignored per
+// IEEE 802.11w and answered with a rate-limited SA Query Request (saQueryBuf/saQueryLen).
+static enum ApDisconnectResult apClientDisconnect(struct ApSession *s, struct ApSta *sta,
+                                                  const uint8_t *frame, size_t length,
+                                                  uint16_t *reasonOut,
+                                                  uint8_t *saQueryBuf, size_t *saQueryLen) {
+  if (saQueryLen) *saQueryLen = 0;
+  if (!s || !sta || !frame || length < 30 || length > 4096) return AP_DISCONNECT_IGNORE;
+  if (frame[0] != 0xa0 && frame[0] != 0xc0) return AP_DISCONNECT_IGNORE;
+  if ((frame[1] & 0x87) || (frame[22] & 15) || memcmp(frame + 4, s->ap.bssid, 6) ||
+      memcmp(frame + 16, s->ap.bssid, 6)) return AP_DISCONNECT_IGNORE;
+  bool protectedFrame = (frame[1] & 0x40) != 0;
+  uint16_t reason = WPA_GET_LE16(frame + 24);
+  if (sta->pmfActive) {
+    if (!protectedFrame) {
+      if (saQueryBuf && saQueryLen && sta->pairwise == 2) {
+        uint64_t now = monotonicMs();
+        if (!sta->saQueryAtMs || (now >= sta->saQueryAtMs && now - sta->saQueryAtMs >= 1000)) {
+          sta->saQueryMid++;
+          size_t n = apSaQueryRequest(s, sta, sta->saQueryMid, saQueryBuf);
+          if (n) { *saQueryLen = n; sta->saQueryAtMs = now; }
+        }
+      }
+      return AP_DISCONNECT_SA_QUERY;
+    }
+    if (sta->pairwise != 2) return AP_DISCONNECT_IGNORE;
+    uint8_t dec[4096];
+    size_t decLen = apMgmtUnprotect(sta, frame, length, dec);
+    if (decLen < 30 || dec[0] != frame[0]) { forced_memzero(dec, sizeof(dec)); return AP_DISCONNECT_IGNORE; }
+    reason = WPA_GET_LE16(dec + 24);
+    forced_memzero(dec, sizeof(dec));
+  } else if (protectedFrame) {
+    return AP_DISCONNECT_IGNORE; // Non-PMF station sending a protected disconnect: drop.
+  }
+  if (reasonOut) *reasonOut = reason ? reason : 3;
+  return AP_DISCONNECT_RESET;
+}
+
+// Channel Switch Announcement action frame (Category 0 Spectrum Management is a robust
+// action category; Action 4), 24B header + 5B body, no FCS: Mode, New Channel, Switch Count.
+static size_t apCsaActionRaw(uint8_t raw[29], const uint8_t peer[6], const uint8_t bssid[6],
+                             unsigned channel, unsigned count) {
+  memset(raw, 0, 29);
+  raw[0] = 0xd0;
+  memcpy(raw + 4, peer, 6);
+  memcpy(raw + 10, bssid, 6);
+  memcpy(raw + 16, bssid, 6);
+  raw[24] = 0; // WLAN_CATEGORY_SPECTRUM_MGMT
+  raw[25] = 4; // WLAN_ACTION_SPCT_CHL_SWITCH
+  raw[26] = AP_CSA_MODE;
+  raw[27] = (uint8_t)channel;
+  raw[28] = (uint8_t)(count > 255 ? 255 : count);
+  return 29;
+}
+
+// CSA action frame to one associated station: CCMP-protected when the STA negotiated PMF.
+static size_t apCsaActionFrame(struct ApSession *s, struct ApSta *sta, unsigned channel,
+                               unsigned count, uint8_t buffer[4096]) {
+  uint8_t raw[29];
+  size_t rawLen = apCsaActionRaw(raw, sta->mac, s->ap.bssid, channel, count);
+  if (sta->pmfActive) return apMgmtProtect(sta, raw, rawLen, buffer, s->ap.channel, 18);
+  memset(buffer, 0, 80);
+  memcpy(buffer + 40, raw, rawLen);
+  txDescriptor(buffer, rawLen, s->ap.channel, 18);
+  return 40 + rawLen;
+}
+
+// Group-addressed CSA action frame: BIP-CMAC-128 protected when PMF is enabled.
+static size_t apCsaBroadcastFrame(struct ApSession *s, const uint8_t bssid[6], unsigned channel,
+                                  unsigned count, uint8_t buffer[4096]) {
+  uint8_t raw[64], bcast[6];
+  memset(bcast, 0xff, 6);
+  size_t rawLen = apCsaActionRaw(raw, bcast, bssid, channel, count);
+  if (s->pmfEnabled) {
+    if (!s->igtkActiveSet) return 0;
+    rawLen = apBipProtect(s, raw, rawLen, sizeof(raw));
+    if (!rawLen) return 0;
+  }
+  memset(buffer, 0, 80);
+  memcpy(buffer + 40, raw, rawLen);
+  txDescriptor(buffer, rawLen, s->ap.channel, 18);
+  return 40 + rawLen;
 }
 
 static void stopApSession(struct ApSession *s) {
@@ -436,15 +761,20 @@ static int startApSession(struct ApSession *s, const struct Beacon *ap, const ui
   };
   int keyMgmt = WPA_KEY_MGMT_PSK;
   enum mfp_options mfpOpt = NO_MGMT_FRAME_PROTECTION;
+  bool explicitPmf = secCfg.pmfExplicit && secCfg.pmfMode != PMF_OFF;
   if (apCfg.wpa3Mode) {
     keyMgmt = WPA_KEY_MGMT_SAE;
     mfpOpt = MGMT_FRAME_PROTECTION_REQUIRED;
-    s->pmfEnabled = true;
   } else if (apCfg.transitionMode) {
     keyMgmt = WPA_KEY_MGMT_PSK | WPA_KEY_MGMT_SAE;
-    mfpOpt = MGMT_FRAME_PROTECTION_OPTIONAL;
-    s->pmfEnabled = true;
+    mfpOpt = (secCfg.pmfExplicit && secCfg.pmfMode == PMF_REQUIRED)
+               ? MGMT_FRAME_PROTECTION_REQUIRED : MGMT_FRAME_PROTECTION_OPTIONAL;
+  } else if (explicitPmf) {
+    // --pmf optional|required on a WPA2-PSK AP: MFPC (optional) or MFPC|MFPR (required) + BIP-CMAC-128.
+    mfpOpt = (secCfg.pmfMode == PMF_REQUIRED)
+               ? MGMT_FRAME_PROTECTION_REQUIRED : MGMT_FRAME_PROTECTION_OPTIONAL;
   }
+  s->pmfEnabled = mfpOpt != NO_MGMT_FRAME_PROTECTION;
   struct wpa_auth_config config = {
     .wpa = WPA_PROTO_RSN,
     .wpa_key_mgmt = keyMgmt,
@@ -453,6 +783,7 @@ static int startApSession(struct ApSession *s, const struct Beacon *ap, const ui
     .wpa_group = WPA_CIPHER_CCMP,
     .group_mgmt_cipher = s->pmfEnabled ? WPA_CIPHER_AES_128_CMAC : 0,
     .ieee80211w = mfpOpt,
+    .sae_require_mfp = 1,
     .sae_pwe = SAE_PWE_BOTH,
     .wpa_group_rekey = 3600,
     .wpa_strict_rekey = 1,
@@ -590,6 +921,9 @@ static int associateApSta(struct ApSession *s, const uint8_t peer[6],
     sta->prevPtkValid = false;
     sta->pairwise = 0;
     sta->authorized = false;
+    sta->pmfActive = false;
+    sta->mgmtTxPn = 0;
+    sta->mgmtRxPn = 0;
     sta->queuedLength = 0;
     sta->disconnectPending = false;
     sta->sleeping = false;
@@ -618,6 +952,8 @@ static int associateApSta(struct ApSession *s, const uint8_t peer[6],
     memcpy(sta->rsn, rsn, rsnLen); sta->rsnLength = rsnLen;
     if (rsnxe && rsnxeLen) { memcpy(sta->rsnxe, rsnxe, rsnxeLen); sta->rsnxeLength = rsnxeLen; }
     else sta->rsnxeLength = 0;
+    // wpa_validate_wpa_ie already rejected MFPR/MFPC/BIP mismatches; record the result.
+    sta->pmfActive = s->pmfEnabled && wpa_auth_uses_mfp(sta->sm);
     sta->authenticated = true;
     sta->associated = true;
     sta->authAt = now;
@@ -976,17 +1312,68 @@ static int apShareControlClient(char cmd, const uint8_t mac[6]) {
   return send(apShare.control, msg, sizeof(msg), 0) == (ssize_t)sizeof(msg) ? 0 : -1;
 }
 
-static int beaconUpdateTim(libusb_device_handle *usb, struct ApSession *s, bool hasMcast) {
-  if (!s || monitorOnly) return LIBUSB_ERROR_ACCESS;
-  uint8_t dtimCtrl = 0, pvb[3] = {0};
-  apBuildTimBitmap(s, hasMcast, &dtimCtrl, pvb);
-  if (dtimCtrl == s->lastTimCtrl && !memcmp(pvb, s->lastTimPvb, 3)) {
-    s->timDirty = false;
-    return 0;
+// True when the eFuse power indices for channel/width are all valid (same rule as apRadioTest setup).
+static bool apRatePowersValid(const uint8_t efuse[512], unsigned channel, unsigned width) {
+  int cck = band24(channel) ? txPower(efuse, channel, POWER_CCK) : 0;
+  int ofdm = txPower(efuse, channel, POWER_OFDM);
+  int ht = txPower(efuse, channel, width >= 40 ? POWER_HT40 : POWER_HT20);
+  int vht = (width == 80) ? txPower(efuse, channel, POWER_VHT80) : 0;
+  return cck >= 0 && ofdm >= 0 && ht >= 0 && vht >= 0;
+}
+
+// Program per-rate TX power registers: 0xc20 CCK/OFDM, 0xc2c HT MCS0..7, 0xc3c VHT MCS8..9.
+static int apProgramRates(libusb_device_handle *usb, const uint8_t efuse[512],
+                          const struct Beacon *profile, unsigned channel, unsigned width) {
+  if (!apRatePowersValid(efuse, channel, width)) return LIBUSB_ERROR_NOT_SUPPORTED;
+  int cck = band24(channel) ? txPower(efuse, channel, POWER_CCK) : 0;
+  int ofdm = txPower(efuse, channel, POWER_OFDM);
+  int ht = txPower(efuse, channel, width >= 40 ? POWER_HT40 : POWER_HT20);
+  int vht = (width == 80) ? txPower(efuse, channel, POWER_VHT80) : 0;
+  int result = 0;
+  for (unsigned rate = 0; !result && band24(channel) && rate < 4; rate++) {
+    uint32_t actual, index = (uint32_t)ratePower(profile, rate, cck);
+    result = writeReg(usb, 0xc20 + rate, 1, index);
+    if (!result) result = readReg(usb, 0xc20 + rate, 1, &actual);
+    if (!result && actual != index) result = LIBUSB_ERROR_IO;
   }
+  if (!result && !band24(channel)) result = writeReg(usb, 0xc20, 4, 0);
+  for (unsigned rate = 4; !result && rate < 12; rate++) {
+    uint32_t actual, index = (uint32_t)ratePower(profile, rate, ofdm);
+    result = writeReg(usb, 0xc20 + rate, 1, index);
+    if (!result) result = readReg(usb, 0xc20 + rate, 1, &actual);
+    if (!result && actual != index) result = LIBUSB_ERROR_IO;
+  }
+  for (unsigned mcs = 0; !result && mcs < 8; mcs++) {
+    uint32_t actual, index = (uint32_t)ratePower(profile, 12 + mcs, ht);
+    result = writeReg(usb, 0xc2c + mcs, 1, index);
+    if (!result) result = readReg(usb, 0xc2c + mcs, 1, &actual);
+    if (!result && actual != index) result = LIBUSB_ERROR_IO;
+  }
+  if (!result && width == 80) {
+    // VHT 1SS MCS0..7 share 0xc2c..0xc33 with HT MCS0..7; VHT MCS8..9 live at 0xc3c..0xc3d.
+    for (unsigned vmcs = 8; !result && vmcs <= 9; vmcs++) {
+      uint32_t actual, index = (uint32_t)ratePower(profile, 44 + vmcs, vht);
+      result = writeReg(usb, 0xc3c + (vmcs - 8), 1, index);
+      if (!result) result = readReg(usb, 0xc3c + (vmcs - 8), 1, &actual);
+      if (!result && actual != index) {
+        fprintf(stderr, "AP VHT power reg 0x%04x readback 0x%x != 0x%x\n", 0xc3c + (vmcs - 8), actual, index);
+        result = LIBUSB_ERROR_IO;
+      }
+    }
+    if (!result) result = writeReg(usb, 0x44c, 4, 0x10);
+    if (!result) result = writeReg(usb, 0x450, 4, 0x003ff000);
+  }
+  if (!result && usb) (void)phyDmWriteTxPwrTraining(usb, ratePower(profile, 19, ht));
+  return result;
+}
+
+// Write the full beacon (with optional CSA IE 37) into the running beacon template (EP 0x05).
+static int beaconWrite(libusb_device_handle *usb, struct ApSession *s, uint8_t dtimCtrl,
+                       const uint8_t pvb[3]) {
+  if (!s || monitorOnly) return LIBUSB_ERROR_ACCESS;
   uint8_t buffer[552];
   size_t timOff = 0;
-  size_t length = apBeaconTim(buffer + 40, &s->ap, dtimCtrl, pvb, &timOff);
+  size_t length = apBeaconTimEx(buffer + 40, &s->ap, dtimCtrl, pvb, &timOff, &s->csa);
   if (!length || timOff < 24 || timOff - 24 > 127) return LIBUSB_ERROR_INVALID_PARAM;
   memset(buffer, 0, 40);
   WPA_PUT_LE32(buffer, (uint32_t)length | (40u << 16) | (1u << 26));
@@ -1015,17 +1402,105 @@ static int beaconUpdateTim(libusb_device_handle *usb, struct ApSession *s, bool 
   return result;
 }
 
-static size_t apDeauthFrame(uint8_t buffer[512], const struct Beacon *ap,
-                            const uint8_t peer[6], uint16_t reason) {
-  memset(buffer, 0, 512);
-  uint8_t *f = buffer + 40;
-  f[0] = 0xc0;
-  memcpy(f + 4, peer, 6);
-  memcpy(f + 10, ap->bssid, 6);
-  memcpy(f + 16, ap->bssid, 6);
-  WPA_PUT_LE16(f + 24, reason ? reason : 3);
-  txDescriptor(buffer, 26, ap->channel, 18);
-  return 66;
+// Push a fresh beacon unconditionally (used by the CSA countdown every beacon period).
+static int beaconRefresh(libusb_device_handle *usb, struct ApSession *s) {
+  uint8_t dtimCtrl = 0, pvb[3] = {0};
+  apBuildTimBitmap(s, false, &dtimCtrl, pvb);
+  return beaconWrite(usb, s, dtimCtrl, pvb);
+}
+
+// Announce the pending channel switch: beacon with IE 37, then a CSA action frame to every
+// authorized station (CCMP-protected for PMF stations) and a BIP-protected group copy.
+static int apCsaAnnounce(libusb_device_handle *usb, struct ApSession *s, uint8_t txBuffer[4096],
+                         unsigned liveChannel) {
+  int result = beaconRefresh(usb, s);
+  if (result) return result;
+  if (s->pmfEnabled) {
+    size_t n = apCsaBroadcastFrame(s, s->ap.bssid, s->csa.targetChannel, s->csa.periodsLeft, txBuffer);
+    if (n) {
+      result = transmitFrame(usb, 0x09, txBuffer, n);
+      if (result) return result;
+    }
+  }
+  for (unsigned i = 0; i < AP_MAX_STAS; i++) {
+    struct ApSta *sta = &s->stas[i];
+    if (!sta->inUse || !sta->authorized || (sta->pmfActive && sta->pairwise != 2)) continue;
+    size_t n = apCsaActionFrame(s, sta, s->csa.targetChannel, s->csa.periodsLeft, txBuffer);
+    if (!n) continue;
+    result = transmitFrame(usb, 0x09, txBuffer, n);
+    if (result) return result;
+  }
+  printf("AP CSA: switching channel %u -> %u, count=%u beacon periods\n",
+         liveChannel, s->csa.targetChannel, s->csa.periodsLeft);
+  if (jsonOutput)
+    printf("{\"type\":\"ap_csa\",\"event\":\"announce\",\"from\":%u,\"to\":%u,\"count\":%u}\n",
+           liveChannel, s->csa.targetChannel, s->csa.periodsLeft);
+  return 0;
+}
+
+// Retune the running AP to s->csa.targetChannel after the CSA countdown reached zero.
+// Pauses beaconing/TX, switches channel, reprograms power and restarts beacons on the same
+// BSSID. Station state and keys are untouched; a station that cannot follow times out as usual.
+static int apCsaRetune(libusb_device_handle *usb, const uint8_t efuse[512], struct ApSession *s,
+                       unsigned *liveChannel, unsigned width, unsigned *l1Threshold,
+                       struct PhyDmState *phyDm) {
+  if (!s || !liveChannel || !l1Threshold || !apChannel(s->csa.targetChannel))
+    return LIBUSB_ERROR_INVALID_PARAM;
+  unsigned target = s->csa.targetChannel;
+  if (!apRatePowersValid(efuse, target, width)) return LIBUSB_ERROR_NOT_SUPPORTED;
+  unsigned center = target, side = 0;
+  if (width > 20 && !capturePlanEx(target, width, apCfg.secondaryDir, &center, &side))
+    return LIBUSB_ERROR_INVALID_PARAM;
+  int result = beaconStop(usb);
+  unsigned newL1 = *l1Threshold;
+  if (!result) {
+    if (width == 20) result = setChannel(usb, target, efuse);
+    else result = setRadioChannelDir(usb, efuse, target, width, apCfg.secondaryDir, &newL1);
+  }
+  if (!result) result = calibrateRadio(usb, center, width);
+  if (!result) result = writeReg(usb, 0x51b, 1, band24(target) ? 20 : 9);
+  if (!result) result = updateReg(usb, 0x440, 4, 0xfffff, band24(target) ? 0x15f : 0x150);
+  if (!result) {
+    *liveChannel = target;
+    *l1Threshold = newL1;
+    s->ap.channel = (uint8_t)target;
+    s->ap.hasHt = true; s->ap.hasHtOperation = true; s->ap.hasWmm = true;
+    s->ap.ht40 = width >= 40;
+    if (width == 80 && !band24(target)) { s->ap.vht = true; s->ap.vht80 = true; }
+    else { s->ap.vht = false; s->ap.vht80 = false; }
+    // A 2.4 GHz channel cannot carry VHT with this AP; drop stale per-station VHT flags.
+    if (band24(target)) {
+      for (unsigned i = 0; i < AP_MAX_STAS; i++) {
+        struct ApSta *sta = &s->stas[i];
+        if (!sta->inUse) continue;
+        sta->vht = false; sta->vht80 = false; sta->vhtSgi = false;
+      }
+    }
+    result = apProgramRates(usb, efuse, &s->ap, target, width);
+  }
+  if (!result) result = beaconUpload(usb, &s->ap); // Final beacon has no IE 37.
+  if (!result) result = beaconStart(usb, &s->ap);
+  if (!result) result = writeReg(usb, 0x522, 1, 0); // Release all TX queues.
+  if (result) return result;
+  s->lastTimCtrl = 0;
+  memset(s->lastTimPvb, 0, 3);
+  s->timDirty = false;
+  if (phyDm) phyDmInit(phyDm, efuse, target, monotonicMs());
+  printf("AP CSA: switched to channel %u %s%u\n", target, width == 80 ? "VHT" : "HT", width);
+  if (jsonOutput)
+    printf("{\"type\":\"ap_csa\",\"event\":\"switched\",\"channel\":%u,\"width\":%u}\n", target, width);
+  return 0;
+}
+
+static int beaconUpdateTim(libusb_device_handle *usb, struct ApSession *s, bool hasMcast) {
+  if (!s || monitorOnly) return LIBUSB_ERROR_ACCESS;
+  uint8_t dtimCtrl = 0, pvb[3] = {0};
+  apBuildTimBitmap(s, hasMcast, &dtimCtrl, pvb);
+  if (!s->csa.active && dtimCtrl == s->lastTimCtrl && !memcmp(pvb, s->lastTimPvb, 3)) {
+    s->timDirty = false;
+    return 0;
+  }
+  return beaconWrite(usb, s, dtimCtrl, pvb);
 }
 
 static int apTransmitData(libusb_device_handle *usb, struct ApSession *s,
@@ -1073,8 +1548,8 @@ static int flushAllApEapol(libusb_device_handle *usb, struct ApSession *s, uint8
     struct ApSta *sta = &s->stas[i];
     if (!sta->inUse) continue;
     if (sta->disconnectPending) {
-      size_t dn = apDeauthFrame(txBuffer, &s->ap, sta->mac, sta->disconnectReason);
-      int r = transmitFrame(usb, 0x09, txBuffer, dn);
+      size_t dn = apDeauthToSta(s, sta, sta->disconnectReason, txBuffer);
+      int r = dn ? transmitFrame(usb, 0x09, txBuffer, dn) : 0;
       if (apShareMode && sta->shareAdded) (void)apShareControlClient('D', sta->mac);
       apResetSta(s, sta);
       if (r) return r;
@@ -1127,11 +1602,7 @@ static int apRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
   unsigned center = channel, side = 0;
   if (width > 20 && !capturePlanEx(channel, width, apCfg.secondaryDir, &center, &side))
     return LIBUSB_ERROR_INVALID_PARAM;
-  int cck = band24(channel) ? txPower(efuse, channel, POWER_CCK) : 0;
-  int ofdm = txPower(efuse, channel, POWER_OFDM);
-  int ht = txPower(efuse, channel, width >= 40 ? POWER_HT40 : POWER_HT20);
-  int vht = (width == 80) ? txPower(efuse, channel, POWER_VHT80) : 0;
-  if (cck < 0 || ofdm < 0 || ht < 0 || vht < 0) return LIBUSB_ERROR_NOT_SUPPORTED;
+  if (!apRatePowersValid(efuse, channel, width)) return LIBUSB_ERROR_NOT_SUPPORTED;
   unsigned l1 = 0;
   if (width == 20) TRY(setChannel(usb, channel, efuse));
   else TRY(setRadioChannelDir(usb, efuse, channel, width, apCfg.secondaryDir, &l1));
@@ -1165,40 +1636,7 @@ static int apRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
     {0x460,4,0x03087777}, {0x458,4,0xffffffff}, {0x4ca,2,0x1f1f},
     {0x512,1,0}
   };
-  for (unsigned rate = 0; !result && band24(channel) && rate < 4; rate++) {
-    uint32_t actual, index = (uint32_t)ratePower(&profile, rate, cck);
-    result = writeReg(usb, 0xc20 + rate, 1, index);
-    if (!result) result = readReg(usb, 0xc20 + rate, 1, &actual);
-    if (!result && actual != index) result = LIBUSB_ERROR_IO;
-  }
-  if (!result && !band24(channel)) result = writeReg(usb, 0xc20, 4, 0);
-  for (unsigned rate = 4; !result && rate < 12; rate++) {
-    uint32_t actual, index = (uint32_t)ratePower(&profile, rate, ofdm);
-    result = writeReg(usb, 0xc20 + rate, 1, index);
-    if (!result) result = readReg(usb, 0xc20 + rate, 1, &actual);
-    if (!result && actual != index) result = LIBUSB_ERROR_IO;
-  }
-  for (unsigned mcs = 0; !result && mcs < 8; mcs++) {
-    uint32_t actual, index = (uint32_t)ratePower(&profile, 12 + mcs, ht);
-    result = writeReg(usb, 0xc2c + mcs, 1, index);
-    if (!result) result = readReg(usb, 0xc2c + mcs, 1, &actual);
-    if (!result && actual != index) result = LIBUSB_ERROR_IO;
-  }
-  if (!result && width == 80) {
-    // VHT 1SS MCS0..7 share 0xc2c..0xc33 with HT MCS0..7; VHT MCS8..9 live at 0xc3c..0xc3d.
-    for (unsigned vmcs = 8; !result && vmcs <= 9; vmcs++) {
-      uint32_t actual, index = (uint32_t)ratePower(&profile, 44 + vmcs, vht);
-      result = writeReg(usb, 0xc3c + (vmcs - 8), 1, index);
-      if (!result) result = readReg(usb, 0xc3c + (vmcs - 8), 1, &actual);
-      if (!result && actual != index) {
-        fprintf(stderr, "AP VHT power reg 0x%04x readback 0x%x != 0x%x\n", 0xc3c + (vmcs - 8), actual, index);
-        result = LIBUSB_ERROR_IO;
-      }
-    }
-    if (!result) result = writeReg(usb, 0x44c, 4, 0x10);
-    if (!result) result = writeReg(usb, 0x450, 4, 0x003ff000);
-  }
-  if (!result && usb) (void)phyDmWriteTxPwrTraining(usb, ratePower(&profile, 19, ht));
+  if (!result) result = apProgramRates(usb, efuse, &profile, channel, width);
   for (unsigned i = 0; !result && i < COUNT(settings); i++) {
     uint32_t actual;
     result = writeReg(usb, settings[i].address, settings[i].length, settings[i].value);
@@ -1240,13 +1678,39 @@ static int apRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
            AP_MAX_STAS);
   }
   uint64_t start = monotonicMs(), reported = start, heartbeatAt = start + 5000;
-  struct { unsigned frames, probes, auths, assocs, rejected, eapol, pspolls; } seen = {0};
+  struct { unsigned frames, probes, auths, assocs, rejected, eapol, pspolls, pmf; } seen = {0};
+  unsigned liveChannel = channel;
+  uint64_t csaAtMs = apCfg.csaAfter && apCfg.csaChannel ? start + (uint64_t)apCfg.csaAfter * 1000u : 0;
+  uint64_t csaNextAtMs = 0;
   while (!interrupted && !result) {
     uint64_t now = monotonicMs();
     if (start == UINT64_MAX || now == UINT64_MAX || now < start) { result = LIBUSB_ERROR_IO; break; }
     if (!apLocalMode && !apShareMode && !modesCfg.p2pGo && now - start >= 120000) { result = LIBUSB_ERROR_TIMEOUT; break; }
     if ((apLocalMode || modesCfg.p2pGo) && apCfg.seconds && now - start >= (uint64_t)apCfg.seconds * 1000u) break;
     if (runDueTimers() || s.failure) { result = s.failure ? s.failure : LIBUSB_ERROR_IO; break; }
+    // Channel Switch Announcement (--csa SECONDS:CHANNEL): count down in beacon periods,
+    // advertising IE 37 and CSA action frames, then retune the radio on the same BSSID.
+    if (apCfg.csaChannel && !s.csaDone) {
+      if (!s.csa.active && now >= csaAtMs) {
+        s.csa.active = true;
+        s.csa.targetChannel = apCfg.csaChannel;
+        s.csa.periodsLeft = AP_CSA_PERIODS;
+        csaNextAtMs = now + AP_CSA_PERIOD_MS;
+        result = apCsaAnnounce(usb, &s, txBuffer, liveChannel);
+        if (result) break;
+      } else if (s.csa.active && now >= csaNextAtMs) {
+        if (!apCsaAdvance(&s.csa)) {
+          csaNextAtMs = now + AP_CSA_PERIOD_MS;
+          result = s.csa.periodsLeft == 1 ? apCsaAnnounce(usb, &s, txBuffer, liveChannel)
+                                          : beaconRefresh(usb, &s);
+          if (result) break;
+        } else {
+          result = apCsaRetune(usb, efuse, &s, &liveChannel, width, &l1, usb ? &activePhyDm : NULL);
+          s.csaDone = true;
+          if (result) break;
+        }
+      }
+    }
     // Periodic heartbeat to share-helper v5 and status reporting.
     if (apShareMode) {
       struct pollfd p = {.fd=apShare.control, .events=POLLIN};
@@ -1294,16 +1758,17 @@ static int apRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
     if (usb) {
       result = apSyncCam(usb, &s);
       if (result) break;
-      (void)phyDmTick(usb, &activePhyDm, channel, authCount > 0, 35, true, now);
+      (void)phyDmTick(usb, &activePhyDm, liveChannel, authCount > 0, 35, true, now);
     }
     if (s.timDirty) {
       result = beaconUpdateTim(usb, &s, false);
       if (result) break;
     }
     if ((apShareMode || apLocalMode) && now - reported >= 15000) {
-      printf("AP status t=%llus: clients=%u sleeping=%u frames=%u probes=%u auth=%u assoc=%u rejected=%u eapol=%u pspoll=%u\n",
+      printf("AP status t=%llus: clients=%u sleeping=%u frames=%u probes=%u auth=%u assoc=%u rejected=%u eapol=%u pspoll=%u pmf_rejected=%u\n",
              (unsigned long long)((now - start) / 1000), authCount, sleepCount,
-             seen.frames, seen.probes, seen.auths, seen.assocs, seen.rejected, seen.eapol, seen.pspolls);
+             seen.frames, seen.probes, seen.auths, seen.assocs, seen.rejected, seen.eapol, seen.pspolls,
+             seen.pmf);
       fflush(stdout); reported = now;
     }
     if (localReplySent && !apLocalMode && !apShareMode) {
@@ -1397,19 +1862,60 @@ static int apRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
         // Null (0x48) / QoS-Null (0xc8) carry no payload — handled above!
         if (frame[0] == 0x48 || frame[0] == 0xc8) continue;
       }
-      // Client Deauth (0xc0) / Disassoc (0xa0).
+      // Client Deauth (0xc0) / Disassoc (0xa0). PMF-active stations must protect them:
+      // unprotected ones are ignored (with an SA Query Request); valid protected ones reset.
       if (rx.length >= 30 && (frame[0] == 0xa0 || frame[0] == 0xc0) &&
-          !(frame[1] & 0xc7) && !(frame[22] & 15) &&
+          !(frame[1] & 0x87) && !(frame[22] & 15) &&
           !memcmp(frame + 4, s.ap.bssid, 6) && !memcmp(frame + 16, s.ap.bssid, 6)) {
         struct ApSta *sta = apFindSta(&s, frame + 10);
         if (sta) {
-          printf("AP station AID=%u disconnected (%s)\n", sta->aid,
-                 frame[0] == 0xa0 ? "disassoc" : "deauth");
-          if (s.hwCryptoActive && usb) (void)camClearEntry(usb, 3u + sta->aid);
-          if (apShareMode && sta->shareAdded) (void)apShareControlClient('D', sta->mac);
-          apResetSta(&s, sta);
-          if (!apLocalMode && !apShareMode) { result = SESSION_LINK_LOST; break; }
+          uint16_t reason = 3;
+          size_t saQueryLen = 0;
+          enum ApDisconnectResult action = apClientDisconnect(&s, sta, frame, rx.length,
+                                                               &reason, txBuffer, &saQueryLen);
+          if (action == AP_DISCONNECT_SA_QUERY) {
+            seen.pmf++;
+            printf("AP station AID=%u sent unprotected %s; PMF requires protection, ignored%s\n",
+                   sta->aid, frame[0] == 0xa0 ? "disassoc" : "deauth",
+                   saQueryLen ? " (SA Query sent)" : "");
+            if (saQueryLen) result = transmitFrame(usb, 0x09, txBuffer, saQueryLen);
+            continue;
+          }
+          if (action == AP_DISCONNECT_RESET) {
+            printf("AP station AID=%u disconnected (%s%s)\n", sta->aid,
+                   frame[0] == 0xa0 ? "disassoc" : "deauth",
+                   sta->pmfActive ? ", PMF-protected" : "");
+            if (s.hwCryptoActive && usb) (void)camClearEntry(usb, 3u + sta->aid);
+            if (apShareMode && sta->shareAdded) (void)apShareControlClient('D', sta->mac);
+            apResetSta(&s, sta);
+            if (!apLocalMode && !apShareMode) { result = SESSION_LINK_LOST; break; }
+          }
         }
+        continue;
+      }
+      // Action frames (0xd0): robust categories must be CCMP-protected from PMF stations.
+      // Answer an SA Query Request (Category 8, Action 0) with an encrypted SA Query Response.
+      if (rx.length >= 26 && frame[0] == 0xd0 &&
+          !memcmp(frame + 4, s.ap.bssid, 6) && !memcmp(frame + 16, s.ap.bssid, 6)) {
+        struct ApSta *sta = apFindSta(&s, frame + 10);
+        if (!sta) continue;
+        if (frame[1] & 0x40) {
+          if (!sta->pmfActive || sta->pairwise != 2) continue;
+          uint8_t dec[4096];
+          size_t decLen = apMgmtUnprotect(sta, frame, rx.length, dec);
+          if (decLen >= 30) {
+            sta->lastRxMs = rxTime;
+            if (dec[24] == 8 && dec[25] == 0) {
+              size_t n = apSaQueryResponse(&s, sta, dec, txBuffer);
+              if (n) result = transmitFrame(usb, 0x09, txBuffer, n);
+            }
+            // BlockAck (category 3) and other robust actions are accepted without AP-side BA state.
+          }
+          forced_memzero(dec, sizeof(dec));
+          continue;
+        }
+        // Unprotected robust Action frames are dropped for PMF-active stations; others are ignored.
+        if (sta->pmfActive && isRobustActionCategory(frame[24])) { seen.pmf++; continue; }
         continue;
       }
       if (localReplySent && !apLocalMode && !apShareMode) continue;
@@ -1436,6 +1942,7 @@ static int apRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
           if (apShareMode && sta->shareAdded) { (void)apShareControlClient('D', sta->mac); sta->shareAdded = false; }
           wpa_auth_sta_deinit(sta->sm); sta->sm = NULL;
           sta->authorized = false; sta->pairwise = 0; sta->announced = false;
+          sta->pmfActive = false; sta->mgmtTxPn = 0; sta->mgmtRxPn = 0;
         }
         sta->authenticated = true; sta->authAt = rxTime; sta->lastRxMs = rxTime;
         seen.auths++;

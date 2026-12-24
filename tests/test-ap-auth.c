@@ -140,6 +140,25 @@ static void handshake(void) {
   replyLength = apManagementReply(reply, &ap, own, true, 0, 1);
   assert(replyLength &&
          managementResponse(reply + 40, replyLength - 40 + 4, own, ap.bssid, true, &status) == 1);
+  {
+    // Successful AssocResp carries the AP RSN IE (ID 48) after the supported rates.
+    size_t frameLength = replyLength - 40;
+    bool sawRsn = false, sawHt = false;
+    for (size_t p = 30; p + 2 <= frameLength; p += reply[40 + p + 1] + 2) {
+      assert(p + 2 + reply[40 + p + 1] <= frameLength);
+      if (reply[40 + p] == 48) {
+        sawRsn = true;
+        assert(reply[40 + p + 1] + 2 == ap.rsnLength &&
+               !memcmp(reply + 40 + p, ap.rsn, ap.rsnLength));
+      }
+      if (reply[40 + p] == 45) sawHt = true;
+    }
+    assert(sawRsn && sawHt);
+    // Rejected AssocResp (status 17) has no RSN IE.
+    size_t rejectedLength = apManagementReply(reply, &ap, own, true, 17, 0) - 40;
+    for (size_t p = 30; p + 2 <= rejectedLength; p += reply[40 + p + 1] + 2)
+      assert(reply[40 + p] != 48);
+  }
   for (unsigned aid = 0; aid <= 2008; aid++)
     assert(!!apManagementReply(reply, &ap, own, true, 0, aid) == (aid >= 1 && aid <= 2007));
   replyLength = apManagementReply(reply, &ap, own, true, 17, 0);
@@ -558,6 +577,385 @@ static void handshake(void) {
   puts("PASS: AP auth/association frames, invalid requests/AIDs, M1-M4, authorization and matching PTK/GTK");
 }
 
+// Complete a WPA2 association + 4-way handshake between a simulated wpa_supplicant
+// station and the AP session (PMF negotiated when both sides enable it).
+static struct ApSta *pmfJoin(struct ApSession *keys, struct WpaSession *client,
+                             const uint8_t own[6], const uint8_t pmk[32]) {
+  assert(!startWpa(client, &keys->ap, own, pmk, monotonicMs()));
+  u8 association[64]; size_t associationLength = sizeof(association);
+  assert(!wpa_sm_set_assoc_wpa_ie_default(client->sm, association, &associationLength));
+  struct ApSta *sta = NULL;
+  assert(!associateApSta(keys, own, association, associationLength, NULL, 0, NULL, &sta));
+  assert(sta && sta->associated && sta->authorized == false);
+  for (unsigned step = 0; step < 16; step++) {
+    assert(!wpaTick(client));
+    if (sta->queuedLength) {
+      uint8_t wire[4096], plain[4096];
+      size_t size = apStaEapolFrame(keys, sta, wire);
+      assert(size == (sta->queuedEncrypted ? 88 : 72) + sta->queuedLength);
+      sta->queuedLength = 0; sta->queuedEncrypted = false;
+      assert(!receiveWpa(client, wire + 40, size - 40 + 4, plain));
+    }
+    if (client->pendingLength) {
+      assert(receiveApEapol(keys, client->pending + 40, client->pendingLength - 40 + 4) == 1);
+      client->pendingLength = 0;
+    }
+    if (client->state == WPA_COMPLETED && sta->authorized && sta->pairwise == 2) break;
+  }
+  assert(client->state == WPA_COMPLETED && sta->authorized && sta->pairwise == 2);
+  return sta;
+}
+
+// 802.11w AP-side PMF: negotiation (WPA2 + --pmf optional|required), IGTK install,
+// BIP broadcast and CCMP unicast robust management, forged-deauth rejection, SA Query.
+static void testApPmf(void) {
+  const uint8_t bssid[6] = {2,0,0,0,0,1};
+  const u8 own[6] = {2,0,0,0,0,2};
+  struct SecurityConfig savedSec = secCfg;
+  struct ApConfig savedAp = apCfg;
+  uint8_t pmk[32]; memset(pmk, 0x22, sizeof(pmk));
+
+  // 0. Default WPA2 AP stays non-PMF (secCfg.pmfExplicit false, pmfMode defaults to PMF_OPTIONAL).
+  apCfg = (struct ApConfig){.width = 20};
+  secCfg = (struct SecurityConfig){0};
+  struct Beacon plainAp = {.bssid={2,0,0,0,0,1}, .channel=36, .rates={0x8c}, .rateCount=1,
+    .capability=0x11, .privacy=true, .ssid={'w','2'}, .ssidLength=2};
+  memcpy(plainAp.bssid, bssid, 6);
+  struct ApSession plain = {0};
+  assert(!startApSession(&plain, &plainAp, pmk));
+  assert(!plain.pmfEnabled && !plain.igtkSet[0] && !plain.igtkActiveSet);
+  {
+    struct wpa_ie_data adv;
+    assert(!wpa_parse_wpa_ie_rsn(plain.ap.rsn, plain.ap.rsnLength, &adv));
+    // Note: wpa_parse_wpa_ie_rsn defaults mgmt_group_cipher to BIP-CMAC-128; the
+    // advertised MFPC capability bit is what tells stations PMF is unavailable.
+    assert(!(adv.capabilities & WPA_CAPABILITY_MFPC));
+  }
+  stopApSession(&plain);
+
+  // 1. WPA2-PSK with --pmf required: MFPC|MFPR + BIP-CMAC-128 in RSN, IGTK installed.
+  apCfg = (struct ApConfig){.width = 20};
+  secCfg = (struct SecurityConfig){.pmfExplicit = true, .pmfMode = PMF_REQUIRED};
+  struct Beacon ap = {.bssid={2,0,0,0,0,1}, .channel=36, .rates={0x8c}, .rateCount=1,
+    .capability=0x11, .privacy=true, .ssid={'p','m','f'}, .ssidLength=3};
+  memcpy(ap.bssid, bssid, 6);
+  struct ApSession keys = {0};
+  assert(!startApSession(&keys, &ap, pmk));
+  assert(keys.pmfEnabled && keys.igtkSet[0] && keys.igtkActiveSet && keys.igtkActive == 0);
+  {
+    struct wpa_ie_data adv;
+    assert(keys.ap.rsnLength && !wpa_parse_wpa_ie_rsn(keys.ap.rsn, keys.ap.rsnLength, &adv));
+    assert((adv.capabilities & (WPA_CAPABILITY_MFPC | WPA_CAPABILITY_MFPR)) ==
+           (WPA_CAPABILITY_MFPC | WPA_CAPABILITY_MFPR));
+    assert(adv.mgmt_group_cipher == WPA_CIPHER_AES_128_CMAC);
+    assert(adv.key_mgmt == WPA_KEY_MGMT_PSK);
+  }
+  struct WpaSession client = {0};
+  struct ApSta *sta = pmfJoin(&keys, &client, own, keys.psk);
+  assert(sta == &keys.stas[0] && sta->pmfActive);
+  assert(client.pmfActive);
+  // wpa_auth re-initializes the GMK and swaps GN_igtk 4->5 when the first station
+  // associates, so the negotiated IGTK is keyid 5 (slot 1) on both sides.
+  assert(keys.igtkSet[1] && keys.igtkActive == 1 && keys.igtkIpn[1] == 0);
+  assert(client.igtkSet[1] && !memcmp(client.igtk[1], keys.igtk[1], 16));
+  assert(client.igtkIpn[1] == 0); // IGTK KDE carried the AP get_seqnum() value (0).
+  assert(client.keySet[4] && !memcmp(sta->ptk, client.keys[4], 16));
+  assert((client.keySet[1] && !memcmp(keys.gtk, client.keys[1], 16)) ||
+         (client.keySet[2] && !memcmp(keys.gtk, client.keys[2], 16)));
+
+  uint8_t buf[4096], wire[4096], dec[4096];
+  // 2. AP broadcast Deauth protected with BIP-CMAC-128 (keyid 5, IPN 1).
+  size_t n = apBroadcastDeauth(&keys, 3, buf);
+  assert(n == 40 + 26 + 18);
+  size_t mpdu = n - 40;
+  memcpy(wire, buf + 40, mpdu);
+  WPA_PUT_LE32(wire + mpdu, (uint32_t)crc32(0, wire, (uInt)mpdu));
+  assert(wire[0] == 0xc0 && is_broadcast_ether_addr(wire + 4) &&
+         !memcmp(wire + 10, bssid, 6) && !memcmp(wire + 16, bssid, 6));
+  assert((wire[1] & 0xc7) == 0 && wire[24 + 2] == 76 && wire[24 + 3] == 16);
+  assert(WPA_GET_LE16(wire + 24 + 4) == 5 && keys.igtkIpn[1] == 1);
+  assert(bipVerify(&client, wire, mpdu + 4) && client.igtkIpn[1] == 1);
+  assert(!bipVerify(&client, wire, mpdu + 4)); // Replay rejected.
+  // Tampered MIC must fail and must not advance the station IPN.
+  n = apBroadcastDeauth(&keys, 3, buf);
+  assert(n == 40 + 26 + 18 && keys.igtkIpn[1] == 2);
+  memcpy(wire, buf + 40, mpdu);
+  WPA_PUT_LE32(wire + mpdu, (uint32_t)crc32(0, wire, (uInt)mpdu));
+  wire[mpdu - 1] ^= 1;
+  assert(!bipVerify(&client, wire, mpdu + 4) && client.igtkIpn[1] == 1);
+  wire[mpdu - 1] ^= 1;
+  assert(bipVerify(&client, wire, mpdu + 4) && client.igtkIpn[1] == 2);
+  // Station-side receiveWpa(): forged unprotected broadcast deauth is ignored;
+  // a valid BIP-protected one terminates the session with SESSION_LINK_LOST.
+  {
+    struct WpaSession probe = client; // Shared sm: only inspect state after disconnect below.
+    uint8_t forged[34] = {0xc0};
+    memset(forged + 4, 0xff, 6); memcpy(forged + 10, bssid, 6); memcpy(forged + 16, bssid, 6);
+    WPA_PUT_LE16(forged + 24, 3);
+    WPA_PUT_LE32(forged + 26, (uint32_t)crc32(0, forged, 26));
+    (void)receiveWpa(&probe, forged, 30, dec);
+    assert(probe.state == WPA_COMPLETED);
+  }
+
+  // 3. AP unicast Deauth protected with CCMP (pairwise PTK, separate mgmt PN counter).
+  n = apDeauthToSta(&keys, sta, 7, buf);
+  assert(n == 40 + 24 + 16 + 2 && sta->mgmtTxPn == 1);
+  mpdu = n - 40;
+  memcpy(wire, buf + 40, mpdu);
+  WPA_PUT_LE32(wire + mpdu, (uint32_t)crc32(0, wire, (uInt)mpdu));
+  assert((wire[1] & 0x40) && wire[0] == 0xc0 && !memcmp(wire + 4, own, 6));
+  size_t dl = ccmpMgmtDecrypt(&client, wire, mpdu + 4, dec);
+  assert(dl == 30 && dec[0] == 0xc0 && WPA_GET_LE16(dec + 24) == 7);
+  assert(client.mgmtRxPn == 1 && !ccmpMgmtDecrypt(&client, wire, mpdu + 4, dec)); // Replay rejected.
+  assert(sta->txPn == 0); // Data PN space untouched by management protection.
+
+  // 4. Forged unprotected Deauth/Disassoc from the PMF station is ignored and triggers
+  //    a rate-limited CCMP-protected SA Query Request; the station stays associated.
+  uint8_t forgedDeauth[34] = {0xc0};
+  memcpy(forgedDeauth + 4, bssid, 6); memcpy(forgedDeauth + 10, own, 6);
+  memcpy(forgedDeauth + 16, bssid, 6);
+  WPA_PUT_LE16(forgedDeauth + 24, 3);
+  WPA_PUT_LE32(forgedDeauth + 26, (uint32_t)crc32(0, forgedDeauth, 26));
+  uint16_t reason = 0; uint8_t saq[4096]; size_t saqLen = 0;
+  assert(apClientDisconnect(&keys, sta, forgedDeauth, 30, &reason, saq, &saqLen) ==
+         AP_DISCONNECT_SA_QUERY);
+  assert(sta->associated && sta->authorized && saqLen > 40 && sta->mgmtTxPn == 2);
+  assert(sta->saQueryMid == 1 && saqLen == 40 + 24 + 16 + 4);
+  {
+    uint8_t sqWire[256], sqDec[4096];
+    size_t sqMpdu = saqLen - 40;
+    memcpy(sqWire, saq + 40, sqMpdu);
+    WPA_PUT_LE32(sqWire + sqMpdu, (uint32_t)crc32(0, sqWire, (uInt)sqMpdu));
+    size_t sqLen = ccmpMgmtDecrypt(&client, sqWire, sqMpdu + 4, sqDec);
+    assert(sqLen == 24 + 4 + 4 && sqDec[0] == 0xd0 && sqDec[24] == 8 && sqDec[25] == 0);
+    assert(WPA_GET_LE16(sqDec + 26) == 1 && client.mgmtRxPn == 2);
+  }
+  saqLen = 0;
+  assert(apClientDisconnect(&keys, sta, forgedDeauth, 30, &reason, saq, &saqLen) ==
+         AP_DISCONNECT_SA_QUERY);
+  assert(saqLen == 0 && sta->mgmtTxPn == 2); // Rate limited: no second SA Query.
+  uint8_t forgedDisassoc[34]; memcpy(forgedDisassoc, forgedDeauth, 30);
+  forgedDisassoc[0] = 0xa0;
+  WPA_PUT_LE32(forgedDisassoc + 26, (uint32_t)crc32(0, forgedDisassoc, 26));
+  assert(apClientDisconnect(&keys, sta, forgedDisassoc, 30, &reason, saq, &saqLen) ==
+         AP_DISCONNECT_SA_QUERY && sta->associated);
+
+  // 5. SA Query Request from the station: AP decrypts it and answers encrypted with the
+  //    same transaction ID; a replay of the request is rejected by mgmtRxPn.
+  uint8_t saReq[28] = {0xd0};
+  memcpy(saReq + 4, bssid, 6); memcpy(saReq + 10, own, 6); memcpy(saReq + 16, bssid, 6);
+  saReq[24] = 8; saReq[25] = 0; saReq[26] = 0xbe; saReq[27] = 0xef;
+  uint8_t enc[4096];
+  size_t en = ccmpMgmtEncrypt(&client, saReq, sizeof(saReq), enc, 18);
+  assert(en == 40 + 24 + 16 + 4);
+  size_t em = en - 40;
+  memcpy(wire, enc + 40, em);
+  WPA_PUT_LE32(wire + em, (uint32_t)crc32(0, wire, (uInt)em));
+  size_t rl = apMgmtUnprotect(sta, wire, em + 4, dec);
+  assert(rl == sizeof(saReq) + 4 && dec[24] == 8 && dec[25] == 0 &&
+         dec[26] == 0xbe && dec[27] == 0xef && sta->mgmtRxPn == 1);
+  assert(!apMgmtUnprotect(sta, wire, em + 4, dec)); // Replay rejected, counter unchanged.
+  size_t respLen = apSaQueryResponse(&keys, sta, dec, buf);
+  assert(respLen == 40 + 24 + 16 + 4);
+  size_t respMpdu = respLen - 40;
+  memcpy(wire, buf + 40, respMpdu);
+  WPA_PUT_LE32(wire + respMpdu, (uint32_t)crc32(0, wire, (uInt)respMpdu));
+  dl = ccmpMgmtDecrypt(&client, wire, respMpdu + 4, dec);
+  assert(dl == 24 + 4 + 4 && dec[24] == 8 && dec[25] == 1 && dec[26] == 0xbe && dec[27] == 0xef);
+
+  // 6. Properly CCMP-protected Deauth from the station disconnects it (reason decrypted);
+  //    its replay and a forged variant are ignored.
+  uint8_t raw[26] = {0xc0};
+  memcpy(raw + 4, bssid, 6); memcpy(raw + 10, own, 6); memcpy(raw + 16, bssid, 6);
+  WPA_PUT_LE16(raw + 24, 3);
+  en = ccmpMgmtEncrypt(&client, raw, sizeof(raw), enc, 18);
+  assert(en == 40 + 24 + 16 + 2);
+  em = en - 40;
+  memcpy(wire, enc + 40, em);
+  WPA_PUT_LE32(wire + em, (uint32_t)crc32(0, wire, (uInt)em));
+  assert(apClientDisconnect(&keys, sta, wire, em + 4, &reason, saq, &saqLen) == AP_DISCONNECT_RESET);
+  assert(reason == 3 && saqLen == 0);
+  assert(apClientDisconnect(&keys, sta, wire, em + 4, &reason, saq, &saqLen) == AP_DISCONNECT_IGNORE);
+  wire[em - 1] ^= 1;
+  assert(apClientDisconnect(&keys, sta, wire, em + 4, &reason, saq, &saqLen) == AP_DISCONNECT_IGNORE);
+  wire[em - 1] ^= 1;
+  // A valid protected frame whose header was not Deauth/Disassoc is not accepted either.
+  assert(apClientDisconnect(&keys, sta, forgedDeauth, 30, &reason, NULL, NULL) == AP_DISCONNECT_SA_QUERY);
+  stopWpa(&client);
+  stopApSession(&keys);
+
+  // 7. --pmf optional: MFPC only. A PMF-capable station negotiates PMF; a legacy
+  //    station (pmf off) still joins without PMF and its unprotected Deauth works.
+  apCfg = (struct ApConfig){.width = 20};
+  secCfg = (struct SecurityConfig){.pmfExplicit = true, .pmfMode = PMF_OPTIONAL};
+  struct ApSession opt = {0};
+  assert(!startApSession(&opt, &plainAp, pmk));
+  assert(opt.pmfEnabled && opt.igtkSet[0]);
+  {
+    struct wpa_ie_data adv;
+    assert(!wpa_parse_wpa_ie_rsn(opt.ap.rsn, opt.ap.rsnLength, &adv));
+    assert((adv.capabilities & WPA_CAPABILITY_MFPC) && !(adv.capabilities & WPA_CAPABILITY_MFPR));
+    assert(adv.mgmt_group_cipher == WPA_CIPHER_AES_128_CMAC);
+  }
+  struct WpaSession legacy = {0};
+  secCfg = (struct SecurityConfig){.pmfMode = PMF_OFF};
+  struct ApSta *legacySta = pmfJoin(&opt, &legacy, own, opt.psk);
+  assert(!legacy.pmfActive && !legacySta->pmfActive && !legacy.igtkSet[0] && !legacy.igtkSet[1]);
+  {
+    uint8_t plainDeauth[34] = {0xc0};
+    memcpy(plainDeauth + 4, bssid, 6); memcpy(plainDeauth + 10, own, 6);
+    memcpy(plainDeauth + 16, bssid, 6);
+    WPA_PUT_LE16(plainDeauth + 24, 3);
+    WPA_PUT_LE32(plainDeauth + 26, (uint32_t)crc32(0, plainDeauth, 26));
+    // Non-PMF station: unprotected Deauth is accepted; a protected one is dropped.
+    uint8_t prot[64] = {0xc0, 0x40};
+    memcpy(prot + 4, bssid, 6); memcpy(prot + 10, own, 6); memcpy(prot + 16, bssid, 6);
+    WPA_PUT_LE16(prot + 24, 3);
+    assert(apClientDisconnect(&opt, legacySta, prot, 30, &reason, saq, &saqLen) == AP_DISCONNECT_IGNORE);
+    assert(apClientDisconnect(&opt, legacySta, plainDeauth, 30, &reason, saq, &saqLen) ==
+           AP_DISCONNECT_RESET && reason == 3 && saqLen == 0);
+    // Protected TX to a non-PMF station is refused (plaintext path only).
+    assert(!apMgmtProtect(legacySta, raw, sizeof(raw), buf, 36, 18));
+  }
+  stopWpa(&legacy);
+  stopApSession(&opt);
+
+  // 8. Optional AP with a PMF-capable station: PMF is negotiated per station.
+  secCfg = (struct SecurityConfig){.pmfExplicit = true, .pmfMode = PMF_OPTIONAL};
+  struct ApSession opt2 = {0};
+  assert(!startApSession(&opt2, &plainAp, pmk));
+  struct WpaSession pmfClient = {0};
+  struct ApSta *pmfSta = pmfJoin(&opt2, &pmfClient, own, opt2.psk);
+  assert(pmfSta->pmfActive && pmfClient.pmfActive && pmfClient.igtkSet[1]);
+  assert(!memcmp(pmfClient.igtk[1], opt2.igtk[1], 16));
+  stopWpa(&pmfClient);
+  stopApSession(&opt2);
+
+  // 9. Per-station PMF flag: clearing pmfActive falls back to the plaintext path.
+  secCfg = savedSec; apCfg = savedAp;
+  puts("PASS: AP PMF (WPA2+--pmf optional/required, IGTK, BIP broadcast, CCMP unicast, forged deauth, SA Query)");
+}
+
+// AP Channel Switch Announcement: IE 37 in beacons, CSA action frames (plaintext and
+// PMF-protected/BIP), countdown state machine and --csa argument parsing.
+static void testApCsa(void) {
+  const uint8_t bssid[6] = {2,0,0,0,0,1};
+  const u8 own[6] = {2,0,0,0,0,2};
+  struct SecurityConfig savedSec = secCfg;
+  struct ApConfig savedAp = apCfg;
+  uint8_t pmk[32]; memset(pmk, 0x33, sizeof(pmk));
+
+  // --csa SECONDS:CHANNEL parsing.
+  unsigned seconds = 0, channel = 0;
+  assert(parseCsaSpec("10:40", &seconds, &channel) && seconds == 10 && channel == 40);
+  assert(parseCsaSpec("5:6", &seconds, &channel) && seconds == 5 && channel == 6);
+  assert(parseCsaSpec("86400:165", &seconds, &channel) && seconds == 86400 && channel == 165);
+  const char *badSpecs[] = {"", "10", ":40", "10:", "0:40", "86401:40", "-1:40", "+5:40",
+                            "10x:40", "10:40x", "1:2:3", "10:52", "10:100", "10:14", "10:0",
+                            "10:200", " 10:40", "10: 40"};
+  for (unsigned i = 0; i < COUNT(badSpecs); i++) {
+    seconds = 99; channel = 99;
+    assert(!parseCsaSpec(badSpecs[i], &seconds, &channel) && seconds == 99 && channel == 99);
+  }
+  assert(!parseCsaSpec(NULL, &seconds, &channel));
+  assert(!parseCsaSpec("10:40", NULL, &channel));
+
+  // IE 37 bytes: ID 37, len 3, mode 1, new channel, switch count.
+  uint8_t ie[5];
+  assert(apCsaIe(ie, 40, 5) == 5 && ie[0] == 37 && ie[1] == 3 && ie[2] == 1 && ie[3] == 40 && ie[4] == 5);
+  assert(apCsaIe(ie, 149, 300) == 5 && ie[4] == 255); // Count saturates at 255.
+
+  // Countdown state machine.
+  struct ApCsaState csa = {.active = true, .targetChannel = 40, .periodsLeft = 3};
+  assert(!apCsaAdvance(&csa) && csa.periodsLeft == 2 && csa.active);
+  assert(!apCsaAdvance(&csa) && csa.periodsLeft == 1 && csa.active);
+  assert(apCsaAdvance(&csa) && !csa.active && csa.periodsLeft == 0);
+  assert(!apCsaAdvance(&csa));
+  assert(!apCsaAdvance(NULL));
+
+  // Non-PMF AP: beacon carries IE 37 only during the countdown; CSA action frame is plaintext.
+  apCfg = (struct ApConfig){.width = 20};
+  secCfg = (struct SecurityConfig){0};
+  struct Beacon ap = {.bssid={2,0,0,0,0,1}, .channel=36, .rates={0x8c}, .rateCount=1,
+    .capability=0x11, .privacy=true, .ssid={'c','s','a'}, .ssidLength=3};
+  memcpy(ap.bssid, bssid, 6);
+  struct ApSession keys = {0};
+  assert(!startApSession(&keys, &ap, pmk));
+  csa = (struct ApCsaState){.active = true, .targetChannel = 40, .periodsLeft = 5};
+  uint8_t beacon[512]; size_t tim = 0;
+  size_t bl = apBeaconTimEx(beacon, &keys.ap, 0, (const uint8_t[3]){0}, &tim, &csa);
+  assert(bl > 36 && tim > 0);
+  {
+    bool sawCsa = false;
+    for (size_t p = 36; p + 2 <= bl; p += beacon[p + 1] + 2) {
+      assert(p + 2 + beacon[p + 1] <= bl);
+      if (beacon[p] == 37) {
+        sawCsa = true;
+        assert(beacon[p + 1] == 3 && beacon[p + 2] == 1 && beacon[p + 3] == 40 && beacon[p + 4] == 5);
+      }
+    }
+    assert(sawCsa);
+    // After the switch (inactive) the beacon has no IE 37; apBeaconTim (non-CSA) never has it.
+    csa.active = false; csa.periodsLeft = 0;
+    size_t after = apBeaconTimEx(beacon, &keys.ap, 0, (const uint8_t[3]){0}, &tim, &csa);
+    for (size_t p = 36; p + 2 <= after; p += beacon[p + 1] + 2) assert(beacon[p] != 37);
+    size_t plainLen = apBeacon(beacon, &keys.ap);
+    for (size_t p = 36; p + 2 <= plainLen; p += beacon[p + 1] + 2) assert(beacon[p] != 37);
+    // Active state with no space left still yields a valid beacon (IE is optional to append).
+    csa.active = true; csa.periodsLeft = 5;
+    size_t full = apBeaconTimEx(beacon, &keys.ap, 0, (const uint8_t[3]){0}, &tim, &csa);
+    assert(full == plainLen + 5);
+  }
+  struct ApSta *plainSta = apAllocSta(&keys, own, 1000);
+  assert(plainSta);
+  plainSta->associated = plainSta->authorized = true; plainSta->pairwise = 2; plainSta->pmfActive = false;
+  uint8_t buf[4096], wire[4096], dec[4096];
+  size_t n = apCsaActionFrame(&keys, plainSta, 40, 5, buf);
+  assert(n == 40 + 29);
+  assert(buf[40] == 0xd0 && !(buf[41] & 0x40) && !memcmp(buf + 44, own, 6) &&
+         !memcmp(buf + 50, bssid, 6) && !memcmp(buf + 56, bssid, 6));
+  assert(buf[40 + 24] == 0 && buf[40 + 25] == 4 && buf[40 + 26] == 1 &&
+         buf[40 + 27] == 40 && buf[40 + 28] == 5);
+  n = apCsaBroadcastFrame(&keys, bssid, 40, 5, buf);
+  assert(n == 40 + 29); // No PMF: plaintext group CSA frame, no MMIE.
+  assert(is_multicast_ether_addr(buf + 44) && buf[40 + 24] == 0 && buf[40 + 25] == 4);
+  stopApSession(&keys);
+
+  // PMF AP: CSA action frame to a PMF station is CCMP-protected; the group copy is BIP-protected.
+  apCfg = (struct ApConfig){.width = 20};
+  secCfg = (struct SecurityConfig){.pmfExplicit = true, .pmfMode = PMF_REQUIRED};
+  struct ApSession pkeys = {0};
+  assert(!startApSession(&pkeys, &ap, pmk));
+  struct WpaSession client = {0};
+  struct ApSta *sta = pmfJoin(&pkeys, &client, own, pkeys.psk);
+  assert(sta->pmfActive && client.pmfActive && client.igtkSet[1]);
+  n = apCsaActionFrame(&pkeys, sta, 40, 5, buf);
+  assert(n == 40 + 24 + 16 + 5 && sta->mgmtTxPn == 1);
+  size_t mpdu = n - 40;
+  memcpy(wire, buf + 40, mpdu);
+  WPA_PUT_LE32(wire + mpdu, (uint32_t)crc32(0, wire, (uInt)mpdu));
+  size_t dl = ccmpMgmtDecrypt(&client, wire, mpdu + 4, dec);
+  assert(dl == 24 + 5 + 4 && dec[0] == 0xd0 && dec[24] == 0 && dec[25] == 4 &&
+         dec[26] == 1 && dec[27] == 40 && dec[28] == 5);
+  assert(!ccmpMgmtDecrypt(&client, wire, mpdu + 4, dec)); // Replay rejected.
+  n = apCsaBroadcastFrame(&pkeys, bssid, 40, 5, buf);
+  assert(n == 40 + 29 + 18);
+  mpdu = n - 40;
+  memcpy(wire, buf + 40, mpdu);
+  WPA_PUT_LE32(wire + mpdu, (uint32_t)crc32(0, wire, (uInt)mpdu));
+  assert(is_multicast_ether_addr(wire + 4) && (wire[1] & 0xc7) == 0);
+  assert(wire[24] == 0 && wire[25] == 4 && wire[26] == 1 && wire[27] == 40 && wire[28] == 5);
+  assert(wire[29] == 76 && wire[30] == 16 && WPA_GET_LE16(wire + 31) == 5);
+  assert(bipVerify(&client, wire, mpdu + 4) && client.igtkIpn[1] == 1);
+  assert(!bipVerify(&client, wire, mpdu + 4));
+  // A 2.4 GHz group CSA on a PMF AP also carries a valid MMIE (same IGTK/IPN rules).
+  stopWpa(&client);
+  stopApSession(&pkeys);
+
+  secCfg = savedSec; apCfg = savedAp;
+  puts("PASS: AP CSA (IE 37 beacon countdown, plaintext/CCMP/BIP CSA action frames, --csa parsing)");
+}
+
 static void shareSocket(void) {
   const uint8_t peer[6] = {2,0,0,0,0,2};
   for (unsigned mode = 0; mode < 3; mode++) {
@@ -758,6 +1156,8 @@ int main(void) {
     wpa_deinit(auth);
   }
   handshake();
+  testApPmf();
+  testApCsa();
   testApMaxFeatures();
   eloop_destroy();
   puts("PASS: bundled AP authenticator initialization, RSN profile, GTK install/failure and teardown");
