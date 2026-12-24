@@ -21,6 +21,15 @@ from pathlib import Path
 
 INTERFACE = "t2u0"
 VALID_WIDTHS = ("20", "40", "40+", "40-", "80")
+# Receive channels accepted by `t2u monitor` (src/t2u.c channels[]).
+CHANNELS = (
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+    36, 40, 44, 48, 52, 56, 60, 64,
+    100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144,
+    149, 153, 157, 161, 165,
+)
+CHANNEL_SPEC_MAX = 128
+FILTER_MAX = 1024
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_FIRMWARE = REPO_ROOT / "references" / "rtw88" / "firmware" / "rtw8821a_fw.bin"
 DEFAULT_DRIVER = REPO_ROOT / "build" / "t2u"
@@ -29,6 +38,91 @@ DEFAULT_DRIVER = REPO_ROOT / "build" / "t2u"
 def resolve_driver() -> Path:
     override = os.environ.get("T2U_BIN", "").strip()
     return Path(override) if override else DEFAULT_DRIVER
+
+
+def channel_supported(channel: int, width: str) -> bool:
+    """Mirror of t2u's capturePlanEx() channel/width compatibility."""
+    if channel not in CHANNELS:
+        return False
+    if width == "20":
+        return True
+    if 1 <= channel <= 13:  # 2.4 GHz (t2u band24)
+        if width == "40":  # auto: HT40+ on 1..9, HT40- on 10..13
+            return True
+        if width == "40+":
+            return channel <= 9
+        if width == "40-":
+            return channel >= 5
+        return False  # 80 MHz is 5 GHz only
+    if not 36 <= channel <= 161:
+        return False
+    if width == "80":
+        return True
+    if width not in ("40", "40+", "40-"):
+        return False
+    first = 149 if channel >= 149 else 100 if channel >= 100 else 36
+    base = first + (channel - first) // 16 * 16
+    side = 1 if ((channel - base) // 4) % 2 else 2
+    if width == "40+":
+        return side == 2
+    if width == "40-":
+        return side == 1
+    return True
+
+
+def validate_channel_spec(spec: str, width: str) -> str:
+    spec = (spec or "").strip()
+    if not spec:
+        raise ValueError("--channel must not be empty")
+    if len(spec) > CHANNEL_SPEC_MAX:
+        raise ValueError("--channel is too long")
+    if spec in ("2g", "5g", "all"):
+        if spec == "2g":
+            candidates = [c for c in CHANNELS if c <= 13]
+        elif spec == "5g":
+            candidates = [c for c in CHANNELS if c > 14]
+        else:
+            candidates = list(CHANNELS)
+        if not any(channel_supported(c, width) for c in candidates):
+            raise ValueError(f"--width {width} is not supported for channel set {spec}")
+        return spec
+    channels: list[int] = []
+    for token in spec.split(","):
+        if not token.isascii() or not token.isdigit():
+            raise ValueError(f"invalid --channel list: {spec}")
+        value = int(token)
+        if value not in CHANNELS:
+            raise ValueError(f"unsupported channel in --channel: {token}")
+        channels.append(value)
+    if not all(channel_supported(c, width) for c in channels):
+        raise ValueError(f"--width {width} is not supported for --channel {spec}")
+    return ",".join(str(c) for c in channels)
+
+
+def validate_filter(value: str, flag: str) -> str:
+    value = (value or "").strip()
+    if value.lower() == "none":
+        return ""
+    if len(value) > FILTER_MAX:
+        raise ValueError(f"{flag} is too long (max {FILTER_MAX} characters)")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise ValueError(f"{flag} must not contain control characters")
+    return value
+
+
+def validate_mac(value: str) -> str:
+    mac = (value or "").strip()
+    if not mac:
+        return ""
+    if mac == "random":
+        return mac
+    parts = mac.split(":")
+    if len(parts) != 6 or any(len(p) != 2 or any(c not in "0123456789abcdefABCDEF" for c in p) for p in parts):
+        raise ValueError("--mac must be 'random' or XX:XX:XX:XX:XX:XX")
+    octets = [int(p, 16) for p in parts]
+    if octets[0] & 1 or not any(octets):
+        raise ValueError("--mac must be a non-zero unicast address")
+    return mac
 
 
 def cmd_extcap_interfaces() -> int:
@@ -51,7 +145,7 @@ def cmd_extcap_config(interface: str) -> int:
         return 2
     lines = [
         "arg {number=0}{call=--channel}{display=Channel or Hop List}{type=string}{default=36}"
-        "{tooltip=Single channel (e.g. 6, 36, 149) or comma-separated hop list (e.g. 1,6,11)}{required=true}",
+        "{tooltip=Single channel (e.g. 6, 36, 149), comma-separated hop list (e.g. 1,6,11), or 2g/5g/all}{required=true}",
         "arg {number=1}{call=--width}{display=Channel Width}{type=selector}{default=20}"
         "{tooltip=Channel bandwidth (20, 40, 40+, 40-, or 80 MHz on 5 GHz)}",
         "value {arg=1}{value=20}{display=20 MHz}{default=true}",
@@ -62,7 +156,7 @@ def cmd_extcap_config(interface: str) -> int:
         "arg {number=2}{call=--hop}{display=Hop Interval (ms)}{type=integer}{range=0,3600000}{default=0}"
         "{tooltip=Channel hop dwell time in milliseconds (0 = auto/disabled)}",
         "arg {number=3}{call=--bpf}{display=BPF Capture Filter}{type=string}{default=}"
-        "{tooltip=Optional libpcap BPF filter (e.g. 'wlan type mgt'; leave blank for all frames)}",
+        "{tooltip=Optional libpcap BPF filter (e.g. 'wlan type mgt'; leave blank for all frames). The Wireshark capture filter field is also honoured}",
         f"arg {{number=4}}{{call=--firmware}}{{display=Firmware Image}}{{type=fileselect}}{{default={DEFAULT_FIRMWARE}}}"
         "{tooltip=Pinned RTL8821A firmware binary (rtw8821a_fw.bin)}",
         "arg {number=5}{call=--seconds}{display=Duration (seconds)}{type=integer}{range=0,86400}{default=0}"
@@ -80,26 +174,28 @@ def build_driver_argv(args: argparse.Namespace) -> list[str]:
         raise ValueError(f"unknown extcap interface: {args.extcap_interface}")
     if not args.fifo:
         raise ValueError("--fifo is required for --capture")
-    channel = (args.channel or "").strip()
-    if not channel:
-        raise ValueError("--channel must not be empty")
     width = (args.width or "20").strip()
     if width not in VALID_WIDTHS:
         raise ValueError(f"invalid --width: {width}")
+    channel = validate_channel_spec(args.channel, width)
     if args.hop < 0 or args.hop > 3600000 or (0 < args.hop < 10):
         raise ValueError("--hop must be 0 or 10..3600000 ms")
     if args.seconds < 0 or args.seconds > 86400:
         raise ValueError("--seconds must be 0..86400")
-    bpf = (args.bpf or "").strip()
-    if bpf.lower() == "none":
-        bpf = ""
+    # Wireshark passes the live capture-filter box via --extcap-capture-filter;
+    # fall back to the per-interface --bpf option only when that is empty.
+    raw_capture_filter = (args.extcap_capture_filter or "").strip()
+    if raw_capture_filter:
+        bpf = validate_filter(raw_capture_filter, "--extcap-capture-filter")
+    else:
+        bpf = validate_filter(args.bpf, "--bpf")
     firmware = (args.firmware or str(DEFAULT_FIRMWARE)).strip()
     if not firmware:
         raise ValueError("--firmware must not be empty")
+    mac = validate_mac(args.mac)
 
     driver = resolve_driver()
     argv = [str(driver)]
-    mac = (args.mac or "").strip()
     if mac:
         argv.extend(["--mac", mac])
     argv.extend(["monitor", firmware, channel, str(args.seconds), "-", bpf, width])
@@ -116,8 +212,8 @@ def cmd_capture(args: argparse.Namespace) -> int:
         return 2
 
     driver_path = Path(argv[0])
-    if not driver_path.exists():
-        print(f"driver binary not found: {driver_path}", file=sys.stderr)
+    if not driver_path.is_file() or not os.access(driver_path, os.X_OK):
+        print(f"driver binary not found or not executable: {driver_path}", file=sys.stderr)
         return 1
 
     fifo_path = args.fifo
@@ -131,19 +227,26 @@ def cmd_capture(args: argparse.Namespace) -> int:
         return 2
 
     # Open FIFO for writing (blocks until Wireshark/reader opens read end),
-    # then hand it directly to t2u as stdout while keeping stderr separate.
-    fifo_fd = os.open(fifo_path, os.O_WRONLY)
+    # then hand it directly to t2u as stdout while keeping stderr separate so
+    # only PCAP bytes reach the FIFO.
+    try:
+        fifo_fd = os.open(fifo_path, os.O_WRONLY)
+    except OSError as exc:
+        print(f"cannot open fifo {fifo_path}: {exc}", file=sys.stderr)
+        return 2
     proc: subprocess.Popen[bytes] | None = None
 
     def forward_signal(signum: int, _frame: object) -> None:
         if proc is not None and proc.poll() is None:
             try:
-                proc.send_signal(signal.SIGINT)
+                # t2u handles SIGINT and SIGTERM with radio/tunnel cleanup; a
+                # hangup is mapped to SIGINT so cleanup still runs.
+                proc.send_signal(signal.SIGINT if signum == signal.SIGHUP else signum)
             except OSError:
                 pass
 
-    signal.signal(signal.SIGINT, forward_signal)
-    signal.signal(signal.SIGTERM, forward_signal)
+    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, forward_signal)
 
     try:
         proc = subprocess.Popen(
@@ -153,11 +256,14 @@ def cmd_capture(args: argparse.Namespace) -> int:
             stderr=sys.stderr,
             close_fds=True,
         )
+    except OSError as exc:
+        print(f"cannot launch driver {argv[0]}: {exc}", file=sys.stderr)
+        return 1
     finally:
         os.close(fifo_fd)
 
     try:
-        return proc.wait()
+        code = proc.wait()
     except KeyboardInterrupt:
         if proc.poll() is None:
             try:
@@ -165,8 +271,14 @@ def cmd_capture(args: argparse.Namespace) -> int:
                 return proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.terminate()
-                return proc.wait(timeout=3)
-        return proc.returncode or 0
+                try:
+                    return proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    return proc.wait()
+        code = proc.returncode or 0
+    # Wireshark treats non-zero as capture failure; map signal deaths to 128+N.
+    return code if code >= 0 else 128 - code
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -176,6 +288,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--extcap-dlts", action="store_true")
     parser.add_argument("--extcap-config", action="store_true")
     parser.add_argument("--extcap-interface", default="")
+    parser.add_argument("--extcap-capture-filter", default="")
     parser.add_argument("--capture", action="store_true")
     parser.add_argument("--fifo", default="")
     parser.add_argument("--channel", default="36")
@@ -185,6 +298,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--firmware", default=str(DEFAULT_FIRMWARE))
     parser.add_argument("--seconds", type=int, default=0)
     parser.add_argument("--mac", default="")
+    # Accepted for Wireshark compatibility; diagnostics go to stderr already.
+    parser.add_argument("--log-level", default="")
+    parser.add_argument("--log-file", default="")
     return parser.parse_args(argv)
 
 
