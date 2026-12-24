@@ -62,6 +62,422 @@ func apPmfArgs(selection: String, isOpen: Bool, isWpa3: Bool) -> [String] {
     return ["--pmf", selection]
 }
 
+struct ScannedNetwork: Equatable {
+    let ssid: String
+    let bssid: String
+    let channel: Int
+    let rssi: Int
+    let security: String
+}
+
+/// Non-secret connection profile metadata persisted in `profiles.json` (0600).
+/// Passphrases are NEVER stored here; they live exclusively in macOS Keychain.
+struct SavedProfile: Codable, Equatable {
+    var ssid: String
+    var channel: Int
+    var security: String
+    var bssid: String?
+    var pmf: String?
+    var owe: Bool
+    var dfsClient: Bool
+    var powerSave: Bool
+    var ft: Bool
+    var hwCrypto: Bool
+    var randomMac: Bool
+    var priority: Int
+    var autoJoin: Bool
+
+    init(
+        ssid: String,
+        channel: Int,
+        security: String,
+        bssid: String? = nil,
+        pmf: String? = nil,
+        owe: Bool = false,
+        dfsClient: Bool = false,
+        powerSave: Bool = false,
+        ft: Bool = false,
+        hwCrypto: Bool = true,
+        randomMac: Bool = false,
+        priority: Int = 0,
+        autoJoin: Bool = true
+    ) {
+        self.ssid = ssid
+        self.channel = channel
+        self.security = security
+        self.bssid = bssid
+        self.pmf = pmf
+        self.owe = owe
+        self.dfsClient = dfsClient
+        self.powerSave = powerSave
+        self.ft = ft
+        self.hwCrypto = hwCrypto
+        self.randomMac = randomMac
+        self.priority = priority
+        self.autoJoin = autoJoin
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ssid = try c.decode(String.self, forKey: .ssid)
+        channel = try c.decodeIfPresent(Int.self, forKey: .channel) ?? 36
+        security = try c.decodeIfPresent(String.self, forKey: .security) ?? "WPA2"
+        bssid = try c.decodeIfPresent(String.self, forKey: .bssid)
+        pmf = try c.decodeIfPresent(String.self, forKey: .pmf)
+        owe = try c.decodeIfPresent(Bool.self, forKey: .owe) ?? false
+        dfsClient = try c.decodeIfPresent(Bool.self, forKey: .dfsClient) ?? false
+        powerSave = try c.decodeIfPresent(Bool.self, forKey: .powerSave) ?? false
+        ft = try c.decodeIfPresent(Bool.self, forKey: .ft) ?? false
+        hwCrypto = try c.decodeIfPresent(Bool.self, forKey: .hwCrypto) ?? true
+        randomMac = try c.decodeIfPresent(Bool.self, forKey: .randomMac) ?? false
+        priority = try c.decodeIfPresent(Int.self, forKey: .priority) ?? 0
+        autoJoin = try c.decodeIfPresent(Bool.self, forKey: .autoJoin) ?? true
+    }
+}
+
+func securityRequiresPassphrase(security: String, owe: Bool) -> Bool {
+    let lower = security.lowercased()
+    if owe || lower == "owe" || lower == "open" { return false }
+    return true
+}
+
+enum ProfileStore {
+    static let maxFileBytes = 1_048_576
+
+    static var defaultURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/T2UWiFi", isDirectory: true)
+            .appendingPathComponent("profiles.json", isDirectory: false)
+    }
+
+    static func load(from url: URL = defaultURL) -> [SavedProfile] {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { return [] }
+        defer { _ = Darwin.close(fd) }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size >= 0,
+              st.st_size <= maxFileBytes else {
+            return []
+        }
+
+        var data = Data()
+        var buf = [UInt8](repeating: 0, count: 4096)
+        while data.count <= maxFileBytes {
+            let n = Darwin.read(fd, &buf, buf.count)
+            if n > 0 {
+                data.append(contentsOf: buf[0..<n])
+            } else if n == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                return []
+            }
+        }
+        guard data.count <= maxFileBytes else { return [] }
+        return (try? JSONDecoder().decode([SavedProfile].self, from: data)) ?? []
+    }
+
+    static func save(_ profiles: [SavedProfile], to url: URL = defaultURL) throws {
+        let dirURL = url.deletingLastPathComponent()
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: dirURL.path) {
+            try fm.createDirectory(at: dirURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
+        var dirSt = stat()
+        guard lstat(dirURL.path, &dirSt) == 0, (dirSt.st_mode & S_IFMT) == S_IFDIR else {
+            throw NSError(domain: "T2UProfileStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "Profile directory is not a regular directory"])
+        }
+        var existingSt = stat()
+        if lstat(url.path, &existingSt) == 0, (existingSt.st_mode & S_IFMT) != S_IFREG {
+            throw NSError(domain: "T2UProfileStore", code: 2, userInfo: [NSLocalizedDescriptionKey: "Refusing to overwrite non-regular profiles.json"])
+        }
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let payload = try encoder.encode(profiles)
+        guard payload.count <= maxFileBytes else {
+            throw NSError(domain: "T2UProfileStore", code: 3, userInfo: [NSLocalizedDescriptionKey: "profiles.json exceeds size limit"])
+        }
+
+        let tmpURL = dirURL.appendingPathComponent(".profiles.json.\(UUID().uuidString).tmp")
+        let fd = Darwin.open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else {
+            throw NSError(domain: "T2UProfileStore", code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "Failed to create temp profiles file"])
+        }
+
+        var committed = false
+        defer {
+            _ = Darwin.close(fd)
+            if !committed { _ = Darwin.unlink(tmpURL.path) }
+        }
+        guard fchmod(fd, 0o600) == 0 else {
+            throw NSError(domain: "T2UProfileStore", code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "Failed to set 0600 permissions"])
+        }
+        try payload.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var written = 0
+            while written < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+                if n > 0 {
+                    written += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    throw NSError(domain: "T2UProfileStore", code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "Failed to write profiles.json"])
+                }
+            }
+        }
+        guard Darwin.fsync(fd) == 0 else {
+            throw NSError(domain: "T2UProfileStore", code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "Failed to fsync profiles.json"])
+        }
+        guard Darwin.rename(tmpURL.path, url.path) == 0 else {
+            throw NSError(domain: "T2UProfileStore", code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "Failed to atomically replace profiles.json"])
+        }
+        committed = true
+    }
+
+    static func upsert(_ profile: SavedProfile, in profiles: [SavedProfile]) -> [SavedProfile] {
+        var next = profiles
+        if let idx = next.firstIndex(where: { $0.ssid == profile.ssid }) {
+            next[idx] = profile
+        } else {
+            next.append(profile)
+        }
+        return next
+    }
+}
+
+struct AutoJoinCandidate: Equatable {
+    let network: ScannedNetwork
+    let profile: SavedProfile
+    let preferredBssidMatch: Bool
+}
+
+func rankAutoJoinCandidates(
+    scanned: [ScannedNetwork],
+    profiles: [SavedProfile],
+    hasSecret: (String) -> Bool
+) -> [AutoJoinCandidate] {
+    var bySsid: [String: SavedProfile] = [:]
+    for profile in profiles where profile.autoJoin {
+        if securityRequiresPassphrase(security: profile.security, owe: profile.owe) && !hasSecret(profile.ssid) {
+            continue
+        }
+        if let existing = bySsid[profile.ssid], existing.priority >= profile.priority {
+            continue
+        }
+        bySsid[profile.ssid] = profile
+    }
+
+    var candidates: [AutoJoinCandidate] = []
+    for net in scanned {
+        guard let profile = bySsid[net.ssid] else { continue }
+        let bssidMatch: Bool
+        if let pref = profile.bssid, !pref.isEmpty {
+            bssidMatch = pref.caseInsensitiveCompare(net.bssid) == .orderedSame
+        } else {
+            bssidMatch = false
+        }
+        candidates.append(AutoJoinCandidate(network: net, profile: profile, preferredBssidMatch: bssidMatch))
+    }
+
+    candidates.sort { lhs, rhs in
+        if lhs.profile.priority != rhs.profile.priority {
+            return lhs.profile.priority > rhs.profile.priority
+        }
+        if lhs.preferredBssidMatch != rhs.preferredBssidMatch {
+            return lhs.preferredBssidMatch && !rhs.preferredBssidMatch
+        }
+        if lhs.network.rssi != rhs.network.rssi {
+            return lhs.network.rssi > rhs.network.rssi
+        }
+        return lhs.profile.ssid < rhs.profile.ssid
+    }
+    return candidates
+}
+
+func buildStaConnectArgs(
+    firmwarePath: String,
+    ssid: String,
+    channel: Int,
+    security: String,
+    bssid: String? = nil,
+    pmf: String? = nil,
+    owe: Bool = false,
+    dfsClient: Bool = false,
+    powerSave: Bool = false,
+    ft: Bool = false,
+    hwCrypto: Bool = true,
+    randomMac: Bool = false,
+    defaultRoute: Bool = false,
+    autoDns: Bool = true,
+    monitorPcapPath: String? = nil
+) -> [String] {
+    var args = ["connect", firmwarePath, ssid, String(channel)]
+    if let bssid, !bssid.isEmpty { args.append(contentsOf: ["--bssid", bssid]) }
+    let secLower = security.lowercased()
+    let effectiveOwe = owe || secLower == "owe"
+    let isOpen = !effectiveOwe && secLower == "open"
+    let isWpa3Only = !effectiveOwe && !isOpen && secLower.contains("wpa3") && !secLower.contains("wpa2")
+    if effectiveOwe {
+        args.append("--owe")
+    } else if isOpen {
+        args.append("--open")
+    } else if isWpa3Only {
+        args.append("--wpa3")
+    }
+    if !effectiveOwe && !isOpen && !isWpa3Only,
+       let pmf, pmf == "optional" || pmf == "required" || pmf == "off" {
+        args.append(contentsOf: ["--pmf", pmf])
+    }
+    if dfsClient { args.append("--dfs-client") }
+    if powerSave { args.append("--power-save") }
+    if ft { args.append("--ft") }
+    if hwCrypto { args.append("--hw-crypto") }
+    if randomMac { args.append(contentsOf: ["--mac", "random"]) }
+    if defaultRoute { args.append("--default-route") }
+    if autoDns { args.append(contentsOf: ["--dns", "auto"]) }
+    if let pcap = monitorPcapPath, !pcap.isEmpty, pcap != "-" {
+        args.append(contentsOf: ["--monitor-pcap", pcap])
+    }
+    return args
+}
+
+func buildHotspotArgs(
+    shared: Bool,
+    firmwarePath: String,
+    ssid: String,
+    channel: String,
+    controlFd: Int32? = nil,
+    width: String,
+    security: String,
+    pmfSelection: String = "off",
+    acs: Bool = false,
+    owe: Bool = false,
+    staRateLimitKbps: Int = 0,
+    hwCrypto: Bool = true
+) -> [String] {
+    let chArg = acs ? "auto" : channel
+    var args = shared
+        ? ["ap-share-test", firmwarePath, ssid, chArg, String(controlFd ?? 0)]
+        : ["ap-local", firmwarePath, ssid, chArg, "0"]
+    args.append(contentsOf: ["--ap-width", width])
+    if acs { args.append("--acs") }
+    let secLower = security.lowercased()
+    let effectiveOwe = owe || secLower == "owe"
+    let isOpen = !effectiveOwe && secLower == "open"
+    let isWpa3Only = !effectiveOwe && !isOpen && secLower == "wpa3"
+    if effectiveOwe {
+        args.append("--owe")
+    } else if isOpen {
+        args.append("--open")
+    } else if isWpa3Only {
+        args.append("--wpa3")
+    } else if secLower == "wpa2/wpa3" {
+        args.append("--wpa2-wpa3")
+    }
+    if !effectiveOwe {
+        args.append(contentsOf: apPmfArgs(selection: pmfSelection, isOpen: isOpen, isWpa3: isWpa3Only))
+    }
+    if staRateLimitKbps > 0 {
+        args.append(contentsOf: ["--sta-rate-limit", String(staRateLimitKbps)])
+    }
+    if hwCrypto { args.append("--hw-crypto") }
+    return args
+}
+
+func buildSurveyArgs(firmwarePath: String, channels: String, seconds: Int, width: String) -> [String] {
+    return ["survey", firmwarePath, channels, String(max(1, seconds)), width]
+}
+
+func isCaptivePortalResponse(statusCode: Int, body: String) -> Bool {
+    return statusCode != 200 || !body.contains("Success")
+}
+
+enum TelemetrySummary: Equatable {
+    case csaSwitch(from: Int?, to: Int, width: Int?, text: String)
+    case acsChoice(channel: Int, width: Int?, text: String)
+    case anqp(text: String)
+    case roamCandidate(text: String)
+    case survey(text: String)
+}
+
+func parseTelemetrySummary(event: String, obj: [String: Any]) -> TelemetrySummary? {
+    switch event {
+    case "csa", "csa_switch":
+        let fromCh = obj["from"] as? Int
+        guard let toCh = (obj["to"] as? Int) ?? (obj["channel"] as? Int), toCh > 0 else { return nil }
+        let width = obj["width"] as? Int
+        var text = fromCh != nil ? "CSA switch: \(fromCh!) → \(toCh)" : "CSA switch: ch \(toCh)"
+        if let width { text += " (\(width) MHz)" }
+        return .csaSwitch(from: fromCh, to: toCh, width: width, text: text)
+
+    case "acs_choice":
+        guard let ch = obj["channel"] as? Int, ch > 0 else { return nil }
+        let width = obj["width"] as? Int
+        var details: [String] = []
+        if let width { details.append("\(width) MHz") }
+        if let busy = obj["busy_pct"] as? Int { details.append("busy \(busy)%") }
+        if let fa = obj["fa"] as? Int { details.append("FA \(fa)") }
+        if let score = obj["score"] as? Int {
+            details.append("score \(score)")
+        } else if let scoreD = obj["score"] as? Double {
+            details.append(String(format: "score %.1f", scoreD))
+        }
+        let suffix = details.isEmpty ? "" : " (\(details.joined(separator: ", ")))"
+        return .acsChoice(channel: ch, width: width, text: "ACS selected ch \(ch)\(suffix)")
+
+    case "anqp":
+        var parts: [String] = []
+        if let bssid = obj["bssid"] as? String, !bssid.isEmpty { parts.append(bssid) }
+        if let venue = (obj["venue_name"] as? String) ?? (obj["venue"] as? String), !venue.isEmpty { parts.append(venue) }
+        if let domain = (obj["domain_name"] as? String) ?? (obj["domain"] as? String), !domain.isEmpty {
+            parts.append(domain)
+        } else if let domains = obj["domains"] as? [String], !domains.isEmpty {
+            parts.append(domains.joined(separator: ","))
+        }
+        if let summary = obj["summary"] as? String, !summary.isEmpty { parts.append(summary) }
+        if let realms = obj["nai_realm"] as? String, !realms.isEmpty { parts.append("NAI \(realms)") }
+        else if let realmList = obj["nai_realm"] as? [String], !realmList.isEmpty { parts.append("NAI \(realmList.joined(separator: ","))") }
+        if parts.isEmpty { parts.append("response received") }
+        return .anqp(text: "ANQP: \(parts.joined(separator: " • "))")
+
+    case "roam_candidate":
+        var parts: [String] = []
+        if let bssid = obj["bssid"] as? String, !bssid.isEmpty { parts.append(bssid) }
+        if let ch = obj["channel"] as? Int, ch > 0 { parts.append("ch \(ch)") }
+        if let rssi = (obj["rssi_dbm"] as? Int) ?? (obj["signal_dbm"] as? Int) ?? (obj["rssi"] as? Int) {
+            parts.append("\(formatSignalDbm(rssi)) dBm")
+        }
+        if let score = obj["score"] as? Int {
+            parts.append("score \(score)")
+        } else if let scoreD = obj["score"] as? Double {
+            parts.append(String(format: "score %.1f", scoreD))
+        }
+        if let reason = obj["reason"] as? String, !reason.isEmpty { parts.append(reason) }
+        if parts.isEmpty { parts.append("evaluated") }
+        return .roamCandidate(text: "Roam candidate: \(parts.joined(separator: " • "))")
+
+    case "survey":
+        guard let ch = obj["channel"] as? Int, ch > 0 else { return nil }
+        var parts: [String] = ["ch \(ch)"]
+        if let width = obj["width"] as? Int { parts.append("\(width) MHz") }
+        if let busy = obj["busy_pct"] as? Int { parts.append("busy \(busy)%") }
+        if let fa = obj["fa"] as? Int { parts.append("FA \(fa)") }
+        if let noise = obj["noise_dbm"] as? Int { parts.append("noise \(formatSignalDbm(noise)) dBm") }
+        if let rssi = obj["rssi_dbm"] as? Int { parts.append("RSSI \(formatSignalDbm(rssi)) dBm") }
+        if let frames = obj["frames"] as? Int { parts.append("\(frames) frames") }
+        return .survey(text: "Survey: \(parts.joined(separator: " • "))")
+
+    default:
+        return nil
+    }
+}
+
 // MARK: - Secure Keychain Storage
 
 enum KeychainStore {
@@ -143,6 +559,36 @@ enum Prefs {
     static var preferPmf: Bool {
         get { d.bool(forKey: "preferPmf") }
         set { d.set(newValue, forKey: "preferPmf") }
+    }
+    static var stationOwe: Bool {
+        get { d.bool(forKey: "stationOwe") }
+        set { d.set(newValue, forKey: "stationOwe") }
+    }
+    static var stationDfsClient: Bool {
+        get { d.bool(forKey: "stationDfsClient") }
+        set { d.set(newValue, forKey: "stationDfsClient") }
+    }
+    static var stationPowerSave: Bool {
+        get { d.bool(forKey: "stationPowerSave") }
+        set { d.set(newValue, forKey: "stationPowerSave") }
+    }
+    static var stationFt: Bool {
+        get { d.bool(forKey: "stationFt") }
+        set { d.set(newValue, forKey: "stationFt") }
+    }
+    static var captivePortalCheck: Bool {
+        get { d.object(forKey: "captivePortalCheck") == nil ? true : d.bool(forKey: "captivePortalCheck") }
+        set { d.set(newValue, forKey: "captivePortalCheck") }
+    }
+    static var sidecarPcapPath: String? {
+        get {
+            guard let v = d.string(forKey: "sidecarPcapPath"), !v.isEmpty else { return nil }
+            return v
+        }
+        set {
+            if let v = newValue, !v.isEmpty { d.set(v, forKey: "sidecarPcapPath") }
+            else { d.removeObject(forKey: "sidecarPcapPath") }
+        }
     }
     static var lastNetwork: SavedNetwork? {
         get {
@@ -579,22 +1025,32 @@ final class UsbWatcher {
 
 // MARK: - Domain Models
 
-struct ScannedNetwork {
-    let ssid: String
-    let bssid: String
-    let channel: Int
-    let rssi: Int
-    let security: String
-}
-
 enum AdapterMode {
     case idle
     case scanning
+    case survey(channels: String, width: String)
     case connected(ssid: String, channel: Int)
     case hotspot(ssid: String, channel: Int, width: String, shared: Bool)
     case monitor(channel: String, width: String)
     case ibss(ssid: String, channel: Int)
     case p2p(label: String)
+}
+
+private final class CaptiveRedirectBlocker: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    var redirectURL: URL?
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        if let url = request.url, let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+            redirectURL = url
+        }
+        completionHandler(nil)
+    }
 }
 
 // MARK: - Activity Log Window
@@ -649,10 +1105,18 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
     private var usbWatcher: UsbWatcher?
     private let logWindow = LogWindowController()
     private var activeProcess: DriverProcess?
+    private var dashboardProcess: DriverProcess?
+    private var dashboardPort: UInt16?
     private var shareBroker: ShareBrokerSession?
 
     private var adapterPresent = false
     private var userStoppedSession = false
+    private var isSleeping = false
+    private var waitingForWakeReconnect = false
+    private var pendingAutoConnectAfterScan = false
+    private var activeConnectionProfile: SavedProfile?
+    private var resumeAfterWake: SavedProfile?
+    private var savedProfiles: [SavedProfile] = []
     private var mode: AdapterMode = .idle
     private var networks: [ScannedNetwork] = []
     private var p2pPeers: [String] = []
@@ -668,8 +1132,20 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
     private var liveThermal: Int?
     private var liveNeighborBssids: Set<String> = []
     private var lastBtmInfo = ""
+    private var lastCsaInfo = ""
+    private var lastAcsInfo = ""
+    private var lastAnqpInfo = ""
+    private var lastRoamInfo = ""
+    private var lastSurveyInfo = ""
     private var apClients = 0
+    private var captivePortalCheckedForSession = false
+    private var captivePortalDetected = false
+    private var captivePortalURL = URL(string: "http://captive.apple.com/hotspot-detect.html")!
+    private var captivePortalTask: URLSessionDataTask?
+    private var captivePortalRedirectBlocker: CaptiveRedirectBlocker?
+    private var captivePortalSession: URLSession?
     private weak var hotspotPmfPopup: NSPopUpButton?
+    private weak var hotspotPassField: NSSecureTextField?
 
     // Resource resolution: prefer bundled Resources inside T2U Wi-Fi.app, fall back to repo checkout.
     private lazy var repoRoot: URL = {
@@ -708,12 +1184,27 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         return repoRoot.appendingPathComponent("scripts/t2u-extcap.py").path
     }
 
+    private var dashboardScriptPath: String {
+        if let res = Bundle.main.resourceURL?.appendingPathComponent("t2u-dashboard.py").path,
+           FileManager.default.fileExists(atPath: res) {
+            return res
+        }
+        return repoRoot.appendingPathComponent("scripts/t2u-dashboard.py").path
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        loadSavedProfiles()
+
         // Consume launchd com.apple.iokit.matching USB attach events cleanly so launchd
         // auto-starts the app on plug-in without respawning in a loop.
         xpc_set_event_stream_handler("com.apple.iokit.matching", DispatchQueue.main) { [weak self] _ in
             self?.logWindow.append("launchd USB attach trigger received (2357:0120)")
         }
+
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        wsCenter.addObserver(self, selector: #selector(handleWillSleep(_:)), name: NSWorkspace.willSleepNotification, object: nil)
+        wsCenter.addObserver(self, selector: #selector(handleDidWake(_:)), name: NSWorkspace.didWakeNotification, object: nil)
+        wsCenter.addObserver(self, selector: #selector(handleWillPowerOff(_:)), name: NSWorkspace.willPowerOffNotification, object: nil)
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         updateStatusIcon()
@@ -727,14 +1218,22 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
                 if wasPresent != present {
                     self.logWindow.append(present ? "USB adapter attached (2357:0120)" : "USB adapter detached")
                     if !present {
-                        self.userStoppedSession = false
+                        self.pendingAutoConnectAfterScan = false
+                        if !self.isSleeping && !self.waitingForWakeReconnect {
+                            self.userStoppedSession = false
+                            self.resumeAfterWake = nil
+                        }
                         self.activeProcess?.stopGracefully()
                         self.shareBroker?.cleanup()
                         self.shareBroker = nil
                         self.resetLiveState()
                     } else {
                         self.userStoppedSession = false
-                        self.scheduleAutoConnectIfEligible()
+                        if self.waitingForWakeReconnect && self.resumeAfterWake != nil {
+                            self.scheduleWakeReconnectAttempt(delay: 0.8)
+                        } else {
+                            self.scheduleAutoConnectIfEligible()
+                        }
                     }
                 }
                 self.updateStatusIcon()
@@ -744,36 +1243,227 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        cancelCaptivePortalProbe()
         activeProcess?.stopGracefully()
+        dashboardProcess?.stopGracefully()
+        dashboardProcess = nil
+        dashboardPort = nil
         shareBroker?.cleanup()
         shareBroker = nil
     }
 
-    private func scheduleAutoConnectIfEligible() {
-        guard Prefs.autoConnect,
-              let saved = Prefs.lastNetwork,
-              activeProcess?.isRunning != true,
-              !userStoppedSession else { return }
-        let isOpen = saved.security.lowercased() == "open"
-        let secret = isOpen ? nil : KeychainStore.load(ssid: saved.ssid)
-        guard isOpen || secret != nil else { return }
+    @objc private func handleWillSleep(_ notification: Notification) {
+        isSleeping = true
+        waitingForWakeReconnect = false
+        pendingAutoConnectAfterScan = false
+        if activeProcess?.isRunning == true {
+            if case .connected = mode, let activeProfile = activeConnectionProfile, !userStoppedSession {
+                resumeAfterWake = activeProfile
+                logWindow.append("System sleeping — saving “\(activeProfile.ssid)” and sending SIGINT to t2u")
+            } else {
+                resumeAfterWake = nil
+                logWindow.append("System sleeping — sending SIGINT to t2u")
+            }
+            activeProcess?.stopGracefully()
+        } else {
+            resumeAfterWake = nil
+        }
+        cancelCaptivePortalProbe()
+        shareBroker?.cleanup()
+        shareBroker = nil
+    }
 
-        logWindow.append("Auto-connecting to saved network “\(saved.ssid)” (ch \(saved.channel)) in 0.8s…")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
-            guard let self, self.adapterPresent, self.activeProcess?.isRunning != true,
-                  !self.userStoppedSession, Prefs.autoConnect else { return }
-            self.connectToNetwork(
-                ssid: saved.ssid,
-                channel: saved.channel,
-                security: saved.security,
-                bssid: saved.bssid,
-                explicitPassphrase: secret,
-                interactive: false
-            )
+    @objc private func handleDidWake(_ notification: Notification) {
+        isSleeping = false
+        guard let target = resumeAfterWake, !userStoppedSession else {
+            resumeAfterWake = nil
+            return
+        }
+        waitingForWakeReconnect = true
+        logWindow.append("System woke — waiting for USB re-enumeration to resume “\(target.ssid)”…")
+        scheduleWakeReconnectAttempt(delay: 1.5)
+    }
+
+    @objc private func handleWillPowerOff(_ notification: Notification) {
+        isSleeping = true
+        resumeAfterWake = nil
+        waitingForWakeReconnect = false
+        cancelCaptivePortalProbe()
+        activeProcess?.stopGracefully()
+        dashboardProcess?.stopGracefully()
+        shareBroker?.cleanup()
+        shareBroker = nil
+    }
+
+    private func scheduleWakeReconnectAttempt(delay: TimeInterval) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, !self.isSleeping, self.waitingForWakeReconnect, !self.userStoppedSession,
+                  let target = self.resumeAfterWake else { return }
+            guard self.activeProcess?.isRunning != true else { return }
+            if self.usbWatcher?.checkConnectedNow() ?? self.adapterPresent {
+                self.adapterPresent = true
+                self.waitingForWakeReconnect = false
+                self.resumeAfterWake = nil
+                self.logWindow.append("Resuming “\(target.ssid)” (ch \(target.channel)) after wake")
+                self.connectWithProfile(target, interactive: false)
+            } else {
+                // Keep waiting briefly for slow USB re-enumeration; usbWatcher will also trigger us.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) { [weak self] in
+                    guard let self, self.waitingForWakeReconnect else { return }
+                    self.waitingForWakeReconnect = false
+                    self.resumeAfterWake = nil
+                    self.logWindow.append("Wake resume timed out: adapter not re-enumerated")
+                }
+            }
         }
     }
 
+    private func loadSavedProfiles() {
+        savedProfiles = ProfileStore.load()
+        if savedProfiles.isEmpty, let legacy = Prefs.lastNetwork {
+            let migrated = SavedProfile(
+                ssid: legacy.ssid,
+                channel: legacy.channel,
+                security: legacy.security,
+                bssid: legacy.bssid,
+                pmf: Prefs.preferPmf ? "required" : nil,
+                hwCrypto: Prefs.hwCrypto,
+                randomMac: Prefs.randomMac,
+                priority: 0,
+                autoJoin: true
+            )
+            savedProfiles = [migrated]
+            if persistSavedProfiles() {
+                Prefs.lastNetwork = nil
+            }
+        }
+    }
+
+    @discardableResult
+    private func persistSavedProfiles() -> Bool {
+        do {
+            try ProfileStore.save(savedProfiles)
+            return true
+        } catch {
+            logWindow.append("[err] Failed to save profiles.json: \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    private func preferredProfileForQuickConnect() -> SavedProfile? {
+        return savedProfiles
+            .sorted { $0.priority != $1.priority ? $0.priority > $1.priority : $0.ssid < $1.ssid }
+            .first
+    }
+
+    private func scheduleAutoConnectIfEligible() {
+        guard Prefs.autoConnect,
+              !isSleeping,
+              !waitingForWakeReconnect,
+              activeProcess?.isRunning != true,
+              !userStoppedSession else { return }
+
+        let eligible = savedProfiles.filter { p in
+            p.autoJoin && (!securityRequiresPassphrase(security: p.security, owe: p.owe) || KeychainStore.load(ssid: p.ssid) != nil)
+        }
+        guard !eligible.isEmpty else { return }
+
+        logWindow.append("Auto-connect: scanning to rank \(eligible.count) saved profile(s) in 0.8s…")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            guard let self, self.adapterPresent, !self.isSleeping, !self.waitingForWakeReconnect,
+                  self.activeProcess?.isRunning != true, !self.userStoppedSession, Prefs.autoConnect else { return }
+            self.networks.removeAll()
+            self.pendingAutoConnectAfterScan = true
+            self.launchDriver(args: ["scan", self.firmwarePath], newMode: .scanning)
+        }
+    }
+
+    private func finishAutoConnectScanIfNeeded() {
+        guard pendingAutoConnectAfterScan else { return }
+        pendingAutoConnectAfterScan = false
+        guard adapterPresent, !isSleeping, !userStoppedSession, Prefs.autoConnect else { return }
+        let ranked = rankAutoJoinCandidates(
+            scanned: networks,
+            profiles: savedProfiles,
+            hasSecret: { KeychainStore.load(ssid: $0) != nil }
+        )
+        guard let best = ranked.first else {
+            logWindow.append("Auto-connect: no eligible saved profiles visible in scan")
+            return
+        }
+        var target = best.profile
+        target.channel = best.network.channel
+        target.bssid = best.network.bssid
+        if target.security.isEmpty { target.security = best.network.security }
+        logWindow.append("Auto-connect winner: “\(target.ssid)” (priority \(target.priority), \(best.network.rssi) dBm, ch \(best.network.channel))")
+        connectWithProfile(target, interactive: false)
+    }
+
+    private func cancelCaptivePortalProbe() {
+        captivePortalTask?.cancel()
+        captivePortalTask = nil
+        captivePortalSession?.invalidateAndCancel()
+        captivePortalSession = nil
+        captivePortalRedirectBlocker = nil
+        captivePortalCheckedForSession = false
+        captivePortalDetected = false
+        captivePortalURL = URL(string: "http://captive.apple.com/hotspot-detect.html")!
+    }
+
+    private func runCaptivePortalProbeIfNeeded() {
+        guard Prefs.captivePortalCheck, !captivePortalCheckedForSession, !isSleeping else { return }
+        captivePortalCheckedForSession = true
+        let probeURL = URL(string: "http://captive.apple.com/hotspot-detect.html")!
+        let blocker = CaptiveRedirectBlocker()
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 4.0
+        config.timeoutIntervalForResource = 4.0
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.httpShouldSetCookies = false
+        let session = URLSession(configuration: config, delegate: blocker, delegateQueue: nil)
+        captivePortalRedirectBlocker = blocker
+        captivePortalSession = session
+
+        var req = URLRequest(url: probeURL)
+        req.timeoutInterval = 4.0
+        let task = session.dataTask(with: req) { [weak self] data, response, error in
+            let redirect = blocker.redirectURL
+            let statusCode = (response as? HTTPURLResponse)?.statusCode
+            let body = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            DispatchQueue.main.async {
+                guard let self else { return }
+                defer {
+                    session.finishTasksAndInvalidate()
+                    if self.captivePortalSession === session {
+                        self.captivePortalSession = nil
+                        self.captivePortalRedirectBlocker = nil
+                        self.captivePortalTask = nil
+                    }
+                }
+                guard case .connected = self.mode else { return }
+                if let urlErr = error as? URLError, urlErr.code == .cancelled { return }
+                guard let code = statusCode else {
+                    if let error {
+                        self.logWindow.append("Captive portal probe skipped: \(error.localizedDescription)")
+                    }
+                    return
+                }
+                if isCaptivePortalResponse(statusCode: code, body: body) {
+                    self.captivePortalDetected = true
+                    self.captivePortalURL = redirect ?? probeURL
+                    self.logWindow.append("Captive Portal Detected (HTTP \(code)) — open \(self.captivePortalURL.absoluteString)")
+                    self.updateStatusIcon()
+                    self.rebuildMenu()
+                }
+            }
+        }
+        captivePortalTask = task
+        task.resume()
+    }
+
     private func resetLiveState() {
+        cancelCaptivePortalProbe()
         mode = .idle
         liveIfName = ""
         liveIpv4 = ""
@@ -785,6 +1475,10 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         liveThermal = nil
         liveNeighborBssids.removeAll()
         lastBtmInfo = ""
+        lastCsaInfo = ""
+        lastAcsInfo = ""
+        lastAnqpInfo = ""
+        lastRoamInfo = ""
         apClients = 0
     }
 
@@ -795,7 +1489,7 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         } else {
             switch mode {
             case .idle: symbolName = "wifi"
-            case .scanning, .ibss, .p2p: symbolName = "antenna.radiowaves.left.and.right"
+            case .scanning, .survey, .ibss, .p2p: symbolName = "antenna.radiowaves.left.and.right"
             case .connected: symbolName = "wifi"
             case .hotspot: symbolName = "personalhotspot"
             case .monitor: symbolName = "waveform.path.ecg"
@@ -807,9 +1501,12 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
             btn.image = img
             btn.title = ""
             switch mode {
-            case .connected(_, _): btn.title = liveRssi != nil ? " \(formatSignalDbm(liveRssi!))dBm" : " STA"
+            case .connected(_, _):
+                let badge = captivePortalDetected ? " !" : ""
+                btn.title = (liveRssi != nil ? " \(formatSignalDbm(liveRssi!))dBm" : " STA") + badge
             case .hotspot(_, _, let w, let shared): btn.title = shared ? " NAT \(w)" : " AP \(w)"
             case .monitor(let ch, _): btn.title = " MON \(ch)"
+            case .survey: btn.title = " SURV"
             default: break
             }
             let detail = liveStatusSummary()
@@ -837,6 +1534,16 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         permItem.isEnabled = false
         menu.addItem(permItem)
 
+        if captivePortalDetected {
+            let portalItem = NSMenuItem(
+                title: "Captive Portal Detected — Open Login",
+                action: #selector(actionOpenCaptivePortal),
+                keyEquivalent: ""
+            )
+            portalItem.target = self
+            menu.addItem(portalItem)
+        }
+
         let detail = liveStatusSummary()
         if !detail.isEmpty {
             let info = NSMenuItem(title: detail, action: nil, keyEquivalent: "")
@@ -851,6 +1558,11 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
             kvrItem.isEnabled = false
             menu.addItem(kvrItem)
         }
+        for line in [lastCsaInfo, lastAcsInfo, lastAnqpInfo, lastRoamInfo, lastSurveyInfo] where !line.isEmpty {
+            let ti = NSMenuItem(title: line, action: nil, keyEquivalent: "")
+            ti.isEnabled = false
+            menu.addItem(ti)
+        }
 
         if activeProcess?.isRunning == true {
             let stopItem = NSMenuItem(title: "Stop Active Session", action: #selector(actionStop), keyEquivalent: ".")
@@ -860,8 +1572,8 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(.separator())
 
-        // Quick-connect saved network when idle
-        if let saved = Prefs.lastNetwork, adapterPresent, activeProcess?.isRunning != true {
+        // Quick-connect saved profile when idle
+        if let saved = preferredProfileForQuickConnect(), adapterPresent, activeProcess?.isRunning != true {
             let quick = NSMenuItem(
                 title: "Connect to “\(saved.ssid)” (ch \(saved.channel))",
                 action: #selector(actionReconnectSaved),
@@ -898,10 +1610,9 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         // Connection Options Submenu
         let optItem = NSMenuItem(title: "Connection Options", action: nil, keyEquivalent: "")
         let optMenu = NSMenu()
-        let autoTitle = Prefs.lastNetwork != nil
-            ? "Auto-Connect on Plug-in (“\(Prefs.lastNetwork!.ssid)”)"
-            : "Auto-Connect on Plug-in"
-        optMenu.addItem(makeToggle(autoTitle, state: Prefs.autoConnect, action: #selector(toggleAutoConnect)))
+        optMenu.autoenablesItems = false
+        optMenu.addItem(makeToggle("Auto-Connect on Plug-in (Rank Saved Profiles)", state: Prefs.autoConnect, action: #selector(toggleAutoConnect)))
+        optMenu.addItem(makeToggle("Detect Captive Portals", state: Prefs.captivePortalCheck, action: #selector(toggleCaptivePortalCheck)))
         optMenu.addItem(.separator())
         optMenu.addItem(makeToggle("Set as Default Route", state: Prefs.defaultRoute, action: #selector(toggleDefaultRoute)))
         optMenu.addItem(makeToggle("Auto-Configure macOS DNS", state: Prefs.autoDns, action: #selector(toggleAutoDns)))
@@ -909,11 +1620,73 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         optMenu.addItem(makeToggle("Randomize MAC Address", state: Prefs.randomMac, action: #selector(toggleRandomMac)))
         optMenu.addItem(makeToggle("Prefer PMF (802.11w)", state: Prefs.preferPmf, action: #selector(togglePreferPmf)))
         optMenu.addItem(.separator())
-        if Prefs.lastNetwork != nil {
-            let clearAuto = NSMenuItem(title: "Clear Auto-Connect Network", action: #selector(actionClearAutoConnect), keyEquivalent: "")
-            clearAuto.target = self
-            optMenu.addItem(clearAuto)
+        optMenu.addItem(makeToggle("Enhanced Open / OWE (--owe)", state: Prefs.stationOwe, action: #selector(toggleStationOwe)))
+        optMenu.addItem(makeToggle("DFS Client Passive-First (--dfs-client)", state: Prefs.stationDfsClient, action: #selector(toggleStationDfsClient)))
+        optMenu.addItem(makeToggle("Power Save (--power-save)", state: Prefs.stationPowerSave, action: #selector(toggleStationPowerSave)))
+        optMenu.addItem(makeToggle("Fast Roaming / 802.11r FT (--ft)", state: Prefs.stationFt, action: #selector(toggleStationFt)))
+        optMenu.addItem(.separator())
+        let pcapLabel = Prefs.sidecarPcapPath.map { "Sidecar PCAP: \(URL(fileURLWithPath: $0).lastPathComponent)…" } ?? "Set Sidecar PCAP Path (--monitor-pcap)…"
+        let sidecarItem = NSMenuItem(title: pcapLabel, action: #selector(actionChooseSidecarPcap), keyEquivalent: "")
+        sidecarItem.target = self
+        optMenu.addItem(sidecarItem)
+        if Prefs.sidecarPcapPath != nil {
+            let clearPcap = NSMenuItem(title: "Disable Sidecar PCAP", action: #selector(actionClearSidecarPcap), keyEquivalent: "")
+            clearPcap.target = self
+            optMenu.addItem(clearPcap)
         }
+        optMenu.addItem(.separator())
+        let profilesItem = NSMenuItem(title: "Saved Profiles (\(savedProfiles.count))", action: nil, keyEquivalent: "")
+        let profilesMenu = NSMenu()
+        profilesMenu.autoenablesItems = false
+        if savedProfiles.isEmpty {
+            let empty = NSMenuItem(title: "No saved profiles", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            profilesMenu.addItem(empty)
+        } else {
+            for profile in savedProfiles.sorted(by: { $0.priority != $1.priority ? $0.priority > $1.priority : $0.ssid < $1.ssid }) {
+                var flags: [String] = []
+                if profile.owe { flags.append("OWE") }
+                if profile.dfsClient { flags.append("DFS") }
+                if profile.powerSave { flags.append("PS") }
+                if profile.ft { flags.append("FT") }
+                let flagText = flags.isEmpty ? "" : " " + flags.joined(separator: ",")
+                let autoText = profile.autoJoin ? "Auto" : "Manual"
+                let pi = NSMenuItem(title: "\(profile.ssid)  [\(profile.security)\(flagText) • P\(profile.priority) • \(autoText)]", action: nil, keyEquivalent: "")
+                let sub = NSMenu()
+                sub.autoenablesItems = false
+                let connectItem = NSMenuItem(title: "Connect Now", action: #selector(actionConnectProfile(_:)), keyEquivalent: "")
+                connectItem.target = self
+                connectItem.representedObject = profile.ssid
+                connectItem.isEnabled = adapterPresent && (activeProcess?.isRunning != true)
+                sub.addItem(connectItem)
+                let autoToggle = NSMenuItem(title: "Auto-Join Enabled", action: #selector(actionToggleProfileAutoJoin(_:)), keyEquivalent: "")
+                autoToggle.target = self
+                autoToggle.representedObject = profile.ssid
+                autoToggle.state = profile.autoJoin ? .on : .off
+                sub.addItem(autoToggle)
+                let pHigh = NSMenuItem(title: "Priority: High (10)", action: #selector(actionSetProfilePriority(_:)), keyEquivalent: "")
+                pHigh.target = self; pHigh.representedObject = ["ssid": profile.ssid, "priority": 10]
+                pHigh.state = profile.priority == 10 ? .on : .off
+                sub.addItem(pHigh)
+                let pNorm = NSMenuItem(title: "Priority: Normal (0)", action: #selector(actionSetProfilePriority(_:)), keyEquivalent: "")
+                pNorm.target = self; pNorm.representedObject = ["ssid": profile.ssid, "priority": 0]
+                pNorm.state = profile.priority == 0 ? .on : .off
+                sub.addItem(pNorm)
+                let pLow = NSMenuItem(title: "Priority: Low (−10)", action: #selector(actionSetProfilePriority(_:)), keyEquivalent: "")
+                pLow.target = self; pLow.representedObject = ["ssid": profile.ssid, "priority": -10]
+                pLow.state = profile.priority == -10 ? .on : .off
+                sub.addItem(pLow)
+                sub.addItem(.separator())
+                let forgetProf = NSMenuItem(title: "Forget Profile & Password", action: #selector(actionForgetProfile(_:)), keyEquivalent: "")
+                forgetProf.target = self
+                forgetProf.representedObject = profile.ssid
+                sub.addItem(forgetProf)
+                pi.submenu = sub
+                profilesMenu.addItem(pi)
+            }
+        }
+        profilesItem.submenu = profilesMenu
+        optMenu.addItem(profilesItem)
         let forget = NSMenuItem(title: "Forget Saved Keychain Password…", action: #selector(actionForgetPassword), keyEquivalent: "")
         forget.target = self
         optMenu.addItem(forget)
@@ -981,6 +1754,28 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         p2pItem.submenu = p2pMenu
         menu.addItem(p2pItem)
 
+        // Tools Submenu
+        let toolsItem = NSMenuItem(title: "Tools", action: nil, keyEquivalent: "")
+        let toolsMenu = NSMenu()
+        toolsMenu.autoenablesItems = false
+        let surveyItem = NSMenuItem(title: "Run Channel Survey…", action: #selector(actionRunSurvey), keyEquivalent: "")
+        surveyItem.target = self
+        surveyItem.isEnabled = adapterPresent && (activeProcess?.isRunning != true)
+        toolsMenu.addItem(surveyItem)
+        let dashTitle = dashboardProcess?.isRunning == true
+            ? "Open Live Dashboard (Running on :\(dashboardPort ?? 0))"
+            : "Open Live Dashboard"
+        let dashItem = NSMenuItem(title: dashTitle, action: #selector(actionOpenDashboard), keyEquivalent: "")
+        dashItem.target = self
+        toolsMenu.addItem(dashItem)
+        if dashboardProcess?.isRunning == true {
+            let stopDash = NSMenuItem(title: "Stop Live Dashboard", action: #selector(actionStopDashboard), keyEquivalent: "")
+            stopDash.target = self
+            toolsMenu.addItem(stopDash)
+        }
+        toolsItem.submenu = toolsMenu
+        menu.addItem(toolsItem)
+
         menu.addItem(.separator())
 
         let powerOff = NSMenuItem(title: "Power Off Adapter", action: #selector(actionPowerOff), keyEquivalent: "")
@@ -1013,6 +1808,8 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
             return ""
         case .scanning:
             return "Scanning all 2.4 GHz & 5 GHz channels…"
+        case .survey(let ch, let width):
+            return "Channel survey: \(ch) (\(width) MHz)"
         case .connected(let ssid, let ch):
             parts.append("STA \(ssid) ch \(ch)")
             if !liveIpv4.isEmpty { parts.append(liveIpv4) }
@@ -1041,6 +1838,7 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         newMode: AdapterMode,
         passphrase: String? = nil,
         useJson: Bool = true,
+        applyDefaultMac: Bool = true,
         extraInheritFd: Int32? = nil,
         broker: ShareBrokerSession? = nil
     ) {
@@ -1053,7 +1851,7 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
 
         var fullArgs: [String] = []
         if useJson { fullArgs.append("--json") }
-        if Prefs.randomMac { fullArgs.append(contentsOf: ["--mac", "random"]) }
+        if applyDefaultMac && Prefs.randomMac { fullArgs.append(contentsOf: ["--mac", "random"]) }
         fullArgs.append(contentsOf: args)
 
         let proc = DriverProcess()
@@ -1078,19 +1876,25 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
             },
             onExit: { [weak self] code in
                 guard let self else { return }
+                let wasAutoScan = self.pendingAutoConnectAfterScan
                 self.logWindow.append("driver exited with status \(code)")
                 self.activeProcess = nil
+                self.activeConnectionProfile = nil
                 self.shareBroker?.cleanup()
                 self.shareBroker = nil
                 self.resetLiveState()
                 self.updateStatusIcon()
                 self.rebuildMenu()
+                if wasAutoScan {
+                    self.finishAutoConnectScanIfNeeded()
+                }
             }
         )
         // Parent no longer needs the inherited broker FD once child has spawned
         broker?.closeControlInParent()
         if !ok {
             activeProcess = nil
+            activeConnectionProfile = nil
             shareBroker?.cleanup()
             shareBroker = nil
             resetLiveState()
@@ -1146,32 +1950,68 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
             if let w = obj["width"] as? Int { liveWidth = w }
             if let ch = obj["channel"] as? Int, ch > 0, case .connected(let ssid, let curCh) = mode, ch != curCh {
                 mode = .connected(ssid: ssid, channel: ch)
+                activeConnectionProfile?.channel = ch
             }
             if let igi = obj["igi"] as? Int { liveIgi = igi }
             if let fa = obj["fa"] as? Int { liveFa = fa }
             if let th = obj["thermal"] as? Int { liveThermal = th }
+            if (obj["state"] as? String) == "connected" {
+                runCaptivePortalProbeIfNeeded()
+            }
             updateStatusIcon()
             rebuildMenu()
 
         case "csa", "csa_switch":
-            let fromCh = (obj["from"] as? Int).map(String.init) ?? "?"
-            let toCh = (obj["to"] as? Int) ?? (obj["channel"] as? Int) ?? 0
-            let width = obj["width"] as? Int
-            if let width { liveWidth = width }
-            var widthNote = ""
-            if let width { widthNote = " (\(width) MHz)" }
-            logWindow.append("CSA channel switch: \(fromCh) -> \(toCh)\(widthNote)")
-            if toCh > 0 {
-                switch mode {
-                case .connected(let ssid, _):
-                    mode = .connected(ssid: ssid, channel: toCh)
-                case .hotspot(let ssid, _, let curW, let shared):
-                    mode = .hotspot(ssid: ssid, channel: toCh, width: width.map(String.init) ?? curW, shared: shared)
-                default: break
+            if case .csaSwitch(_, let toCh, let width, let text) = parseTelemetrySummary(event: event, obj: obj) {
+                lastCsaInfo = text
+                if let width { liveWidth = width }
+                logWindow.append(text)
+                if toCh > 0 {
+                    switch mode {
+                    case .connected(let ssid, _):
+                        mode = .connected(ssid: ssid, channel: toCh)
+                        activeConnectionProfile?.channel = toCh
+                    case .hotspot(let ssid, _, let curW, let shared):
+                        mode = .hotspot(ssid: ssid, channel: toCh, width: width.map(String.init) ?? curW, shared: shared)
+                    default: break
+                    }
                 }
+                updateStatusIcon()
+                rebuildMenu()
             }
-            updateStatusIcon()
-            rebuildMenu()
+
+        case "acs_choice":
+            if case .acsChoice(let ch, let width, let text) = parseTelemetrySummary(event: event, obj: obj) {
+                lastAcsInfo = text
+                if let width { liveWidth = width }
+                if case .hotspot(let ssid, _, let curW, let shared) = mode {
+                    mode = .hotspot(ssid: ssid, channel: ch, width: width.map(String.init) ?? curW, shared: shared)
+                }
+                logWindow.append(text)
+                updateStatusIcon()
+                rebuildMenu()
+            }
+
+        case "anqp":
+            if case .anqp(let text) = parseTelemetrySummary(event: event, obj: obj) {
+                lastAnqpInfo = text
+                logWindow.append(text)
+                rebuildMenu()
+            }
+
+        case "roam_candidate":
+            if case .roamCandidate(let text) = parseTelemetrySummary(event: event, obj: obj) {
+                lastRoamInfo = text
+                logWindow.append(text)
+                rebuildMenu()
+            }
+
+        case "survey":
+            if case .survey(let text) = parseTelemetrySummary(event: event, obj: obj) {
+                lastSurveyInfo = text
+                logWindow.append(text)
+                rebuildMenu()
+            }
 
         case "ap_csa":
             let phase = (obj["event"] as? String) ?? ""
@@ -1244,17 +2084,25 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func actionStop() {
         userStoppedSession = true
+        pendingAutoConnectAfterScan = false
+        waitingForWakeReconnect = false
+        resumeAfterWake = nil
         logWindow.append("Sending SIGINT to stop active session…")
         activeProcess?.stopGracefully()
     }
 
+    @objc private func actionOpenCaptivePortal() {
+        NSWorkspace.shared.open(captivePortalURL)
+    }
+
     @objc private func actionReconnectSaved() {
-        guard let saved = Prefs.lastNetwork else { return }
+        guard let saved = preferredProfileForQuickConnect() else { return }
         userStoppedSession = false
-        connectToNetwork(ssid: saved.ssid, channel: saved.channel, security: saved.security, bssid: saved.bssid)
+        connectWithProfile(saved, interactive: true)
     }
 
     @objc private func actionScan() {
+        pendingAutoConnectAfterScan = false
         networks.removeAll()
         launchDriver(args: ["scan", firmwarePath], newMode: .scanning)
     }
@@ -1281,9 +2129,9 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         let chField = NSTextField(string: "36")
         chField.placeholderString = "Channel (e.g. 6, 36, 149)"
         let secPopup = NSPopUpButton()
-        secPopup.addItems(withTitles: ["WPA2", "WPA3", "Open"])
+        secPopup.addItems(withTitles: ["WPA2", "WPA3", "OWE", "Open"])
         let passField = NSSecureTextField(string: "")
-        passField.placeholderString = "Passphrase (empty for Open)"
+        passField.placeholderString = "Passphrase (empty for Open/OWE)"
 
         stack.addArrangedSubview(ssidField)
         stack.addArrangedSubview(chField)
@@ -1297,7 +2145,7 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         guard !ssid.isEmpty, let ch = Int(chField.stringValue.trimmingCharacters(in: .whitespaces)) else { return }
         let sec = secPopup.titleOfSelectedItem ?? "WPA2"
         let secret = passField.stringValue
-        if sec != "Open" && !secret.isEmpty {
+        if securityRequiresPassphrase(security: sec, owe: sec == "OWE") && !secret.isEmpty {
             _ = KeychainStore.save(ssid: ssid, secret: secret)
         }
         userStoppedSession = false
@@ -1312,15 +2160,41 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         explicitPassphrase: String? = nil,
         interactive: Bool = true
     ) {
+        let existing = savedProfiles.first(where: { $0.ssid == ssid })
+        let secLower = security.lowercased()
+        let owe = secLower == "owe" || (Prefs.stationOwe && secLower == "open")
+        let profile = SavedProfile(
+            ssid: ssid,
+            channel: channel,
+            security: owe ? "OWE" : security,
+            bssid: bssid ?? existing?.bssid,
+            pmf: Prefs.preferPmf ? "required" : existing?.pmf,
+            owe: owe,
+            dfsClient: Prefs.stationDfsClient || (existing?.dfsClient ?? false),
+            powerSave: Prefs.stationPowerSave || (existing?.powerSave ?? false),
+            ft: Prefs.stationFt || (existing?.ft ?? false),
+            hwCrypto: Prefs.hwCrypto,
+            randomMac: Prefs.randomMac,
+            priority: existing?.priority ?? 0,
+            autoJoin: existing?.autoJoin ?? true
+        )
+        connectWithProfile(profile, explicitPassphrase: explicitPassphrase, interactive: interactive)
+    }
+
+    private func connectWithProfile(
+        _ profile: SavedProfile,
+        explicitPassphrase: String? = nil,
+        interactive: Bool = true
+    ) {
         var passphrase: String? = explicitPassphrase
-        let isOpen = security.lowercased() == "open"
-        if !isOpen && passphrase == nil {
-            if let saved = KeychainStore.load(ssid: ssid) {
+        let needsSecret = securityRequiresPassphrase(security: profile.security, owe: profile.owe)
+        if needsSecret && passphrase == nil {
+            if let saved = KeychainStore.load(ssid: profile.ssid) {
                 passphrase = saved
             } else if interactive {
                 let alert = NSAlert()
-                alert.messageText = "Connect to “\(ssid)”"
-                alert.informativeText = "Enter the \(security) password (stored securely in your macOS Keychain if checked)."
+                alert.messageText = "Connect to “\(profile.ssid)”"
+                alert.informativeText = "Enter the \(profile.security) password (stored securely in your macOS Keychain if checked)."
                 alert.addButton(withTitle: "Connect")
                 alert.addButton(withTitle: "Cancel")
 
@@ -1340,7 +2214,7 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
                 let entered = pw.stringValue
                 guard !entered.isEmpty else { return }
                 if saveBox.state == .on {
-                    _ = KeychainStore.save(ssid: ssid, secret: entered)
+                    _ = KeychainStore.save(ssid: profile.ssid, secret: entered)
                 }
                 passphrase = entered
             } else {
@@ -1348,21 +2222,35 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        // Remember this network for future plug-in Auto-Connect
-        Prefs.lastNetwork = SavedNetwork(ssid: ssid, channel: channel, security: security, bssid: bssid)
+        // Persist non-secret profile metadata in 0600 profiles.json.
+        savedProfiles = ProfileStore.upsert(profile, in: savedProfiles)
+        _ = persistSavedProfiles()
+        activeConnectionProfile = profile
 
-        var args = ["connect", firmwarePath, ssid, String(channel)]
-        if let bssid, !bssid.isEmpty { args.append(contentsOf: ["--bssid", bssid]) }
-        let secLower = security.lowercased()
-        let isWpa3Only = !isOpen && secLower.contains("wpa3") && !secLower.contains("wpa2")
-        if isOpen { args.append("--open") }
-        else if isWpa3Only { args.append("--wpa3") }
-        args.append(contentsOf: staPmfArgs(preferRequired: Prefs.preferPmf, isOpen: isOpen, isWpa3: isWpa3Only))
-        if Prefs.defaultRoute { args.append("--default-route") }
-        if Prefs.autoDns { args.append(contentsOf: ["--dns", "auto"]) }
-        if Prefs.hwCrypto { args.append("--hw-crypto") }
+        let args = buildStaConnectArgs(
+            firmwarePath: firmwarePath,
+            ssid: profile.ssid,
+            channel: profile.channel,
+            security: profile.security,
+            bssid: profile.bssid,
+            pmf: profile.pmf,
+            owe: profile.owe,
+            dfsClient: profile.dfsClient,
+            powerSave: profile.powerSave,
+            ft: profile.ft,
+            hwCrypto: profile.hwCrypto,
+            randomMac: profile.randomMac,
+            defaultRoute: Prefs.defaultRoute,
+            autoDns: Prefs.autoDns,
+            monitorPcapPath: Prefs.sidecarPcapPath
+        )
 
-        launchDriver(args: args, newMode: .connected(ssid: ssid, channel: channel), passphrase: isOpen ? nil : passphrase)
+        launchDriver(
+            args: args,
+            newMode: .connected(ssid: profile.ssid, channel: profile.channel),
+            passphrase: needsSecret ? passphrase : nil,
+            applyDefaultMac: false
+        )
     }
 
     @objc private func actionStartLocalHotspot() {
@@ -1391,52 +2279,61 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         alert.addButton(withTitle: "Start Hotspot")
         alert.addButton(withTitle: "Cancel")
 
-        let stack = NSStackView(frame: NSRect(x: 0, y: 0, width: 300, height: 176))
+        let stack = NSStackView(frame: NSRect(x: 0, y: 0, width: 320, height: 236))
         stack.orientation = .vertical
         stack.spacing = 6
 
         let ssidField = NSTextField(string: shared ? "T2U-Share" : "T2U-Hotspot")
         let chPopup = NSPopUpButton()
         chPopup.addItems(withTitles: ["36", "44", "48", "1", "6", "11", "13"])
+        let acsBox = NSButton(checkboxWithTitle: "Auto Channel Selection (--acs)", target: nil, action: nil)
+        acsBox.state = .off
         let widthPopup = NSPopUpButton()
         widthPopup.addItems(withTitles: ["80", "40", "20"])
         let secPopup = NSPopUpButton()
-        secPopup.addItems(withTitles: ["WPA2/WPA3", "WPA2", "WPA3", "Open"])
+        secPopup.addItems(withTitles: ["WPA2/WPA3", "WPA2", "WPA3", "OWE", "Open"])
         let pmfPopup = NSPopUpButton()
         pmfPopup.addItems(withTitles: ["Off", "Optional", "Required"])
         hotspotPmfPopup = pmfPopup
+        let rateLimitField = NSTextField(string: "0")
+        rateLimitField.placeholderString = "Per-STA rate limit kbps (0 = unlimited)"
+        let pwField = NSSecureTextField(string: "")
+        pwField.placeholderString = "Passphrase (8-63 chars; blank for Open/OWE)"
+        hotspotPassField = pwField
         secPopup.target = self
         secPopup.action = #selector(hotspotSecurityChanged(_:))
         hotspotSecurityChanged(secPopup)
-        let pwField = NSSecureTextField(string: "")
-        pwField.placeholderString = "Passphrase (8-63 chars; blank for Open)"
 
         stack.addArrangedSubview(ssidField)
         stack.addArrangedSubview(chPopup)
+        stack.addArrangedSubview(acsBox)
         stack.addArrangedSubview(widthPopup)
         stack.addArrangedSubview(secPopup)
         stack.addArrangedSubview(pmfPopup)
+        stack.addArrangedSubview(rateLimitField)
         stack.addArrangedSubview(pwField)
         alert.accessoryView = stack
 
         NSApp.activate(ignoringOtherApps: true)
         let modalResult = alert.runModal()
         hotspotPmfPopup = nil
+        hotspotPassField = nil
         guard modalResult == .alertFirstButtonReturn else { return }
         let ssid = ssidField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !ssid.isEmpty else { return }
         let chStr = chPopup.titleOfSelectedItem ?? "36"
         let ch = Int(chStr) ?? 36
+        let useAcs = acsBox.state == .on
         var width = widthPopup.titleOfSelectedItem ?? "20"
-        if ch <= 14 && width == "80" { width = "40" }
+        if !useAcs && ch <= 14 && width == "80" { width = "40" }
         let sec = secPopup.titleOfSelectedItem ?? "WPA2"
-        let isOpen = sec == "Open"
-        let isWpa3Only = !isOpen && sec == "WPA3"
+        let isOwe = sec == "OWE"
+        let needsSecret = securityRequiresPassphrase(security: sec, owe: isOwe)
         let pmfSelection = (pmfPopup.titleOfSelectedItem ?? "Off").lowercased()
-        let pmfFlags = apPmfArgs(selection: pmfSelection, isOpen: isOpen, isWpa3: isWpa3Only)
+        let rateLimitKbps = max(0, Int(rateLimitField.stringValue.trimmingCharacters(in: .whitespaces)) ?? 0)
         let pw = pwField.stringValue
-        if !isOpen && pw.count < 8 {
-            showAlert(title: "Invalid passphrase", message: "Hotspot passphrase must be 8 to 63 characters (or choose Open).")
+        if needsSecret && pw.count < 8 {
+            showAlert(title: "Invalid passphrase", message: "Hotspot passphrase must be 8 to 63 characters (or choose Open/OWE).")
             return
         }
 
@@ -1447,40 +2344,58 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
                 showAlert(title: "Failed to start NAT sharing helper", message: err.localizedDescription)
                 return
             case .success(let controlFd):
-                var args = ["ap-share-test", firmwarePath, ssid, chStr, String(controlFd), "--ap-width", width]
-                if isOpen { args.append("--open") }
-                else if isWpa3Only { args.append("--wpa3") }
-                else if sec == "WPA2/WPA3" { args.append("--wpa2-wpa3") }
-                args.append(contentsOf: pmfFlags)
-                if Prefs.hwCrypto { args.append("--hw-crypto") }
+                let args = buildHotspotArgs(
+                    shared: true,
+                    firmwarePath: firmwarePath,
+                    ssid: ssid,
+                    channel: chStr,
+                    controlFd: controlFd,
+                    width: width,
+                    security: sec,
+                    pmfSelection: pmfSelection,
+                    acs: useAcs,
+                    owe: isOwe,
+                    staRateLimitKbps: rateLimitKbps,
+                    hwCrypto: Prefs.hwCrypto
+                )
                 launchDriver(
                     args: args,
                     newMode: .hotspot(ssid: ssid, channel: ch, width: width, shared: true),
-                    passphrase: isOpen ? nil : pw,
+                    passphrase: needsSecret ? pw : nil,
                     extraInheritFd: controlFd,
                     broker: broker
                 )
             }
         } else {
-            var args = ["ap-local", firmwarePath, ssid, chStr, "0", "--ap-width", width]
-            if isOpen { args.append("--open") }
-            else if isWpa3Only { args.append("--wpa3") }
-            else if sec == "WPA2/WPA3" { args.append("--wpa2-wpa3") }
-            args.append(contentsOf: pmfFlags)
-            if Prefs.hwCrypto { args.append("--hw-crypto") }
+            let args = buildHotspotArgs(
+                shared: false,
+                firmwarePath: firmwarePath,
+                ssid: ssid,
+                channel: chStr,
+                width: width,
+                security: sec,
+                pmfSelection: pmfSelection,
+                acs: useAcs,
+                owe: isOwe,
+                staRateLimitKbps: rateLimitKbps,
+                hwCrypto: Prefs.hwCrypto
+            )
             launchDriver(
                 args: args,
                 newMode: .hotspot(ssid: ssid, channel: ch, width: width, shared: false),
-                passphrase: isOpen ? nil : pw
+                passphrase: needsSecret ? pw : nil
             )
         }
     }
 
     @objc private func hotspotSecurityChanged(_ sender: NSPopUpButton) {
         let sec = sender.titleOfSelectedItem ?? ""
-        let enabled = sec != "Open" && sec != "WPA3"
-        hotspotPmfPopup?.isEnabled = enabled
-        if !enabled { hotspotPmfPopup?.selectItem(withTitle: "Off") }
+        let pmfEnabled = sec != "Open" && sec != "WPA3" && sec != "OWE"
+        hotspotPmfPopup?.isEnabled = pmfEnabled
+        if !pmfEnabled { hotspotPmfPopup?.selectItem(withTitle: "Off") }
+        let needsPw = securityRequiresPassphrase(security: sec, owe: sec == "OWE")
+        hotspotPassField?.isEnabled = needsPw
+        if !needsPw { hotspotPassField?.stringValue = "" }
     }
 
     @objc private func actionStartMonitor() {
@@ -1595,10 +2510,167 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         launchDriver(args: ["ibss", firmwarePath, ssid, String(ch), "0"], newMode: .ibss(ssid: ssid, channel: ch))
     }
 
-    @objc private func actionClearAutoConnect() {
-        Prefs.lastNetwork = nil
-        logWindow.append("Cleared saved Auto-Connect network")
+    @objc private func actionChooseSidecarPcap() {
+        let panel = NSSavePanel()
+        panel.title = "Choose Sidecar PCAP Capture File"
+        panel.nameFieldStringValue = "t2u-sidecar.pcap"
+        panel.canCreateDirectories = true
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        Prefs.sidecarPcapPath = url.path
+        logWindow.append("Sidecar PCAP path set: \(url.path)")
         rebuildMenu()
+    }
+
+    @objc private func actionClearSidecarPcap() {
+        Prefs.sidecarPcapPath = nil
+        logWindow.append("Sidecar PCAP disabled")
+        rebuildMenu()
+    }
+
+    @objc private func actionConnectProfile(_ sender: NSMenuItem) {
+        guard let ssid = sender.representedObject as? String,
+              let profile = savedProfiles.first(where: { $0.ssid == ssid }) else { return }
+        userStoppedSession = false
+        connectWithProfile(profile, interactive: true)
+    }
+
+    @objc private func actionToggleProfileAutoJoin(_ sender: NSMenuItem) {
+        guard let ssid = sender.representedObject as? String,
+              let idx = savedProfiles.firstIndex(where: { $0.ssid == ssid }) else { return }
+        savedProfiles[idx].autoJoin.toggle()
+        _ = persistSavedProfiles()
+        rebuildMenu()
+    }
+
+    @objc private func actionSetProfilePriority(_ sender: NSMenuItem) {
+        guard let info = sender.representedObject as? [String: Any],
+              let ssid = info["ssid"] as? String,
+              let priority = info["priority"] as? Int,
+              let idx = savedProfiles.firstIndex(where: { $0.ssid == ssid }) else { return }
+        savedProfiles[idx].priority = priority
+        _ = persistSavedProfiles()
+        rebuildMenu()
+    }
+
+    @objc private func actionForgetProfile(_ sender: NSMenuItem) {
+        guard let ssid = sender.representedObject as? String else { return }
+        savedProfiles.removeAll { $0.ssid == ssid }
+        _ = persistSavedProfiles()
+        _ = KeychainStore.delete(ssid: ssid)
+        if Prefs.lastNetwork?.ssid == ssid { Prefs.lastNetwork = nil }
+        logWindow.append("Forgot saved profile and Keychain password for \(ssid)")
+        rebuildMenu()
+    }
+
+    @objc private func actionRunSurvey() {
+        let alert = NSAlert()
+        alert.messageText = "Run Passive Channel Survey"
+        alert.informativeText = "Runs read-only FA/CCA/RSSI/noise survey (zero TX) and shows NDJSON results."
+        alert.addButton(withTitle: "Start Survey")
+        alert.addButton(withTitle: "Cancel")
+
+        let stack = NSStackView(frame: NSRect(x: 0, y: 0, width: 280, height: 84))
+        stack.orientation = .vertical
+        stack.spacing = 6
+        let chField = NSTextField(string: "all")
+        chField.placeholderString = "Channels (all, 2g, 5g, or 36,40,44)"
+        let secField = NSTextField(string: "10")
+        secField.placeholderString = "Duration seconds (e.g. 10)"
+        let widthPopup = NSPopUpButton()
+        widthPopup.addItems(withTitles: ["20", "40", "80"])
+        stack.addArrangedSubview(chField)
+        stack.addArrangedSubview(secField)
+        stack.addArrangedSubview(widthPopup)
+        alert.accessoryView = stack
+
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let ch = chField.stringValue.trimmingCharacters(in: .whitespaces)
+        guard !ch.isEmpty else { return }
+        let seconds = max(1, Int(secField.stringValue.trimmingCharacters(in: .whitespaces)) ?? 10)
+        let width = widthPopup.titleOfSelectedItem ?? "20"
+        lastSurveyInfo = ""
+        let args = buildSurveyArgs(firmwarePath: firmwarePath, channels: ch, seconds: seconds, width: width)
+        launchDriver(args: args, newMode: .survey(channels: ch, width: width), useJson: true, applyDefaultMac: false)
+    }
+
+    private func pickFreeLoopbackPort() -> UInt16? {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { _ = Darwin.close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: UInt32(INADDR_LOOPBACK).bigEndian)
+        let bindRc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRc == 0 else { return nil }
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameRc = withUnsafeMutablePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(fd, $0, &len)
+            }
+        }
+        guard nameRc == 0 else { return nil }
+        return UInt16(bigEndian: addr.sin_port)
+    }
+
+    @objc private func actionOpenDashboard() {
+        if dashboardProcess?.isRunning == true, let port = dashboardPort,
+           let url = URL(string: "http://127.0.0.1:\(port)/") {
+            NSWorkspace.shared.open(url)
+            return
+        }
+        let script = dashboardScriptPath
+        guard FileManager.default.fileExists(atPath: script) else {
+            showAlert(title: "Live Dashboard Missing", message: "Could not find `t2u-dashboard.py` at \(script).")
+            return
+        }
+        guard let port = pickFreeLoopbackPort() else {
+            showAlert(title: "Dashboard Port Error", message: "Could not allocate an ephemeral port on 127.0.0.1.")
+            return
+        }
+        let pythonBin = FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/python3")
+            ? "/opt/homebrew/bin/python3"
+            : "/usr/bin/python3"
+        let proc = DriverProcess()
+        dashboardProcess = proc
+        dashboardPort = port
+        let ok = proc.start(
+            executable: pythonBin,
+            args: [script, "--port", String(port)],
+            onStdoutLine: { [weak self] line in self?.logWindow.append("[dash] \(line)") },
+            onStderrLine: { [weak self] line in self?.logWindow.append("[dash:err] \(line)") },
+            onExit: { [weak self] code in
+                guard let self else { return }
+                self.logWindow.append("Live dashboard exited with status \(code)")
+                self.dashboardProcess = nil
+                self.dashboardPort = nil
+                self.rebuildMenu()
+            }
+        )
+        guard ok else {
+            dashboardProcess = nil
+            dashboardPort = nil
+            showAlert(title: "Failed to Start Dashboard", message: "Could not launch \(pythonBin) \(script).")
+            return
+        }
+        rebuildMenu()
+        logWindow.append("Live dashboard listening on http://127.0.0.1:\(port)/")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard self?.dashboardProcess?.isRunning == true,
+                  let url = URL(string: "http://127.0.0.1:\(port)/") else { return }
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func actionStopDashboard() {
+        dashboardProcess?.stopGracefully()
     }
 
     @objc private func actionForgetPassword() {
@@ -1614,8 +2686,10 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         let ssid = field.stringValue.trimmingCharacters(in: .whitespaces)
         if !ssid.isEmpty {
             _ = KeychainStore.delete(ssid: ssid)
+            savedProfiles.removeAll { $0.ssid == ssid }
+            _ = persistSavedProfiles()
             if Prefs.lastNetwork?.ssid == ssid { Prefs.lastNetwork = nil }
-            logWindow.append("Removed Keychain password for \(ssid)")
+            logWindow.append("Removed Keychain password and profile for \(ssid)")
             rebuildMenu()
         }
     }
@@ -1636,16 +2710,22 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func actionQuit() {
         activeProcess?.stopGracefully()
+        dashboardProcess?.stopGracefully()
         shareBroker?.cleanup()
         NSApp.terminate(nil)
     }
 
     @objc private func toggleAutoConnect() { Prefs.autoConnect.toggle(); rebuildMenu() }
+    @objc private func toggleCaptivePortalCheck() { Prefs.captivePortalCheck.toggle(); rebuildMenu() }
     @objc private func toggleDefaultRoute() { Prefs.defaultRoute.toggle(); rebuildMenu() }
     @objc private func toggleAutoDns() { Prefs.autoDns.toggle(); rebuildMenu() }
     @objc private func toggleHwCrypto() { Prefs.hwCrypto.toggle(); rebuildMenu() }
     @objc private func toggleRandomMac() { Prefs.randomMac.toggle(); rebuildMenu() }
     @objc private func togglePreferPmf() { Prefs.preferPmf.toggle(); rebuildMenu() }
+    @objc private func toggleStationOwe() { Prefs.stationOwe.toggle(); rebuildMenu() }
+    @objc private func toggleStationDfsClient() { Prefs.stationDfsClient.toggle(); rebuildMenu() }
+    @objc private func toggleStationPowerSave() { Prefs.stationPowerSave.toggle(); rebuildMenu() }
+    @objc private func toggleStationFt() { Prefs.stationFt.toggle(); rebuildMenu() }
 
     private func showAlert(title: String, message: String) {
         let alert = NSAlert()
