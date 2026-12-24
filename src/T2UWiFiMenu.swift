@@ -20,6 +20,48 @@ private let kInstalledHelperDir = "/Library/Application Support/T2UWiFi"
 private let kInstalledTunnelHelper = "/Library/Application Support/T2UWiFi/t2u-tunnel"
 private let kInstalledShareLauncher = "/Library/Application Support/T2UWiFi/t2u-share-launcher"
 
+// MARK: - Pure PHY/Rate Helpers (tested offline by tests/test-swift-parse.py)
+
+func decodeRateLabel(code: Int, sgi: Bool) -> String {
+    if code < 0 { return "Starting" }
+    let base: String
+    switch code {
+    case 0...3:
+        let mbps = ["1", "2", "5.5", "11"][code]
+        base = "\(mbps) Mb/s"
+    case 4...11:
+        let mbps = [6, 9, 12, 18, 24, 36, 48, 54][code - 4]
+        base = "\(mbps) Mb/s"
+    case 12...19:
+        base = "MCS\(code - 12)"
+    case 44...53:
+        base = "VHT MCS\(code - 44)"
+    default:
+        base = "Rate \(code)"
+    }
+    return sgi ? base + " SGI" : base
+}
+
+func rssiDbmFromRaw(_ raw: Int) -> Int? {
+    // t2u reports rssiAverage>>10 = 100 + signalDbm (1..96), or -1 when invalid.
+    guard raw >= 1 && raw <= 96 else { return nil }
+    return raw - 100
+}
+
+func formatSignalDbm(_ dbm: Int) -> String {
+    return dbm < 0 ? "−\(abs(dbm))" : "\(dbm)"
+}
+
+func staPmfArgs(preferRequired: Bool, isOpen: Bool, isWpa3: Bool) -> [String] {
+    guard preferRequired, !isOpen, !isWpa3 else { return [] }
+    return ["--pmf", "required"]
+}
+
+func apPmfArgs(selection: String, isOpen: Bool, isWpa3: Bool) -> [String] {
+    guard !isOpen, !isWpa3, selection == "optional" || selection == "required" else { return [] }
+    return ["--pmf", selection]
+}
+
 // MARK: - Secure Keychain Storage
 
 enum KeychainStore {
@@ -97,6 +139,10 @@ enum Prefs {
     static var randomMac: Bool {
         get { d.bool(forKey: "randomMac") }
         set { d.set(newValue, forKey: "randomMac") }
+    }
+    static var preferPmf: Bool {
+        get { d.bool(forKey: "preferPmf") }
+        set { d.set(newValue, forKey: "preferPmf") }
     }
     static var lastNetwork: SavedNetwork? {
         get {
@@ -616,9 +662,12 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
     private var liveIpv4 = ""
     private var liveRssi: Int?
     private var liveRate = ""
+    private var liveWidth: Int?
     private var liveIgi: Int?
     private var liveFa: Int?
     private var liveThermal: Int?
+    private var liveNeighborCount = 0
+    private var lastBtmInfo = ""
     private var apClients = 0
 
     // Resource resolution: prefer bundled Resources inside T2U Wi-Fi.app, fall back to repo checkout.
@@ -729,9 +778,12 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         liveIpv4 = ""
         liveRssi = nil
         liveRate = ""
+        liveWidth = nil
         liveIgi = nil
         liveFa = nil
         liveThermal = nil
+        liveNeighborCount = 0
+        lastBtmInfo = ""
         apClients = 0
     }
 
@@ -754,11 +806,13 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
             btn.image = img
             btn.title = ""
             switch mode {
-            case .connected(_, _): btn.title = liveRssi != nil ? " \(liveRssi!)dBm" : " STA"
+            case .connected(_, _): btn.title = liveRssi != nil ? " \(formatSignalDbm(liveRssi!))dBm" : " STA"
             case .hotspot(_, _, let w, let shared): btn.title = shared ? " NAT \(w)" : " AP \(w)"
             case .monitor(let ch, _): btn.title = " MON \(ch)"
             default: break
             }
+            let detail = liveStatusSummary()
+            btn.toolTip = detail.isEmpty ? "T2U Wi-Fi" : detail
         }
     }
 
@@ -787,6 +841,14 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
             let info = NSMenuItem(title: detail, action: nil, keyEquivalent: "")
             info.isEnabled = false
             menu.addItem(info)
+        }
+        if liveNeighborCount > 0 || !lastBtmInfo.isEmpty {
+            var kvrParts: [String] = []
+            if liveNeighborCount > 0 { kvrParts.append("11k neighbors: \(liveNeighborCount)") }
+            if !lastBtmInfo.isEmpty { kvrParts.append("11v BTM \(lastBtmInfo)") }
+            let kvrItem = NSMenuItem(title: kvrParts.joined(separator: " • "), action: nil, keyEquivalent: "")
+            kvrItem.isEnabled = false
+            menu.addItem(kvrItem)
         }
 
         if activeProcess?.isRunning == true {
@@ -844,6 +906,7 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         optMenu.addItem(makeToggle("Auto-Configure macOS DNS", state: Prefs.autoDns, action: #selector(toggleAutoDns)))
         optMenu.addItem(makeToggle("Hardware AES Crypto Offload", state: Prefs.hwCrypto, action: #selector(toggleHwCrypto)))
         optMenu.addItem(makeToggle("Randomize MAC Address", state: Prefs.randomMac, action: #selector(toggleRandomMac)))
+        optMenu.addItem(makeToggle("Prefer PMF (802.11w)", state: Prefs.preferPmf, action: #selector(togglePreferPmf)))
         optMenu.addItem(.separator())
         if Prefs.lastNetwork != nil {
             let clearAuto = NSMenuItem(title: "Clear Auto-Connect Network", action: #selector(actionClearAutoConnect), keyEquivalent: "")
@@ -884,6 +947,9 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         let openWs = NSMenuItem(title: "Open Wireshark / Extcap Setup", action: #selector(actionWireshark), keyEquivalent: "")
         openWs.target = self
         monMenu.addItem(openWs)
+        let openCaps = NSMenuItem(title: "Open Captures Folder (Downloads)", action: #selector(actionOpenCapturesFolder), keyEquivalent: "")
+        openCaps.target = self
+        monMenu.addItem(openCaps)
         monItem.submenu = monMenu
         menu.addItem(monItem)
 
@@ -949,8 +1015,9 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         case .connected(let ssid, let ch):
             parts.append("STA \(ssid) ch \(ch)")
             if !liveIpv4.isEmpty { parts.append(liveIpv4) }
-            if let rssi = liveRssi { parts.append("\(rssi) dBm") }
             if !liveRate.isEmpty { parts.append(liveRate) }
+            if let w = liveWidth { parts.append("\(w) MHz") }
+            if let rssi = liveRssi { parts.append("\(formatSignalDbm(rssi)) dBm") }
             if let igi = liveIgi, let fa = liveFa { parts.append("IGI 0x\(String(igi, radix: 16)) FA \(fa)") }
             if let th = liveThermal { parts.append("ΔT \(th >= 0 ? "+" : "")\(th)") }
         case .hotspot(let ssid, let ch, let width, let shared):
@@ -1070,16 +1137,78 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
             rebuildMenu()
 
         case "status":
-            if let rssi = obj["rssi_raw"] as? Int { liveRssi = rssi }
+            if let rssi = obj["rssi_raw"] as? Int { liveRssi = rssiDbmFromRaw(rssi) }
             if let rateIdx = obj["ra_rate"] as? Int {
-                let sgi = (obj["ra_sgi"] as? Int ?? 0) != 0 ? " SGI" : ""
-                liveRate = "rate \(rateIdx)\(sgi)"
+                liveRate = decodeRateLabel(code: rateIdx, sgi: (obj["ra_sgi"] as? Int ?? 0) != 0)
+            }
+            if let w = obj["width"] as? Int { liveWidth = w }
+            if let ch = obj["channel"] as? Int, ch > 0, case .connected(let ssid, let curCh) = mode, ch != curCh {
+                mode = .connected(ssid: ssid, channel: ch)
             }
             if let igi = obj["igi"] as? Int { liveIgi = igi }
             if let fa = obj["fa"] as? Int { liveFa = fa }
             if let th = obj["thermal"] as? Int { liveThermal = th }
             updateStatusIcon()
             rebuildMenu()
+
+        case "csa", "csa_switch":
+            let fromCh = (obj["from"] as? Int).map(String.init) ?? "?"
+            let toCh = (obj["to"] as? Int) ?? (obj["channel"] as? Int) ?? 0
+            let width = obj["width"] as? Int
+            if let width { liveWidth = width }
+            var widthNote = ""
+            if let width { widthNote = " (\(width) MHz)" }
+            logWindow.append("CSA channel switch: \(fromCh) -> \(toCh)\(widthNote)")
+            if toCh > 0 {
+                switch mode {
+                case .connected(let ssid, _):
+                    mode = .connected(ssid: ssid, channel: toCh)
+                case .hotspot(let ssid, _, let curW, let shared):
+                    mode = .hotspot(ssid: ssid, channel: toCh, width: width.map(String.init) ?? curW, shared: shared)
+                default: break
+                }
+            }
+            updateStatusIcon()
+            rebuildMenu()
+
+        case "ap_csa":
+            let phase = (obj["event"] as? String) ?? ""
+            let toCh = (obj["to"] as? Int) ?? (obj["channel"] as? Int) ?? 0
+            let width = obj["width"] as? Int
+            if phase == "switched" {
+                if let width { liveWidth = width }
+                if case .hotspot(let ssid, _, _, let shared) = mode, toCh > 0 {
+                    let wStr = width.map(String.init) ?? String(liveWidth ?? 20)
+                    mode = .hotspot(ssid: ssid, channel: toCh, width: wStr, shared: shared)
+                }
+                logWindow.append("AP CSA switched to channel \(toCh)\(width.map { " (\($0) MHz)" } ?? "")")
+                updateStatusIcon()
+                rebuildMenu()
+            } else {
+                let fromCh = obj["from"] as? Int ?? 0
+                logWindow.append("AP CSA announce: \(fromCh) -> \(toCh)")
+            }
+
+        case "neighbor":
+            liveNeighborCount += 1
+            if let count = obj["count"] as? Int { liveNeighborCount = max(liveNeighborCount, count) }
+            let bssid = (obj["bssid"] as? String) ?? "unknown"
+            if let ch = obj["channel"] as? Int {
+                logWindow.append("11k neighbor report: \(bssid) ch \(ch) (total \(liveNeighborCount))")
+            } else {
+                logWindow.append("11k neighbor report: \(bssid) (total \(liveNeighborCount))")
+            }
+
+        case "btm_request":
+            let modeBits = (obj["mode"] as? Int) ?? 0
+            let candCount: Int
+            if let list = obj["candidates"] as? [Any] {
+                candCount = list.count
+            } else {
+                candCount = (obj["candidates"] as? Int) ?? (obj["count"] as? Int) ?? 0
+            }
+            lastBtmInfo = "mode=\(modeBits) candidates=\(candCount)"
+            logWindow.append("11v BTM request: mode=\(modeBits) candidates=\(candCount)")
 
         case "ap_ready":
             let ssid = (obj["ssid"] as? String) ?? ""
@@ -1222,8 +1351,10 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
 
         var args = ["connect", firmwarePath, ssid, String(channel)]
         if let bssid, !bssid.isEmpty { args.append(contentsOf: ["--bssid", bssid]) }
+        let isWpa3Only = !isOpen && security.contains("WPA3") && !security.contains("WPA2")
         if isOpen { args.append("--open") }
-        else if security.contains("WPA3") && !security.contains("WPA2") { args.append("--wpa3") }
+        else if isWpa3Only { args.append("--wpa3") }
+        args.append(contentsOf: staPmfArgs(preferRequired: Prefs.preferPmf, isOpen: isOpen, isWpa3: isWpa3Only))
         if Prefs.defaultRoute { args.append("--default-route") }
         if Prefs.autoDns { args.append(contentsOf: ["--dns", "auto"]) }
         if Prefs.hwCrypto { args.append("--hw-crypto") }
@@ -1257,7 +1388,7 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         alert.addButton(withTitle: "Start Hotspot")
         alert.addButton(withTitle: "Cancel")
 
-        let stack = NSStackView(frame: NSRect(x: 0, y: 0, width: 300, height: 145))
+        let stack = NSStackView(frame: NSRect(x: 0, y: 0, width: 300, height: 176))
         stack.orientation = .vertical
         stack.spacing = 6
 
@@ -1268,6 +1399,8 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         widthPopup.addItems(withTitles: ["80", "40", "20"])
         let secPopup = NSPopUpButton()
         secPopup.addItems(withTitles: ["WPA2/WPA3", "WPA2", "WPA3", "Open"])
+        let pmfPopup = NSPopUpButton()
+        pmfPopup.addItems(withTitles: ["Off", "Optional", "Required"])
         let pwField = NSSecureTextField(string: "")
         pwField.placeholderString = "Passphrase (8-63 chars; blank for Open)"
 
@@ -1275,6 +1408,7 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         stack.addArrangedSubview(chPopup)
         stack.addArrangedSubview(widthPopup)
         stack.addArrangedSubview(secPopup)
+        stack.addArrangedSubview(pmfPopup)
         stack.addArrangedSubview(pwField)
         alert.accessoryView = stack
 
@@ -1288,6 +1422,9 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         if ch <= 14 && width == "80" { width = "40" }
         let sec = secPopup.titleOfSelectedItem ?? "WPA2"
         let isOpen = sec == "Open"
+        let isWpa3Only = !isOpen && sec == "WPA3"
+        let pmfSelection = (pmfPopup.titleOfSelectedItem ?? "Off").lowercased()
+        let pmfFlags = apPmfArgs(selection: pmfSelection, isOpen: isOpen, isWpa3: isWpa3Only)
         let pw = pwField.stringValue
         if !isOpen && pw.count < 8 {
             showAlert(title: "Invalid passphrase", message: "Hotspot passphrase must be 8 to 63 characters (or choose Open).")
@@ -1303,8 +1440,9 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
             case .success(let controlFd):
                 var args = ["ap-share-test", firmwarePath, ssid, chStr, String(controlFd), "--ap-width", width]
                 if isOpen { args.append("--open") }
-                else if sec == "WPA3" { args.append("--wpa3") }
+                else if isWpa3Only { args.append("--wpa3") }
                 else if sec == "WPA2/WPA3" { args.append("--wpa2-wpa3") }
+                args.append(contentsOf: pmfFlags)
                 if Prefs.hwCrypto { args.append("--hw-crypto") }
                 launchDriver(
                     args: args,
@@ -1317,8 +1455,9 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         } else {
             var args = ["ap-local", firmwarePath, ssid, chStr, "0", "--ap-width", width]
             if isOpen { args.append("--open") }
-            else if sec == "WPA3" { args.append("--wpa3") }
+            else if isWpa3Only { args.append("--wpa3") }
             else if sec == "WPA2/WPA3" { args.append("--wpa2-wpa3") }
+            args.append(contentsOf: pmfFlags)
             if Prefs.hwCrypto { args.append("--hw-crypto") }
             launchDriver(
                 args: args,
@@ -1465,6 +1604,11 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc private func actionOpenCapturesFolder() {
+        let downloads = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads")
+        NSWorkspace.shared.open(downloads)
+    }
+
     @objc private func actionPowerOff() {
         launchDriver(args: ["power-off"], newMode: .idle, useJson: false)
     }
@@ -1485,6 +1629,7 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
     @objc private func toggleAutoDns() { Prefs.autoDns.toggle(); rebuildMenu() }
     @objc private func toggleHwCrypto() { Prefs.hwCrypto.toggle(); rebuildMenu() }
     @objc private func toggleRandomMac() { Prefs.randomMac.toggle(); rebuildMenu() }
+    @objc private func togglePreferPmf() { Prefs.preferPmf.toggle(); rebuildMenu() }
 
     private func showAlert(title: String, message: String) {
         let alert = NSAlert()
