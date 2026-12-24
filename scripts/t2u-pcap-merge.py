@@ -79,6 +79,9 @@ def parse_global_header(raw, path):
 
 
 def convert_frac(frac, in_ns, out_ns):
+    limit = 1_000_000_000 if in_ns else 1_000_000
+    if frac < 0 or frac >= limit:
+        raise MergeError("timestamp fraction %d out of range [0, %d)" % (frac, limit))
     if in_ns == out_ns:
         return frac
     if in_ns and not out_ns:
@@ -118,6 +121,13 @@ def iter_records(fh, info, out_ns, file_idx, stats):
         if len(payload) < incl_len:
             stats["truncated_tail"] += 1
             break
+        frac_limit = 1_000_000_000 if in_ns else 1_000_000
+        if ts_frac >= frac_limit:
+            ts_sec += ts_frac // frac_limit
+            ts_frac %= frac_limit
+            if ts_sec > 0xFFFFFFFF:
+                stats["truncated_tail"] += 1
+                break
         frac_out = convert_frac(ts_frac, in_ns, out_ns)
         cur_ts = (ts_sec, frac_out)
         if prev_ts is not None and cur_ts < prev_ts:
@@ -136,35 +146,60 @@ def iter_records(fh, info, out_ns, file_idx, stats):
         yield item
 
 
-def check_inputs(inputs):
-    """Validate all input headers without writing any output."""
-    for path in inputs:
-        try:
-            with open(path, "rb") as fh:
-                raw = fh.read(GLOBAL_HEADER_LEN)
-        except OSError as exc:
-            raise MergeError("cannot open %s: %s" % (path, exc.strerror or exc))
-        parse_global_header(raw, path)
-
-
-def merge(inputs, out_fh, out_ns):
-    """Merge input paths into out_fh. Returns the stats dict."""
-    handles = []
-    infos = []
+def open_inputs(inputs):
+    """Open and validate every input header once. Returns [(fh, info, should_close)]."""
+    opened = []
+    seen_stdin = False
     try:
-        # Validate every input before writing a single byte of output.
         for path in inputs:
-            try:
-                fh = open(path, "rb")
-            except OSError as exc:
-                raise MergeError("cannot open %s: %s" % (path, exc.strerror or exc))
-            handles.append(fh)
+            if path == "-":
+                if seen_stdin:
+                    raise MergeError("stdin '-' may only be specified once")
+                seen_stdin = True
+                fh = sys.stdin.buffer
+                should_close = False
+            else:
+                try:
+                    fh = open(path, "rb")
+                except OSError as exc:
+                    raise MergeError("cannot open %s: %s" % (path, exc.strerror or exc))
+                should_close = True
             try:
                 raw = fh.read(GLOBAL_HEADER_LEN)
             except OSError as exc:
+                if should_close:
+                    fh.close()
                 raise MergeError("cannot read %s: %s" % (path, exc.strerror or exc))
-            infos.append(parse_global_header(raw, path))
+            if should_close:
+                opened.append((fh, None, True))
+                info = parse_global_header(raw, path)
+                opened[-1] = (fh, info, True)
+            else:
+                info = parse_global_header(raw, "<stdin>")
+                opened.append((fh, info, False))
+    except Exception:
+        close_opened(opened)
+        raise
+    return opened
 
+
+def close_opened(opened):
+    for fh, _info, should_close in opened:
+        if should_close:
+            try:
+                fh.close()
+            except OSError:
+                pass
+
+
+def merge(inputs, out_fh, out_ns, opened=None):
+    """Merge input paths (or pre-opened handles) into out_fh. Returns the stats dict."""
+    owns_handles = opened is None
+    if owns_handles:
+        opened = open_inputs(inputs)
+    try:
+        handles = [item[0] for item in opened]
+        infos = [item[1] for item in opened]
         snaplen = max([inf["snaplen"] for inf in infos] + [0]) or 65535
         stats_inputs = []
         for path, info in zip(inputs, infos):
@@ -199,11 +234,8 @@ def merge(inputs, out_fh, out_ns):
             merged += 1
         out_fh.flush()
     finally:
-        for fh in handles:
-            try:
-                fh.close()
-            except OSError:
-                pass
+        if owns_handles:
+            close_opened(opened)
 
     return {
         "tool": "t2u-pcap-merge",
@@ -248,22 +280,32 @@ def build_parser():
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
+    opened = []
     out_fh = None
     close_out = False
     try:
-        # Reject bad inputs before creating/truncating an output file.
-        check_inputs(args.inputs)
+        # Open and validate every input once before creating/truncating output.
+        opened = open_inputs(args.inputs)
         if args.output == "-":
             out_fh = sys.stdout.buffer
         else:
             try:
-                out_fh = open(args.output, "wb")
+                fd = os.open(
+                    args.output,
+                    os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW,
+                    0o644,
+                )
             except OSError as exc:
                 raise MergeError(
                     "cannot open output %s: %s" % (args.output, exc.strerror or exc)
                 )
+            try:
+                out_fh = os.fdopen(fd, "wb")
+            except Exception:
+                os.close(fd)
+                raise
             close_out = True
-        stats = merge(args.inputs, out_fh, args.nano)
+        stats = merge(args.inputs, out_fh, args.nano, opened=opened)
         if close_out:
             out_fh.close()
             close_out = False
@@ -290,6 +332,7 @@ def main(argv=None):
         sys.stderr.write("t2u-pcap-merge: error: %s\n" % exc)
         return 2
     finally:
+        close_opened(opened)
         if close_out and out_fh is not None:
             try:
                 out_fh.close()

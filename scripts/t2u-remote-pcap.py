@@ -18,7 +18,9 @@ Kismet / Wireshark usage notes: see --kismet-notes or the KISMET_NOTES text.
 """
 
 import argparse
+import ipaddress
 import json
+import os
 import shlex
 import socket
 import struct
@@ -105,6 +107,10 @@ def parse_hostport(text, default_host=DEFAULT_HOST):
         host = text[1:end]
         port_text = text[end + 2:]
     elif ":" in text:
+        if text.count(":") > 1:
+            raise RemotePcapError(
+                "invalid address %r (bracket IPv6 addresses as [HOST]:PORT)" % text
+            )
         host, port_text = text.rsplit(":", 1)
         host = host or default_host
     else:
@@ -332,6 +338,15 @@ def serve_replay_connection(conn, replay, args):
             loop_base += (span / speed) if span > 0 else 0.01
 
 
+def is_loopback_host(host):
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.split("%", 1)[0]).is_loopback
+    except ValueError:
+        return False
+
+
 def bind_listener(host, port):
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
     srv = socket.socket(family, socket.SOCK_STREAM)
@@ -344,6 +359,12 @@ def bind_listener(host, port):
             "cannot bind %s:%d: %s" % (host, port, exc.strerror or exc)
         )
     srv.listen(8)
+    bound = srv.getsockname()
+    if not is_loopback_host(bound[0]):
+        log(
+            "warning: binding non-loopback address %s:%d without auth or encryption"
+            % (bound[0], bound[1])
+        )
     return srv
 
 
@@ -361,6 +382,7 @@ def run_listen_replay(args, host, port):
                 conn, _addr = srv.accept()
             except InterruptedError:
                 continue
+            conn.settimeout(5.0)
             served += 1
             try:
                 serve_replay_connection(conn, replay, args)
@@ -502,7 +524,10 @@ def open_live_source(args):
             )
         return fh.read, fh.close, "fifo:" + args.fifo
 
-    argv = shlex.split(args.cmd)
+    try:
+        argv = shlex.split(args.cmd)
+    except ValueError as exc:
+        raise RemotePcapError("invalid --cmd quoting: %s" % exc)
     if not argv:
         raise RemotePcapError("--cmd is empty")
     try:
@@ -539,6 +564,7 @@ def run_listen_live(args, host, port):
     hub = LiveHub(args.ring)
     reader_stats = {"records": 0, "truncated_tail": 0}
     cleanup = lambda: None
+    reader = None
     served = 0
     source_desc = "unknown"
     try:
@@ -580,9 +606,20 @@ def run_listen_live(args, host, port):
                 if closed and served > 0 and act == 0:
                     break
                 continue
-            served += 1
             with lock:
+                if active[0] >= args.max_active_clients:
+                    log(
+                        "max active clients (%d) reached; rejecting connection"
+                        % args.max_active_clients
+                    )
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                    continue
                 active[0] += 1
+            conn.settimeout(5.0)
+            served += 1
             threading.Thread(target=handle, args=(conn,), daemon=True).start()
         # Give handlers that are draining a closed source a moment to finish.
         deadline = time.monotonic() + 2.0
@@ -596,6 +633,8 @@ def run_listen_live(args, host, port):
     finally:
         srv.close()
         cleanup()
+        if reader is not None:
+            reader.join(timeout=2.0)
     stats = {
         "tool": "t2u-remote-pcap",
         "mode": "listen",
@@ -612,6 +651,34 @@ def run_listen_live(args, host, port):
 # ---------------------------------------------------------------------------
 # Connect (client)
 # ---------------------------------------------------------------------------
+
+def _write_output(out_fh, data):
+    try:
+        out_fh.write(data)
+        out_fh.flush()
+    except BrokenPipeError:
+        raise
+    except OSError as exc:
+        raise RemotePcapError("output write failed: %s" % (exc.strerror or exc))
+
+
+def _open_client_output(out_path):
+    if out_path in (None, "-"):
+        return sys.stdout.buffer, False
+    try:
+        fd = os.open(
+            out_path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW, 0o644
+        )
+    except OSError as exc:
+        raise RemotePcapError(
+            "cannot open output %s: %s" % (out_path, exc.strerror or exc)
+        )
+    try:
+        return os.fdopen(fd, "wb"), True
+    except Exception:
+        os.close(fd)
+        raise
+
 
 def stream_client_records(stream, info, out_fh, out_info, stats, convert):
     endian = info["endian"]
@@ -637,8 +704,7 @@ def stream_client_records(stream, info, out_fh, out_info, stats, convert):
             raw = out_head + payload
         else:
             raw = head + payload
-        out_fh.write(raw)
-        out_fh.flush()
+        _write_output(out_fh, raw)
         stats["records"] += 1
         stats["bytes_written"] += len(raw)
 
@@ -646,17 +712,8 @@ def stream_client_records(stream, info, out_fh, out_info, stats, convert):
 def run_connect(args):
     host, port = parse_hostport(args.connect)
     out_path = args.write
-    if out_path in (None, "-"):
-        out_fh = sys.stdout.buffer
-        close_out = False
-    else:
-        try:
-            out_fh = open(out_path, "wb")
-        except OSError as exc:
-            raise RemotePcapError(
-                "cannot open output %s: %s" % (out_path, exc.strerror or exc)
-            )
-        close_out = True
+    out_fh = None
+    close_out = False
 
     reconnect = bool(args.reconnect)
     remaining = None if args.reconnect_attempts == 0 else args.reconnect_attempts
@@ -682,80 +739,52 @@ def run_connect(args):
 
     def backoff_sleep():
         nonlocal fail_streak
-        wait = min(max_delay, delay * (2 ** min(fail_streak, 10)))
+        wait = max(0.01, min(max_delay, delay * (2 ** min(fail_streak, 10))))
         fail_streak += 1
-        if wait > 0:
-            time.sleep(wait)
+        time.sleep(wait)
 
-    try:
-        while True:
-            sock = None
-            # ---- obtain a connection ----
-            while True:
-                if sessions > 0:
-                    if not reconnect:
-                        break
-                    if remaining is not None:
-                        if remaining <= 0:
-                            break
-                        remaining -= 1
-                    backoff_sleep()
-                try:
-                    sock = socket.create_connection((host, port), timeout=args.connect_timeout)
-                    break
-                except OSError as exc:
-                    if not reconnect:
-                        if sessions == 0:
-                            raise RemotePcapError(
-                                "cannot connect to %s:%d: %s" % (host, port, exc)
-                            )
-                        break
-                    if sessions == 0:
-                        # Initial connect under --reconnect: bounded retry loop.
-                        if remaining is not None:
-                            if remaining <= 0:
-                                raise RemotePcapError(
-                                    "cannot connect to %s:%d (reconnect attempts "
-                                    "exhausted): %s" % (host, port, exc)
-                                )
-                            remaining -= 1
-                        stats["reconnect_failures"] += 1
-                        backoff_sleep()
-                        continue
-                    stats["reconnect_failures"] += 1
-                    # Reconnect attempt was already charged; loop and check budget.
-                    continue
-            if sock is None:
+    def wait_for_retry(err_msg=None):
+        nonlocal remaining
+        if not reconnect:
+            if err_msg is not None and sessions == 0:
+                raise RemotePcapError(err_msg)
+            stats["exit_reason"] = "server_dropped"
+            return False
+        if err_msg is not None:
+            stats["reconnect_failures"] += 1
+        if remaining is not None:
+            if remaining <= 0:
+                if err_msg is not None and sessions == 0:
+                    raise RemotePcapError(
+                        "%s (reconnect attempts exhausted)" % err_msg
+                    )
                 stats["exit_reason"] = (
                     "server_dropped" if sessions else "reconnect_attempts_exhausted"
                 )
-                break
+                return False
+            remaining -= 1
+        backoff_sleep()
+        return True
 
-            # ---- read global header, handling a closed peer ----
+    try:
+        while True:
+            try:
+                sock = socket.create_connection((host, port), timeout=args.connect_timeout)
+            except OSError as exc:
+                if not wait_for_retry("cannot connect to %s:%d: %s" % (host, port, exc)):
+                    break
+                continue
+
             stream = ByteStream(sock.recv)
             try:
                 raw_hdr, info, dropped = read_global_header(stream)
-            except NoHeaderError as exc:
+            except NoHeaderError:
                 try:
                     sock.close()
                 except OSError:
                     pass
-                if sessions == 0:
-                    if not reconnect:
-                        raise RemotePcapError(
-                            "server closed before sending a pcap global header"
-                        )
-                    if remaining is not None:
-                        if remaining <= 0:
-                            raise RemotePcapError(
-                                "server closed before sending a pcap global header "
-                                "(reconnect attempts exhausted)"
-                            )
-                        remaining -= 1
-                    stats["reconnect_failures"] += 1
-                    backoff_sleep()
-                    continue
-                stats["reconnect_failures"] += 1
+                if not wait_for_retry("server closed before sending a pcap global header"):
+                    break
                 continue
             except RemotePcapError:
                 try:
@@ -773,9 +802,23 @@ def run_connect(args):
             fail_streak = 0
 
             if out_info is None:
+                try:
+                    out_fh, close_out = _open_client_output(out_path)
+                except RemotePcapError:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                    raise
                 out_info = info
-                out_fh.write(raw_hdr)
-                out_fh.flush()
+                try:
+                    _write_output(out_fh, raw_hdr)
+                except (BrokenPipeError, RemotePcapError):
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                    raise
                 stats["bytes_written"] += len(raw_hdr)
                 convert = False
             else:
@@ -785,35 +828,33 @@ def run_connect(args):
                 )
 
             try:
+                # ByteStream.fill() already converts socket read errors to EOF;
+                # BrokenPipeError / RemotePcapError here are output write errors.
                 stream_client_records(stream, info, out_fh, out_info, stats, convert)
-            except (BrokenPipeError, OSError):
-                # Output sink failed (e.g. stdout closed) or socket reset:
-                # finish the current session as if the peer dropped.
-                pass
-            try:
-                sock.close()
-            except OSError:
-                pass
+            finally:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
 
-            if not reconnect:
-                stats["exit_reason"] = "server_dropped"
+            if not wait_for_retry():
                 break
-            # Loop to reconnect; budget/backoff handled at top of loop.
 
         if stats["truncated_tail"]:
             stats["exit_reason"] = "truncated_tail"
     except BrokenPipeError:
         stats["exit_reason"] = "output_closed"
     finally:
-        try:
-            out_fh.flush()
-        except (OSError, ValueError):
-            pass
-        if close_out:
+        if out_fh is not None:
             try:
-                out_fh.close()
-            except OSError:
+                out_fh.flush()
+            except (OSError, ValueError):
                 pass
+            if close_out:
+                try:
+                    out_fh.close()
+                except OSError:
+                    pass
     stats["exit_reason"] = stats.get("exit_reason", "completed")
     sys.stderr.write(json.dumps(stats, sort_keys=True) + "\n")
     sys.stderr.flush()
@@ -852,6 +893,8 @@ def build_parser():
                    help="(listen --replay) 0 = as fast as possible (default), 1 = real time")
     p.add_argument("--max-clients", type=int, default=0, metavar="N",
                    help="(listen) stop after serving N client connections (0 = unlimited)")
+    p.add_argument("--max-active-clients", type=int, default=16, metavar="N",
+                   help="(listen --fifo/--cmd) max concurrent clients (default 16)")
     p.add_argument("--ring", type=int, default=4096, metavar="N",
                    help="(listen --fifo/--cmd) packets kept in the ring for new clients")
     p.add_argument("--chunk-size", type=int, default=0, metavar="N",
@@ -887,6 +930,8 @@ def main(argv=None):
         parser.error("--speed must be >= 0")
     if args.max_clients < 0:
         parser.error("--max-clients must be >= 0")
+    if args.max_active_clients < 1:
+        parser.error("--max-active-clients must be >= 1")
     if args.ring < 1:
         parser.error("--ring must be >= 1")
     if args.chunk_size < 0 or args.chunk_delay < 0:

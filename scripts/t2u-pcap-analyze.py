@@ -11,6 +11,7 @@ import csv
 from collections import defaultdict
 import io
 import json
+import os
 import struct
 import sys
 import zlib
@@ -314,7 +315,10 @@ class Analyzer:
                     self.bssid_freq_beacons[bmac][freq] += 1
             elif subtype in (10, 12):  # Disassoc (10) / Deauth (12)
                 src, dst = sa, da
-                reason = struct.unpack_from("<H", frame, 24)[0] if len(frame) >= 26 else None
+                reason = (
+                    None if (frame[1] & 0x40) or len(frame) < 26
+                    else struct.unpack_from("<H", frame, 24)[0]
+                )
                 self.deauth_events[(src, dst)].append((ts, reason, subtype))
                 if subtype == 12:
                     self.deauth_frames += 1
@@ -326,7 +330,12 @@ class Analyzer:
             return
 
         ds = frame[1] & 3
-        hdr_len = 24 + (6 if ds == 3 else 0) + (2 if (frame[0] & 0x80) else 0)
+        hdr_len = (
+            24
+            + (6 if ds == 3 else 0)
+            + (2 if (frame[0] & 0x80) else 0)
+            + (4 if (frame[0] & 0x80) and (frame[1] & 0x80) else 0)
+        )
         da, sa = frame[4:10], frame[10:16]
         if ds == 1:  # ToDS: client -> AP
             if is_unicast(sa):
@@ -352,7 +361,7 @@ class Analyzer:
         if len(frame) < off + 7:
             return
         eapol_type = frame[off + 1]
-        if eapol_type != 2:
+        if eapol_type != 3:  # IEEE802_1X_TYPE_EAPOL_KEY = 3
             return
         descriptor_type = frame[off + 4]
         key_info = struct.unpack_from(">H", frame, off + 5)[0]
@@ -564,14 +573,25 @@ def analyze_stream(stream, opts, pcap_name="-"):
     return az.finalize()
 
 
+def _csv_cell(val):
+    s = str(val)
+    return "'" + s if s[:1] in ("=", "+", "-", "@", "\t", "\r") else s
+
+
 def write_csv_devices(path, clients):
     fields = ["mac", "probes", "ssids", "first_ts", "last_ts", "rssi_min", "rssi_avg", "rssi_max"]
-    with open(path, "w", newline="", encoding="utf-8") as f:
+    fd = os.open(path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW, 0o644)
+    try:
+        f = os.fdopen(fd, "w", newline="", encoding="utf-8")
+    except Exception:
+        os.close(fd)
+        raise
+    with f:
         w = csv.writer(f)
         w.writerow(fields)
         for c in clients:
             w.writerow([
-                c["mac"], c["probes"], ";".join(c["ssids"]),
+                _csv_cell(c["mac"]), c["probes"], _csv_cell(";".join(c["ssids"])),
                 f"{c['first_ts']:.6f}" if c["first_ts"] is not None else "",
                 f"{c['last_ts']:.6f}" if c["last_ts"] is not None else "",
                 "" if c["rssi_min"] is None else c["rssi_min"],

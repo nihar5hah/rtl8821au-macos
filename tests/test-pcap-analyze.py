@@ -86,13 +86,14 @@ def mgmt_beacon(bssid, ssid, dst=None, bssid_da=None):
             + bytes([0, len(ssid)]) + ssid)
 
 
-def mgmt_deauth(src, dst, reason=7, subtype=12):
-    return bytes([(subtype << 4), 0x00]) + b"\x00\x00" + dst + src + src + b"\x00\x00" + struct.pack("<H", reason)
+def mgmt_deauth(src, dst, reason=7, subtype=12, protected=False):
+    fc1 = 0x40 if protected else 0x00
+    return bytes([(subtype << 4), fc1]) + b"\x00\x00" + dst + src + src + b"\x00\x00" + struct.pack("<H", reason)
 
 
-def data_hdr(to_ds, from_ds, addr1, addr2, addr3, qos=False, protected=False):
+def data_hdr(to_ds, from_ds, addr1, addr2, addr3, qos=False, htc=False, protected=False):
     fc0 = 0x08 | (0x80 if qos else 0)
-    fc1 = (0x01 if to_ds else 0) | (0x02 if from_ds else 0) | (0x40 if protected else 0)
+    fc1 = (0x01 if to_ds else 0) | (0x02 if from_ds else 0) | (0x40 if protected else 0) | (0x80 if htc else 0)
     if to_ds and from_ds:
         addr4 = b"\xde\xad\xbe\xef\x00\x01"
         h = bytes([fc0, fc1]) + b"\x00\x00" + addr1 + addr2 + addr3 + b"\x00\x00" + addr4
@@ -100,16 +101,18 @@ def data_hdr(to_ds, from_ds, addr1, addr2, addr3, qos=False, protected=False):
         h = bytes([fc0, fc1]) + b"\x00\x00" + addr1 + addr2 + addr3 + b"\x00\x00"
     if qos:
         h += b"\x00\x00"
+        if htc:
+            h += b"\x00\x00\x00\x00"
     return h
 
 
-def eapol_frame(to_ds, from_ds, ap, sta, key_info, descriptor=2, seq=0):
+def eapol_frame(to_ds, from_ds, ap, sta, key_info, descriptor=2, seq=0, eapol_type=3, qos=False, htc=False):
     da = ap if to_ds else sta
     sa = sta if to_ds else ap
     addr3 = sta if to_ds else ap
-    hdr = data_hdr(to_ds, from_ds, da, sa, addr3)
+    hdr = data_hdr(to_ds, from_ds, da, sa, addr3, qos=qos, htc=htc)
     key_info_be = struct.pack(">H", key_info)
-    eapol = (b"\x02\x02" + struct.pack(">H", 95) + bytes([descriptor])
+    eapol = (bytes([0x02, eapol_type]) + struct.pack(">H", 95) + bytes([descriptor])
              + key_info_be + b"\x10" + b"\x00" * 8 + struct.pack(">Q", seq)
              + b"\x00" * 32 + b"\x00\x00" + b"\x00" * 16)
     return hdr + b"\xaa\xaa\x03\x00\x00\x00\x88\x8e" + eapol
@@ -281,6 +284,25 @@ def test_inventory_and_rssi():
         r_std = run_cli(["--json", "-"], stdin_data=p.read_bytes())
         assert r_std.returncode == 0 and json.loads(r_std.stdout)["client_count"] == 3
 
+        # CSV formula neutralization and symlink refusal (O_NOFOLLOW)
+        p_csv = Path(td) / "formula.pcap"
+        p_csv.write_bytes(
+            GLOBAL_LE_US + rec(make_rt(present, flags=0x10, freq=2412, rssi=-70)
+                               + with_fcs(mgmt_probe(m1, b"=CMD|' /C calc'!A0")), ts=100, frac=0)
+        )
+        formula_csv = Path(td) / "formula.csv"
+        assert run_cli(["--csv-devices", str(formula_csv), "--json", str(p_csv)]).returncode == 0
+        with formula_csv.open() as f:
+            row = next(csv.DictReader(f))
+        assert row["ssids"] == "'=CMD|' /C calc'!A0" and row["rssi_min"] == "-70", row
+
+        target = Path(td) / "real.csv"
+        target.write_text("keep")
+        sym = Path(td) / "sym.csv"
+        os.symlink(target, sym)
+        assert run_cli(["--csv-devices", str(sym), "--json", str(p_csv)]).returncode == 2
+        assert target.read_text() == "keep"
+
 
 def test_deauth_bursts():
     ap = bytes.fromhex("0011223344aa")
@@ -312,6 +334,14 @@ def test_deauth_bursts():
         p.write_bytes(pcap)
         s = run_json(p, ["--deauth-threshold", "2"])
         assert len(s["anomalies"]["deauth_bursts"]) == 1
+
+    # Protected deauth must not decode CCMP IV bytes 24..25 as reason codes
+    pkt_prot = rt + with_fcs(mgmt_deauth(ap, sta, reason=0x1234, protected=True))
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "d_prot.pcap"
+        p.write_bytes(GLOBAL_LE_US + b"".join(rec(pkt_prot, ts=100, frac=i * 1000) for i in range(3)))
+        bursts = run_json(p, ["--deauth-threshold", "2"])["anomalies"]["deauth_bursts"]
+        assert len(bursts) == 1 and bursts[0]["reason_codes"] == [], bursts
 
 
 def test_beacon_anomalies_and_bad_fcs():
@@ -376,15 +406,14 @@ def test_eapol_sessions():
         eapol_frame(1, 0, ap_a, sta_a, K_TYPE | K_MIC),                        # M2 (Secure=0)
         eapol_frame(0, 1, ap_a, sta_a, K_TYPE | K_ACK | K_MIC | K_INSTALL),    # M3
         eapol_frame(1, 0, ap_a, sta_a, K_TYPE | K_MIC | K_SECURE),             # M4
-        ]
-    frames = [
-        eapol_frame(0, 1, ap_a, sta_a, K_TYPE | K_ACK),
-        eapol_frame(1, 0, ap_a, sta_a, K_TYPE | K_MIC),
-        eapol_frame(0, 1, ap_a, sta_a, K_TYPE | K_ACK | K_MIC | K_INSTALL),
-        eapol_frame(1, 0, ap_a, sta_a, K_TYPE | K_MIC | K_SECURE),
+        # Session B partial 2-way + group key
         eapol_frame(0, 1, ap_b, sta_b, K_TYPE | K_ACK),
         eapol_frame(1, 0, ap_b, sta_b, K_TYPE | K_MIC),
         eapol_frame(0, 1, ap_b, sta_b, K_ACK | K_MIC),  # group key
+        # EAPOL-Logoff (type 2) must NOT be counted as EAPOL-Key (type 3)
+        eapol_frame(0, 1, ap_b, sta_b, K_TYPE | K_ACK | K_MIC | K_INSTALL, eapol_type=2),
+        # QoS + HT Control (4 extra header bytes) carrying a valid M1 for session C
+        eapol_frame(0, 1, ap_b, bytes.fromhex("02000000c0c3"), K_TYPE | K_ACK, qos=True, htc=True),
     ]
 
     present = (1 << 1) | (1 << 3)
@@ -402,10 +431,10 @@ def test_eapol_sessions():
         s = run_json(p)
         e = s["eapol"]
         assert e["complete_4way"] == 1, e
-        assert e["partial_4way"] == 1 and e["two_way_pair"] == 2, e  # session A also contains M1&M2
+        assert e["partial_4way"] == 2 and e["two_way_pair"] == 2, e  # session A also contains M1&M2; session C has M1 only
         assert e["group_key_frames"] == 1, e
         assert e["encrypted_data"] == 1, e
-        assert e["m1"] == 2 and e["m2"] == 2 and e["m3"] == 1 and e["m4"] == 1, e
+        assert e["m1"] == 3 and e["m2"] == 2 and e["m3"] == 1 and e["m4"] == 1, e
         assert s["complete_4way"] == 1 and s["group_key_frames"] == 1
 
 
@@ -451,10 +480,7 @@ def test_truncated_linktype_empty_and_bigendian():
             (b"\x4d\x3c\xb2\xa1", "<", 1e-9),
         ]:
             gh = magic_bytes + struct.pack(endian + "HHIIII", 2, 4, 0, 0, 65535, 127)
-            ph = struct.pack(endian + "IIII", 12, int(250000000 if frac_scale == 1e-9 else 250000), len(good_pkt), len(good_pkt))
-            # Note: ns frac for 0.25s is 250,000,000
-            if frac_scale == 1e-9:
-                ph = struct.pack(endian + "IIII", 12, 250000000, len(good_pkt), len(good_pkt))
+            ph = struct.pack(endian + "IIII", 12, 250000000 if frac_scale == 1e-9 else 250000, len(good_pkt), len(good_pkt))
             pn = td / f"magic_{magic_bytes.hex()}.pcap"
             pn.write_bytes(gh + ph + good_pkt)
             sn = run_json(pn)
