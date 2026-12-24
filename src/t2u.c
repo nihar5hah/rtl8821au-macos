@@ -1230,8 +1230,10 @@ static unsigned vhtRates(const struct Beacon *ap) {
 
 static bool vhtTarget(const struct Beacon *ap) {
   unsigned center, side;
+  // Only the 1SS basic VHT-MCS field matters to this station: value 3 means no basic 1SS rate.
+  // Real APs send 0x0000/0x0002 or 0xfffc/0xfffe; requiring all upper NSS fields to be 3 drops VHT80.
   if (!ap->ht40 || !ap->hasVhtOperation || !vhtRates(ap) || !capturePlan(ap->channel, 80, &center, &side) ||
-      (WPA_GET_LE16(ap->vhtOperation + 3) | 3) != 0xffff) return false; // No basic multi-stream rates.
+      (ap->vhtOperation[3] & 3) == 3) return false;
   // Width 1 with a second center is 160 MHz; the first center is still our 80 MHz block.
   return !ap->vht80 || (ap->vhtOperation[0] == 1 && ap->vhtOperation[1] == center);
 }
@@ -1242,20 +1244,28 @@ static int htSecondaryDir(const struct Beacon *ap) {
   return sec == 1 ? 1 : sec == 3 ? -1 : 0;
 }
 
+// Short GI support at the negotiated width, as rtw88: VHT SGI80, HT SGI40 or HT SGI20.
+static bool sgiSupported(const struct Beacon *ap) {
+  return ap->vht80 ? (ap->vhtCapabilities & 0x20) != 0 :
+         ap->ht40 ? (ap->htCapabilities & 0x40) != 0 : (ap->htCapabilities & 0x20) != 0;
+}
+
 static bool htTarget(const struct Beacon *ap, bool shortGi) {
   unsigned center, side;
   int secDir = htSecondaryDir(ap);
-  if (ap->ht40 && (shortGi || !managedChannel(ap->channel) || !(ap->htCapabilities & 2) ||
+  if (ap->ht40 && (!managedChannel(ap->channel) || !(ap->htCapabilities & 2) ||
       !secDir || !capturePlanEx(ap->channel, 40, secDir, &center, &side) ||
       (ap->htOperation[1] & 7) != (side == 2 ? 5 : 7))) return false;
   if (ap->vht ? !vhtTarget(ap) : ap->vht80) return false;
-  if ((shortGi && !(ap->htCapabilities & 0x20)) ||
+  if ((shortGi && !sgiSupported(ap)) ||
       !ap->hasHt || !ap->hasHtOperation || !ap->hasWmm || ap->htMcs[0] != 255 ||
       ap->htOperation[0] != ap->channel || (ap->htOperation[1] & 3) == 2 ||
-      WPA_GET_LE16(ap->htOperation + 4)) return false;
+      // STBC beacon (0x0100) and L-SIG TXOP protection (0x0200) need nothing from us;
+      // dual beacon/CTS (0x00c0) and PCO (0x0c00) still refuse wide operation.
+      (WPA_GET_LE16(ap->htOperation + 4) & ~0x0300u)) return false;
   // Any protection mode is accepted, at join and live: ccmpEncrypt then sends RTS first.
-  // First profile supports basic MCS0..7 only; no PCO/dual-beacon operation.
-  for (unsigned i = 7; i < sizeof(ap->htOperation); i++)
+  // Basic HT-MCS bits 0..76 (bytes 6..15) may name basic rates above 1SS; only reserved bytes must be zero.
+  for (unsigned i = 16; i < sizeof(ap->htOperation); i++)
     if (ap->htOperation[i]) return false;
   return true;
 }
@@ -1492,8 +1502,8 @@ static unsigned *autoFailures(const uint8_t bssid[6]) {
   return &autoFailed[i].count;
 }
 
-// Sets the widest mode worth trying and ranks this AP; INT_MIN is unusable. The first failure
-// leaves 20 MHz, the second legacy rates, the third skips the AP. htFirmware=false means legacy.
+// Sets the widest mode worth trying and ranks this AP; INT_MIN is unusable. Each failure drops
+// one step: widest -> 40 MHz -> HT20 firmware -> legacy -> skip. htFirmware=false means legacy.
 // Weights are from fw-bench on six APs (2026-12-22): VHT80 at -73 dBm, HT20 at -67 on 5 GHz and
 // HT20 at -52 on 2.4 GHz were about equal; legacy had a third of HT20's speed. At -78 VHT80 was
 // no faster than HT20, at -86 it failed.
@@ -1501,11 +1511,14 @@ static unsigned *autoFailures(const uint8_t bssid[6]) {
 static int autoScore(struct Beacon *ap, unsigned failures) {
   uint32_t edca[4];
   int signal = ap->hasSignal ? ap->signalDbm : -100;
-  if (failures > 2 || !managedChannel(ap->channel) || !supportedTarget(ap)) return INT_MIN;
-  ap->ht40 = !failures && signal >= -80;
-  ap->vht = ap->vht80 = !failures && signal >= -80 && !band24(ap->channel);
+  if (failures > 3 || !managedChannel(ap->channel) || !supportedTarget(ap)) return INT_MIN;
+  // Each failed setup drops one step: widest -> 40 MHz -> HT20 firmware -> legacy. VHT80 needs
+  // -78 dBm, 40 MHz -82 dBm; without that margin the narrower mode connects reliably.
+  ap->ht40 = failures <= 1 && signal >= -82;
+  ap->vht = ap->ht40 && !band24(ap->channel) && signal >= -78;
+  ap->vht80 = ap->vht && !failures;
   fallbackWidth(ap);
-  ap->htFirmware = failures < 2 && htTarget(ap, false) && edcaValues(ap, edca);
+  ap->htFirmware = failures < 3 && htTarget(ap, false) && edcaValues(ap, edca);
   if (!ap->htFirmware) ap->ht40 = ap->vht = ap->vht80 = false;
   unsigned width = apWidth(ap);
   return signal - 10 * (int)failures - (ap->htFirmware ? 0 : 10) +
@@ -1666,16 +1679,16 @@ static size_t managementFrame(uint8_t buffer[512], const struct Beacon *ap,
       if (!htTarget(ap, htSgiTest)) return 0;
       // SMPS disabled; 16us MPDU spacing, 64 KB receive A-MPDU. Lower the last two bits
       // of 0x1f if rx_ba_missing shows the 16 KB receive FIFO overflowing.
-      // Short GI receive at each negotiated width, as rtw88 advertises.
-      uint8_t ht[28] = {45,26,0x2c,0,0x1f,255};
+      // Short GI receive at each negotiated width and 1SS RX STBC, as rtw88 advertises.
+      uint8_t ht[28] = {45,26,0x2c,0x01,0x1f,255};
       ht[15] = 72; ht[17] = 1; // Highest RX rate; TX MCS set defined, equal to RX.
       if (ap->ht40) {
         ht[2] |= 0x42; ht[15] = 150;
         if (band24(ap->channel) && (ap->htCapabilities & 0x1000)) ht[3] |= 0x10; // DSSSCCK40.
       }
       memcpy(frame + length, ht, sizeof(ht)); length += sizeof(ht);
-      if (ap->vht) { // 3895-byte MPDU, 64 KB A-MPDU as in HT, one stream MCS0..9 (390 Mbit/s long GI).
-        uint8_t vht[14] = {191,12,0,0,0x80,1,0xfe,0xff,0x86,1,0xfe,0xff,0x86,1};
+      if (ap->vht) { // 3895-byte MPDU, 64 KB A-MPDU, 1SS RX STBC, one stream MCS0..9 (390 Mbit/s long GI).
+        uint8_t vht[14] = {191,12,0,0x01,0x80,1,0xfe,0xff,0x86,1,0xfe,0xff,0x86,1};
         if (ap->vht80) vht[2] = 0x20; // Short GI receive at 80 MHz.
         memcpy(frame + length, vht, sizeof(vht)); length += sizeof(vht);
         if (!ap->vht80) { // VHT capabilities imply 80 MHz: ask for 40 with Operating Mode Notification.
@@ -1954,7 +1967,8 @@ static void observeTxReport(struct WpaSession *w, const struct RxRecord *rx) {
     w->rateWatermark = w->txReportCount;
   } else if (++w->rateAcks >= 4) {
     w->rateAcks = 0;
-    if (w->rateMcs < 7) {
+    if (w->rateMcs < (w->ap->vht && !band24(w->ap->channel) && vhtRates(w->ap) ?
+                      vhtRates(w->ap) - 1u : 7u)) {
       w->rateFallback = w->rateMcs++;
       w->rateWatermark = w->txReportCount;
     }
@@ -2269,17 +2283,49 @@ static size_t ccmpHeader(const uint8_t *frame, size_t length, uint64_t pn,
   return qos ? 24 : 22;
 }
 
-static size_t ccmpEncrypt(struct WpaSession *w, const uint8_t dest[6],
-                            const uint8_t *payload, size_t length, int tid, uint8_t buffer[4096]) {
-  if (tid < -1 || tid > 7) return 0; // No HCCA traffic streams.
+// 802.11 A-MSDU plaintext (no FCS): DA[6] SA[6] Length_BE[2] MSDU, each followed by
+// 0..3 zero pad bytes to a 4-byte boundary, never after the last subframe. Only small
+// unicast MSDUs to one 5 GHz next hop under an active TX BlockAck agreement qualify:
+// full-size frames already fill an MPDU and ride in the A-MPDU (rtw88 refuses 2.4 GHz).
+enum { AMSDU_MAX_PLAIN = 3800, AMSDU_MAX_SUBFRAME = 1024, AMSDU_MAX_SUBFRAMES = 16 };
+struct TxPending {
+  uint8_t dest[6], plain[AMSDU_MAX_PLAIN];
+  size_t length;
+  unsigned count;
+};
+// ponytail: 1024-byte subframe cap; raise only if small-packet airtime still dominates.
+static bool amsduAppend(struct TxPending *p, const struct WpaSession *w,
+                        const uint8_t dest[6], const uint8_t *payload, size_t length) {
+  if (!w->ap->htEnabled || !w->ap->qosEnabled || !w->ap->htFirmware || !w->txBa.pairs ||
+      band24(w->ap->channel) || w->state != WPA_COMPLETED || length < 8 ||
+      length > AMSDU_MAX_SUBFRAME || !unicastMac(dest) ||
+      !memcmp(payload, "\xaa\xaa\x03\0\0\0\x88\x8e", 8)) return false;
+  if (p->count && (p->count >= AMSDU_MAX_SUBFRAMES || memcmp(p->dest, dest, 6))) return false;
+  size_t pad = p->count ? (4 - (p->length & 3)) & 3 : 0;
+  if (p->length + pad + 14 + length > AMSDU_MAX_PLAIN) return false;
+  if (!p->count) memcpy(p->dest, dest, 6);
+  memset(p->plain + p->length, 0, pad);
+  uint8_t *sub = p->plain + p->length + pad;
+  memcpy(sub, dest, 6); memcpy(sub + 6, w->own, 6);
+  WPA_PUT_BE16(sub + 12, length);
+  memcpy(sub + 14, payload, length);
+  p->length += pad + 14 + length;
+  p->count++;
+  return true;
+}
+
+static size_t ccmpEncryptFrame(struct WpaSession *w, const uint8_t dest[6],
+                               const uint8_t *payload, size_t length, int tid, bool amsdu,
+                               uint8_t buffer[4096]) {
+  if (tid < -1 || tid > 7 || (amsdu && tid < 0)) return 0; // No HCCA traffic streams.
+  bool vht = w->ap->vht && !band24(w->ap->channel);
   unsigned mcs = w->ap->htAdaptive ? w->rateMcs : w->ap->htTxMcs;
-  if (w->ap->htEnabled && mcs > 7) return 0;
-  if (w->ap->ht40 && (!w->ap->htEnabled || w->ap->htShortGi ||
-      (w->ap->htFirmware ? w->ap->htAdaptive : w->ap->vht) ||
-      !htTarget(w->ap, false))) return 0;
-  if (w->ap->htShortGi && (!w->ap->htEnabled || w->ap->htFirmware ||
-      !(w->ap->htCapabilities & 0x20))) return 0;
-  bool eapol = length >= 12 && !memcmp(payload, "\xaa\xaa\x03\0\0\0\x88\x8e", 8) &&
+  // rtw88's descriptor starts firmware rate control at the highest rate the peer receives.
+  if (w->ap->htFirmware) mcs = vht ? (vhtRates(w->ap) ? vhtRates(w->ap) - 1 : 7) : 7;
+  if (w->ap->htEnabled && mcs > (vht && vhtRates(w->ap) ? vhtRates(w->ap) - 1u : 7u)) return 0;
+  if (w->ap->ht40 && (!w->ap->htEnabled || !htTarget(w->ap, w->ap->htShortGi))) return 0;
+  if (w->ap->htShortGi && (!w->ap->htEnabled || !sgiSupported(w->ap))) return 0;
+  bool eapol = !amsdu && length >= 12 && !memcmp(payload, "\xaa\xaa\x03\0\0\0\x88\x8e", 8) &&
     !memcmp(dest, w->ap->bssid, 6);
   if ((!w->open && !w->keySet[4]) || (w->state != WPA_COMPLETED &&
       !(eapol && (w->state == WPA_4WAY_HANDSHAKE || w->state == WPA_GROUP_HANDSHAKE))) ||
@@ -2294,7 +2340,7 @@ static size_t ccmpEncrypt(struct WpaSession *w, const uint8_t dest[6],
     sequence = w->txSeq[tid];
     w->txSeq[tid] = (sequence + 1) & 0xfff;
     WPA_PUT_LE16(frame + 22, sequence << 4);
-    frame[24] = tid;
+    frame[24] = tid | (amsdu ? 0x80 : 0); // A-MSDU Present; masked out of CCMP AAD/nonce.
   }
   memcpy(frame + 4, w->ap->bssid, 6);
   memcpy(frame + 10, w->own, 6);
@@ -2316,7 +2362,10 @@ static size_t ccmpEncrypt(struct WpaSession *w, const uint8_t dest[6],
       uint8_t aad[24], nonce[13];
       size_t aadLength = ccmpHeader(frame, header, pn, aad, nonce);
       if (!aadLength || ccm(true, w->keys[4], nonce, aad, aadLength, payload, length,
-                             iv + 8, iv + 8 + length)) return 0;
+                             iv + 8, iv + 8 + length)) {
+        forced_memzero(buffer, 40 + header + 16 + length);
+        return 0;
+      }
       mpduLength = header + 16 + length;
     }
   }
@@ -2332,10 +2381,13 @@ static size_t ccmpEncrypt(struct WpaSession *w, const uint8_t dest[6],
     WPA_PUT_LE32(buffer + 36, (uint32_t)sequence << 12);
     if (w->ap->htEnabled) {
       WPA_PUT_LE32(buffer + 4, (WPA_GET_LE32(buffer + 4) & ~(31u << 16)) |
-                              (w->ap->vht ? 10u : w->ap->channel > 14 ? 5u : w->ap->ht40 ? 1u : 3u) << 16);
-      WPA_PUT_LE32(buffer + 16, 0x1f00 | ((w->ap->vht ? 44 : 12) + mcs)); // No rate fallback.
-      if (w->ap->htShortGi) WPA_PUT_LE32(buffer + 20, WPA_GET_LE32(buffer + 20) | (1u << 4)); // rtw88 DATA_SHORT.
-      if (w->ap->ht40) WPA_PUT_LE32(buffer + 20, WPA_GET_LE32(buffer + 20) | (w->ap->vht80 ? 2u : 1u) << 5); // rtw88 DATA_BW.
+                              (vht ? 10u : w->ap->channel > 14 ? 5u : w->ap->ht40 ? 1u : 3u) << 16);
+      WPA_PUT_LE32(buffer + 16, 0x1f00 | ((vht ? 44 : 12) + mcs)); // No rate fallback.
+      // rtw88 leaves short GI to firmware rate control; fixed/adaptive rates use DATA_SHORT.
+      if (w->ap->htShortGi && !w->ap->htFirmware)
+        WPA_PUT_LE32(buffer + 20, WPA_GET_LE32(buffer + 20) | (1u << 4));
+      if (w->ap->ht40)
+        WPA_PUT_LE32(buffer + 20, WPA_GET_LE32(buffer + 20) | (vht && w->ap->vht80 ? 2u : 1u) << 5); // rtw88 DATA_BW.
       if (w->ap->htFirmware)
         WPA_PUT_LE32(buffer + 12, WPA_GET_LE32(buffer + 12) & ~((1u << 8) | (1u << 10)));
       bool aggregate = w->ap->htFirmware && tid == 0 && w->txBa.pairs;
@@ -2346,7 +2398,7 @@ static size_t ccmpEncrypt(struct WpaSession *w, const uint8_t dest[6],
       }
       if (aggregate || w->activeProtection) {
         // USE_RTS at 6M, not rtw88's 24M: on a weak HT20 link, aggregates without it carried
-        // about 30% fewer frames, little better than no aggregation.
+        // about 30% fewer frames, little better than no aggregation. Applies to VHT too.
         WPA_PUT_LE32(buffer + 12, WPA_GET_LE32(buffer + 12) | 1u << 12);
         WPA_PUT_LE32(buffer + 16, WPA_GET_LE32(buffer + 16) | 4u << 24);
         WPA_PUT_LE32(buffer + 20, WPA_GET_LE32(buffer + 20) | 1u << 12);
@@ -2355,6 +2407,16 @@ static size_t ccmpEncrypt(struct WpaSession *w, const uint8_t dest[6],
     txChecksum(buffer);
   }
   return 40 + mpduLength;
+}
+
+static size_t ccmpEncrypt(struct WpaSession *w, const uint8_t dest[6],
+                            const uint8_t *payload, size_t length, int tid, uint8_t buffer[4096]) {
+  return ccmpEncryptFrame(w, dest, payload, length, tid, false, buffer);
+}
+
+// Encrypt and frame the pending A-MSDU as one QoS MPDU (one sequence number, one PN).
+static size_t ccmpEncryptAmsdu(struct WpaSession *w, const struct TxPending *p, uint8_t buffer[4096]) {
+  return p->count > 1 ? ccmpEncryptFrame(w, p->dest, p->plain, p->length, 0, true, buffer) : 0;
 }
 
 #include "t2u_hwaccel.h"
@@ -2904,8 +2966,10 @@ static int ccmpSelftest(void) {
   uint64_t widePn = qos.txPn;
   ap.htOperation[1] = 0;
   if (ccmpEncrypt(&qos, ap.bssid, input, 31, 0, qosBuffer) || qos.txPn != widePn) return 1;
-  ap.htOperation[1] = 5; ap.htFirmware = ap.htAdaptive = true;
-  if (ccmpEncrypt(&qos, ap.bssid, input, 31, 0, qosBuffer) || qos.txPn != widePn) return 1;
+  // Firmware rate control owns rate selection and succeeds from the highest HT MCS.
+  ap.htOperation[1] = 5; ap.htFirmware = true; ap.htAdaptive = true;
+  if (!ccmpEncrypt(&qos, ap.bssid, input, 31, 0, qosBuffer) || qos.txPn != widePn + 1 ||
+      (WPA_GET_LE32(qosBuffer + 16) & 127) != 19 || WPA_GET_LE32(qosBuffer + 20) != 0x20) return 1;
   ap.htFirmware = false; ap.htAdaptive = ap.txReports = true;
   uint8_t wideReport[9] = {3};
   struct RxRecord wideRx = {.frame=wideReport, .length=9, .c2h=true};
@@ -2943,8 +3007,9 @@ static int ccmpSelftest(void) {
       qos.txPn != beforeSgiReject) return 1;
   ap.htCapabilities = 0x20;
   ap.htFirmware = true;
-  if (ccmpEncrypt(&qos, ap.bssid, input, 31, 0, qosBuffer) ||
-      qos.txPn != beforeSgiReject) return 1;
+  // Firmware RA owns short GI (RA_INFO SGI_EN); the descriptor keeps DATA_SHORT clear.
+  if (!ccmpEncrypt(&qos, ap.bssid, input, 31, 0, qosBuffer) ||
+      qos.txPn != beforeSgiReject + 1 || WPA_GET_LE32(qosBuffer + 20)) return 1;
   ap.htShortGi = false;
   for (unsigned profile = 0; profile < 12; profile++) {
     ap.channel = profile % 6 ? 32 + 4 * (profile % 6 - (profile % 6 > 1)) : 1; // 1, 36, HT40 36..48.
@@ -2995,18 +3060,27 @@ static int ccmpSelftest(void) {
     for (int tid = -1; tid < 1; tid++)
       if (!ccmpEncrypt(&qos, ap.bssid, input, 31, tid, qosBuffer) ||
           (WPA_GET_LE32(qosBuffer + 4) >> 16 & 31) != (tid < 0 ? 7u : 10u) ||
-          (WPA_GET_LE32(qosBuffer + 16) & 127) != (tid < 0 ? 4u : 44u + ap.htTxMcs) ||
+          (WPA_GET_LE32(qosBuffer + 16) & 127) != (tid < 0 ? 4u : 53u) || // Highest VHT rate, MCS9.
           WPA_GET_LE32(qosBuffer + 20) != (tid < 0 ? 0u : ap.vht80 ? 0x40u : 0x20u)) return 1;
   }
   if (firmwareRaCommand(44, 20, 10, false, invalidCommand) || firmwareRaCommand(1, 40, 10, false, invalidCommand) ||
       firmwareRaCommand(165, 80, 10, false, invalidCommand) || firmwareRaCommand(58, 80, 10, false, invalidCommand) ||
       firmwareRaCommand(44, 80, 7, false, invalidCommand) || firmwareRaCommand(44, 80, 11, false, invalidCommand)) return 1;
-  uint64_t vhtPn = qos.txPn;
   ap.vht80 = true; ap.vhtOperation[1] = 155; // The AP's 80 MHz block is no longer ours.
   if (ccmpEncrypt(&qos, ap.bssid, input, 31, 0, qosBuffer)) return 1;
-  ap.vhtOperation[1] = 42; ap.htFirmware = false; // No fixed-rate VHT.
-  if (ccmpEncrypt(&qos, ap.bssid, input, 31, 0, qosBuffer) || qos.txPn != vhtPn) return 1;
-  ap.vht = ap.vht80 = ap.ht40 = false;
+  ap.vhtOperation[1] = 42; ap.htFirmware = false; // Fixed VHT MCS0..9 now works.
+  ap.htShortGi = true; ap.vhtCapabilities = 0x20; // SGI80 at 80 MHz.
+  for (unsigned mcs = 7; mcs < 10; mcs++) {
+    ap.htTxMcs = mcs;
+    if (!ccmpEncrypt(&qos, ap.bssid, input, 31, 0, qosBuffer) ||
+        (WPA_GET_LE32(qosBuffer + 4) >> 16 & 31) != 10u ||
+        (WPA_GET_LE32(qosBuffer + 16) & 127) != 44u + mcs ||
+        WPA_GET_LE32(qosBuffer + 20) != 0x50u) return 1; // DATA_BW=80 and DATA_SHORT.
+  }
+  ap.vhtCapabilities = 0;
+  if (ccmpEncrypt(&qos, ap.bssid, input, 31, 0, qosBuffer)) return 1; // SGI80 needs the AP bit.
+  ap.vhtCapabilities = 0x20;
+  ap.vht = ap.vht80 = ap.ht40 = false; ap.htShortGi = false; ap.htCapabilities = 2;
   puts("PASS: VHT RA rate ID/width/MCS mask, descriptor rate ID and bandwidth, channel and fixed-rate refusal");
   puts("PASS: firmware RA literal HT mask, band IDs, short GI, HT40 primaries, protection RTS, legacy EAPOL and checksum");
   ap.htTxMcs = 8;
@@ -3238,6 +3312,231 @@ static int ccmpSelftest(void) {
     if (eapolPayload(eapol, i, w.own, ap.bssid, &payload)) return 1;
   forced_memzero(&w, sizeof(w));
   puts("PASS: CCMP published vector, framing, MIC rejection, replay and PN exhaustion");
+  return 0;
+}
+
+// VHT80 + short GI + A-MSDU coverage for the throughput path.
+static int throughputSelftest(void) {
+  const uint8_t own[6] = {2,0,0,0,0,2}, peer[6] = {2,0,0,0,0,1}, peer2[6] = {2,0,0,0,0,9};
+  uint8_t key[16];
+  for (unsigned i = 0; i < 16; i++) key[i] = (uint8_t)(0x40 + i);
+  struct Beacon ap = {.bssid={2,0,0,0,0,1}, .channel=36, .ssid="vht", .ssidLength=3,
+    .hasWmm=true, .hasHt=true, .hasHtOperation=true, .hasVht=true, .hasVhtOperation=true,
+    .htCapabilities=0x62, .htMcs={255}, .htOperation={36,5}, .ht40=true,
+    .vhtCapabilities=0x01800120, .vhtRxMap=0xfffe, .vhtOperation={1,42,0,0xfc,0xff},
+    .rates={12}, .rateCount=1, .open=true, .capability=1,
+    .vht=true, .vht80=true, .qosEnabled=true, .htEnabled=true, .htFirmware=true};
+  // Real-world Basic VHT-MCS/NSS maps: only the 1SS field matters; 0x0002/0x0000 must keep VHT80.
+  const uint16_t vhtBasic[] = {0xfffc, 0xfffe, 0x0002, 0x0000, 0x000a, 0xff00, 0xfff0};
+  for (unsigned i = 0; i < COUNT(vhtBasic); i++) {
+    ap.vhtOperation[3] = (uint8_t)vhtBasic[i]; ap.vhtOperation[4] = (uint8_t)(vhtBasic[i] >> 8);
+    if (!htTarget(&ap, false)) return 1;
+  }
+  ap.vhtOperation[3] = 0xff; ap.vhtOperation[4] = 0xff; // 1SS = not supported: refuse VHT.
+  if (htTarget(&ap, false)) return 1;
+  ap.vhtOperation[3] = 0xff; ap.vhtOperation[4] = 0x00; // 0x00ff: 1SS = not supported.
+  if (htTarget(&ap, false)) return 1;
+  ap.vhtOperation[3] = 0xfc; ap.vhtOperation[4] = 0xff;
+  // STBC beacon (0x0100) and L-SIG TXOP (0x0200) are harmless; dual beacon/CTS and PCO still refuse.
+  if (!htTarget(&ap, false) || !htTarget(&ap, true)) return 1;
+  ap.htOperation[5] = 0x01;
+  if (!htTarget(&ap, false)) return 1;
+  ap.htOperation[5] = 0x02;
+  if (!htTarget(&ap, false)) return 1;
+  ap.htOperation[5] = 0x04; // PCO active (bit 10).
+  if (htTarget(&ap, false)) return 1;
+  ap.htOperation[5] = 0;
+  ap.htOperation[4] = 0x40; // Dual beacon (bit 6).
+  if (htTarget(&ap, false)) return 1;
+  ap.htOperation[4] = 0;
+  // HT40 short GI needs the AP's SGI40 bit (HT40-only AP); VHT80 needs VHT SGI80.
+  struct Beacon ht40ap = ap;
+  ht40ap.vht = ht40ap.vht80 = false;
+  ht40ap.htCapabilities = 0x22; // 40 MHz + SGI20, no SGI40.
+  if (htTarget(&ht40ap, true)) return 1;
+  ht40ap.htCapabilities = 0x42; // 40 MHz + SGI40.
+  if (!htTarget(&ht40ap, true)) return 1;
+  ap.vhtCapabilities = 0x01800100; // No SGI80.
+  if (htTarget(&ap, true)) return 1;
+  ap.vhtCapabilities = 0x01800120;
+  if (!htTarget(&ap, true)) return 1;
+  // Association request advertises 1SS RX STBC, SGI80, MCS0..9 and keeps exponent 3 / 3895-byte MPDU.
+  htTest = qosTest = true; htSgiTest = false;
+  bool savedOpenMode = secCfg.openMode; secCfg.openMode = true;
+  uint8_t frame[512];
+  size_t frameLength = managementFrame(frame, &ap, own, 0);
+  secCfg.openMode = savedOpenMode; htTest = qosTest = false;
+  struct ieee802_11_elems elems;
+  if (frameLength != 40 + 28 + 5 + 3 + 9 + 28 + 14 ||
+      ieee802_11_parse_elems(frame + 40 + 28, frameLength - 40 - 28, &elems, 0) == ParseFailed ||
+      !elems.ht_capabilities || !elems.vht_capabilities) return 1; // An association request carries no HT/VHT Operation IE.
+  struct Beacon offered = {.channel=36};
+  if (decodeHt(45, elems.ht_capabilities, 26, &offered) || decodeHt(191, elems.vht_capabilities, 12, &offered) ||
+      decodeHt(192, (const uint8_t[5]){1,42,0,0xfc,0xff}, 5, &offered)) return 1;
+  if ((offered.htCapabilities & 0x100) != 0x100 || offered.vhtCapabilities != 0x01800120u ||
+      WPA_GET_LE16(elems.vht_capabilities + 4) != 0xfffe ||
+      WPA_GET_LE16(elems.vht_capabilities + 8) != 0xfffe ||
+      WPA_GET_LE16(elems.vht_capabilities + 6) != 390 || WPA_GET_LE16(elems.vht_capabilities + 10) != 390 ||
+      vhtRates(&offered) != 10 || WPA_GET_LE16(elems.ht_capabilities) != 0x016e) return 1;
+  // VHT80 CCMP: fixed MCS8/9, adaptive MCS9, DATA_BW=80, short GI, literal AAD/nonce and MIC check.
+  uint8_t input[40], tx[4096], decrypted[64], aad[24] = {0x88,0x41}, nonce[13] = {0}, tag[8];
+  for (unsigned i = 0; i < sizeof(input); i++) input[i] = (uint8_t)(0x30 + i);
+  memcpy(aad + 2, ap.bssid, 6); memcpy(aad + 8, own, 6); memcpy(aad + 14, peer, 6);
+  memcpy(nonce + 1, own, 6);
+  struct WpaSession w = {.state=WPA_COMPLETED, .ap=&ap, .own={2,0,0,0,0,2}};
+  memcpy(w.keys[4], key, 16); w.keySet[4] = true;
+  ap.htFirmware = false; ap.htShortGi = true; // Fixed/adaptive host rate control.
+  for (unsigned mcs = 7; mcs < 10; mcs++) {
+    ap.htTxMcs = (uint8_t)mcs;
+    if (ccmpEncrypt(&w, peer, input, 31, 0, tx) != 40 + 26 + 16 + 31 ||
+        (WPA_GET_LE32(tx + 4) >> 16 & 31) != 10 || (WPA_GET_LE32(tx + 16) & 127) != 44 + mcs ||
+        WPA_GET_LE32(tx + 20) != 0x50 || tx[40] != 0x88 || tx[64] != 0 || tx[65] != 0) return 1;
+    nonce[12] = (uint8_t)w.txPn;
+    memcpy(tag, tx + 40 + 26 + 8 + 31, 8);
+    if (ccm(false, key, nonce, aad, 24, tx + 40 + 26 + 8, 31, decrypted, tag) ||
+        memcmp(decrypted, input, 31)) return 1;
+    tag[0] ^= 1;
+    if (!ccm(false, key, nonce, aad, 24, tx + 40 + 26 + 8, 31, decrypted, tag)) return 1;
+  }
+  ap.htAdaptive = ap.txReports = true; w.rateMcs = 8;
+  if (!ccmpEncrypt(&w, peer, input, 31, 0, tx) || (WPA_GET_LE32(tx + 16) & 127) != 52 ||
+      WPA_GET_LE32(tx + 20) != 0x50) return 1;
+  // Four ACKs probe MCS8 -> 9 and stop at 9; a failure drops back.
+  uint8_t report[9] = {3};
+  struct RxRecord reportRx = {.frame=report, .length=9, .c2h=true};
+  w.rateAcks = w.rateFallback = w.rateWatermark = 0; w.txReportCount = 1;
+  for (unsigned index = 1; index <= 4; index++) {
+    w.txReportCount = index; w.txReportPending = UINT64_C(1) << index; report[8] = (uint8_t)(index << 2);
+    observeTxReport(&w, &reportRx);
+  }
+  if (w.rateMcs != 9 || !ccmpEncrypt(&w, peer, input, 31, 0, tx) || (WPA_GET_LE32(tx + 16) & 127) != 53) return 1;
+  w.txReportCount = 5; w.txReportPending = UINT64_C(1) << 5; report[8] = 5 << 2; report[2] = 0xc0;
+  observeTxReport(&w, &reportRx);
+  if (w.rateMcs != 8 || !ccmpEncrypt(&w, peer, input, 31, 0, tx) || (WPA_GET_LE32(tx + 16) & 127) != 52) return 1;
+  w.txReportCount = 6; w.txReportPending = UINT64_C(1) << 6; report[8] = 6 << 2;
+  observeTxReport(&w, &reportRx);
+  if (w.rateMcs || w.rateFallback || !ccmpEncrypt(&w, peer, input, 31, 0, tx) ||
+      (WPA_GET_LE32(tx + 16) & 127) != 44) return 1; // Repeated loss falls back to MCS0.
+  ap.htAdaptive = ap.txReports = false; ap.htTxMcs = 7; ap.htShortGi = false;
+  // Beacon HT protection adds RTS at 6M to VHT QoS frames too.
+  w.activeProtection = 1;
+  if (!ccmpEncrypt(&w, peer, input, 31, 0, tx) || !(WPA_GET_LE32(tx + 12) & 1u << 12) ||
+      (WPA_GET_LE32(tx + 16) >> 24) != 4 || !(WPA_GET_LE32(tx + 20) & 1u << 12)) return 1;
+  w.activeProtection = 0;
+  // Hardware AES offload frames the same VHT80 MPDU without the 8-byte MIC.
+  w.hwCryptoActive = true;
+  if (ccmpEncrypt(&w, peer, input, 31, 0, tx) != 40 + 26 + 8 + 31 ||
+      ((WPA_GET_LE32(tx + 4) >> 22) & 3) != 3 || memcmp(tx + 74, input, 31) ||
+      (WPA_GET_LE32(tx + 16) & 127) != 51 || WPA_GET_LE32(tx + 20) != 0x40) return 1;
+  w.hwCryptoActive = false;
+  // A-MSDU: DA[6] SA[6] length BE[2] MSDU, padded to 4 bytes between subframes, never after the last.
+  ap.htFirmware = true;
+  struct WpaSession q = {.state=WPA_COMPLETED, .ap=&ap, .own={2,0,0,0,0,2}, .txBa={.pairs=4}};
+  memcpy(q.keys[4], key, 16); q.keySet[4] = true;
+  const uint8_t s1[9] = {0xaa,0xaa,3,0,0,0,8,0,0x11};
+  const uint8_t s2[10] = {0xaa,0xaa,3,0,0,0,8,0,0x21,0x22};
+  const uint8_t s2b[9] = {0xaa,0xaa,3,0,0,0,0x86,0xdd,0x31};
+  const uint8_t s3[13] = {0xaa,0xaa,3,0,0,0,8,0,0x41,0x42,0x43,0x44,0x45};
+  struct TxPending pending = {0};
+  if (!amsduAppend(&pending, &q, peer, s1, sizeof(s1)) || pending.count != 1 || pending.length != 23 ||
+      memcmp(pending.plain, peer, 6) || memcmp(pending.plain + 6, q.own, 6) ||
+      WPA_GET_BE16(pending.plain + 12) != 9 || pending.plain[22] != 0x11) return 1;
+  if (ccmpEncryptAmsdu(&q, &pending, tx)) return 1; // One subframe stays a plain QoS MPDU.
+  if (!amsduAppend(&pending, &q, peer, s2, sizeof(s2)) || pending.count != 2 || pending.length != 48 ||
+      pending.plain[23] != 0 || WPA_GET_BE16(pending.plain + 24 + 12) != 10 ||
+      pending.plain[47] != 0x22) return 1; // Byte 23 is the only pad; byte 47 is payload, not trailing pad.
+  uint8_t amsduFrame[4096], amsduPlain[4096];
+  if (ccmpEncryptAmsdu(&q, &pending, amsduFrame) != 40 + 26 + 16 + 48 || q.txSeq[0] != 1 ||
+      amsduFrame[40 + 24] != 0x80 || (WPA_GET_LE32(amsduFrame + 4) >> 16 & 31) != 10 ||
+      WPA_GET_LE32(amsduFrame + 8) != 0x1000 || WPA_GET_LE32(amsduFrame + 12) != 0x00081000 ||
+      WPA_GET_LE32(amsduFrame + 16) != 0x04001f35 || WPA_GET_LE32(amsduFrame + 20) != 0x1040) return 1;
+  memset(aad, 0, sizeof(aad)); aad[0] = 0x88; aad[1] = 0x41;
+  memcpy(aad + 2, ap.bssid, 6); memcpy(aad + 8, own, 6); memcpy(aad + 14, peer, 6);
+  nonce[0] = 0; memcpy(nonce + 1, own, 6); nonce[12] = (uint8_t)q.txPn; // A-MSDU Present bit is not authenticated.
+  memcpy(tag, amsduFrame + 40 + 26 + 8 + 48, 8);
+  if (ccm(false, key, nonce, aad, 24, amsduFrame + 40 + 26 + 8, 48, decrypted, tag) ||
+      memcmp(decrypted, pending.plain, 48)) return 1;
+  // Hardware AES CAM offload also carries A-MSDU with QoS bit 7, single PN/seq, and no 8B MIC.
+  q.hwCryptoActive = true;
+  uint64_t hwPnBefore = q.txPn; uint16_t hwSeqBefore = q.txSeq[0];
+  if (ccmpEncryptAmsdu(&q, &pending, amsduFrame) != 40 + 26 + 8 + 48 ||
+      q.txPn != hwPnBefore + 1 || q.txSeq[0] != hwSeqBefore + 1 ||
+      amsduFrame[40 + 24] != 0x80 || ((WPA_GET_LE32(amsduFrame + 4) >> 22) & 3) != 3 ||
+      amsduFrame[40 + 26] != (uint8_t)q.txPn || amsduFrame[40 + 29] != 0x20 ||
+      memcmp(amsduFrame + 40 + 26 + 8, pending.plain, 48)) return 1;
+  q.hwCryptoActive = false;
+  forced_memzero(&pending, sizeof(pending));
+  // Three subframes: pads after both the first and second, none after the third.
+  if (!amsduAppend(&pending, &q, peer, s1, sizeof(s1)) || !amsduAppend(&pending, &q, peer, s2b, sizeof(s2b)) ||
+      !amsduAppend(&pending, &q, peer, s3, sizeof(s3)) || pending.count != 3 || pending.length != 75 ||
+      pending.plain[23] != 0 || WPA_GET_BE16(pending.plain + 24 + 12) != 9 ||
+      pending.plain[47] != 0 || WPA_GET_BE16(pending.plain + 48 + 12) != 13 || pending.plain[74] != 0x45) return 1;
+  if (ccmpEncryptAmsdu(&q, &pending, amsduFrame) != 40 + 26 + 16 + 75 || q.txSeq[0] != 3) return 1;
+  // Downlink split: DA is this station, SA is the AP; ciphertext authenticates and splits exactly.
+  memcpy(amsduPlain, pending.plain, 75);
+  for (unsigned i = 0; i < 3; i++) {
+    size_t offset = i == 0 ? 0 : i == 1 ? 24 : 48;
+    memcpy(amsduPlain + offset, own, 6); memcpy(amsduPlain + offset + 6, ap.bssid, 6);
+  }
+  uint8_t outer[160] = {0x88,0x42}, rxPlain[4096];
+  memcpy(outer + 4, own, 6); memcpy(outer + 10, ap.bssid, 6); memcpy(outer + 16, ap.bssid, 6);
+  outer[24] = 0x80; outer[26] = 6; outer[29] = 0x20;
+  uint8_t downAad[24] = {0x88,0x42}, downNonce[13] = {0};
+  memcpy(downAad + 2, own, 6); memcpy(downAad + 8, ap.bssid, 6); memcpy(downAad + 14, ap.bssid, 6);
+  memcpy(downNonce + 1, ap.bssid, 6); downNonce[12] = 6;
+  if (ccm(true, key, downNonce, downAad, 24, amsduPlain, 75, outer + 34, outer + 34 + 75)) return 1;
+  struct Msdu parts[MAX_RX_MSDUS];
+  if (ccmpDecrypt(&q, outer, 26 + 8 + 75 + 8 + 4, rxPlain) != 75 ||
+      splitMsdu(outer, rxPlain, 75, q.own, parts) != 3 ||
+      parts[0].length != 9 || parts[0].data != rxPlain + 14 || parts[0].source != rxPlain + 6 ||
+      parts[1].length != 9 || parts[1].data != rxPlain + 24 + 14 || parts[1].source != rxPlain + 24 + 6 ||
+      parts[2].length != 13 || parts[2].data != rxPlain + 48 + 14 || parts[2].source != rxPlain + 48 + 6 ||
+      memcmp(parts[0].data, s1, 9) || memcmp(parts[1].data, s2b, 9) || memcmp(parts[2].data, s3, 13) ||
+      splitMsdu(outer, rxPlain, 76, q.own, parts)) return 1; // Trailing pad or extra byte is refused.
+  forced_memzero(&pending, sizeof(pending));
+  // Eligibility: multicast/broadcast, EAPOL, short/oversize subframes, 2.4 GHz, host rates and no BA refuse.
+  const uint8_t mcast[6] = {1,0,0x5e,0,0,0xfb}, bcast[6] = {255,255,255,255,255,255};
+  const uint8_t eapol[12] = {0xaa,0xaa,3,0,0,0,0x88,0x8e,1,3,0,0}, tiny[7] = {1,2,3,4,5,6,7};
+  uint8_t full[AMSDU_MAX_SUBFRAME] = {0}, big[AMSDU_MAX_SUBFRAME + 1] = {0};
+  struct Beacon two = ap; two.channel = 6; two.vht = two.vht80 = two.ht40 = false;
+  struct Beacon host = ap; host.htFirmware = false;
+  struct WpaSession noBa = q, low = q, slow = q;
+  noBa.txBa.pairs = 0; low.ap = &two; slow.ap = &host;
+  if (amsduAppend(&pending, &q, mcast, s1, sizeof(s1)) || amsduAppend(&pending, &q, bcast, s1, sizeof(s1)) ||
+      amsduAppend(&pending, &q, peer, eapol, sizeof(eapol)) || amsduAppend(&pending, &q, peer, tiny, sizeof(tiny)) ||
+      amsduAppend(&pending, &q, peer, big, sizeof(big)) || amsduAppend(&pending, &noBa, peer, s1, sizeof(s1)) ||
+      amsduAppend(&pending, &low, peer, s1, sizeof(s1)) || amsduAppend(&pending, &slow, peer, s1, sizeof(s1)) ||
+      pending.count) return 1;
+  // 3800-byte plaintext cap and one destination per group.
+  if (!amsduAppend(&pending, &q, peer, full, sizeof(full)) || !amsduAppend(&pending, &q, peer, full, sizeof(full)) ||
+      !amsduAppend(&pending, &q, peer, full, sizeof(full)) || pending.count != 3 ||
+      pending.length != 1038 + 2 + 1038 + 2 + 1038 || amsduAppend(&pending, &q, peer, full, sizeof(full)) ||
+      amsduAppend(&pending, &q, peer2, s1, sizeof(s1)) || pending.count != 3) return 1;
+  forced_memzero(&pending, sizeof(pending));
+  // A different next hop starts a separate group; flushing it yields one plain MPDU, never a mixed A-MSDU.
+  if (!amsduAppend(&pending, &q, peer, s1, sizeof(s1)) || amsduAppend(&pending, &q, peer2, s1, sizeof(s1)) ||
+      pending.count != 1 || pending.length != 23) return 1;
+  forced_memzero(&pending, sizeof(pending));
+  // 2.4 GHz peer never gets VHT rates even if a stale vht flag were set.
+  ap.vht = true; ap.vht80 = true; ap.ht40 = false; ap.channel = 6; ap.htFirmware = false;
+  struct WpaSession bad = w; bad.rateMcs = 8; bad.ap = &ap; bad.own[5] = 2;
+  ap.htAdaptive = true;
+  if (ccmpEncrypt(&bad, peer, input, 31, 0, tx)) return 1;
+  ap.htAdaptive = false; ap.htTxMcs = 8;
+  if (ccmpEncrypt(&bad, peer, input, 31, 0, tx)) return 1;
+  ap.htFirmware = true;
+  if (!ccmpEncrypt(&bad, peer, input, 31, 0, tx) || (WPA_GET_LE32(tx + 4) >> 16 & 31) != 3 ||
+      (WPA_GET_LE32(tx + 16) & 127) != 19 || WPA_GET_LE32(tx + 20) != 0) return 1;
+  // VHT AP advertising MCS0..7 only caps host-adaptive probing and fixed MCS at 7.
+  ap.channel = 36; ap.ht40 = true; ap.vht = true; ap.vht80 = false; ap.vhtRxMap = 0xfffc;
+  ap.htFirmware = false; ap.htShortGi = false; ap.htAdaptive = ap.txReports = true;
+  bad.rateMcs = 7; bad.rateAcks = 3; bad.rateWatermark = 0; bad.txReportCount = 1;
+  bad.txReportPending = 2; bad.txReportSeq[1] = 0; report[2] = 0; report[8] = 4;
+  observeTxReport(&bad, &reportRx);
+  if (bad.rateMcs != 7) return 1;
+  bad.rateMcs = 8;
+  if (ccmpEncrypt(&bad, peer, input, 31, 0, tx)) return 1;
+  puts("PASS: VHT80 capabilities/STBC/SGI80, fixed+adaptive MCS8/9 descriptors, protection RTS, HW offload and A-MSDU framing");
   return 0;
 }
 
@@ -5251,7 +5550,7 @@ static int txBlockAckSelftest(void) {
     if (!ccmpEncrypt(&w, ap.bssid, tid < 0 ? eapol : data, 12, tid, tx) ||
         WPA_GET_LE32(tx + 8) != (tid ? 0 : 0x00501000u) ||
         WPA_GET_LE32(tx + 12) != (tid < 0 ? 0x500u : tid ? 0 : 0x002a1000u) ||
-        WPA_GET_LE32(tx + 16) != (tid < 0 ? 0x1f04u : tid ? 0x1f0cu : 0x04001f0cu) ||
+        WPA_GET_LE32(tx + 16) != (tid < 0 ? 0x1f04u : tid ? 0x1f13u : 0x04001f13u) || // Firmware RA starts at MCS7.
         WPA_GET_LE32(tx + 20) != (tid ? 0 : 0x1000u)) return 1;
     uint16_t sum = 0;
     for (unsigned i = 0; i < 32; i += 2) sum ^= WPA_GET_LE16(tx + i);
@@ -6303,7 +6602,12 @@ static int selftest(void) {
     if (!associationWmm(htAssoc, 112, &htAp) || htAp.htOperation[2] != flags) return 1;
   }
   htAssoc[88] = 0;
-  for (unsigned i = 93; i < 108; i++) {
+  for (unsigned i = 93; i < 102; i++) { // Basic HT-MCS bits above 1SS are accepted (bytes 7..15).
+    htAssoc[i] = 1;
+    if (!associationWmm(htAssoc, 112, &htAp)) return 1;
+    htAssoc[i] = 0;
+  }
+  for (unsigned i = 102; i < 108; i++) { // Reserved Basic HT-MCS bytes 16..21 must be zero.
     htAssoc[i] = 1;
     if (associationWmm(htAssoc, 112, &htAp)) return 1;
     htAssoc[i] = 0;
@@ -6351,10 +6655,12 @@ static int selftest(void) {
   htAssoc[122] = 192; htAssoc[123] = 5; memcpy(htAssoc + 124, (uint8_t[5]){1,42,0,0xfc,0xff}, 5);
   const struct { uint8_t channel, side, width, center, rx, basic, best; } offers[] = {
     // HT Operation byte 1, VHT Operation width/center, receive and basic maps; expected best width.
-    {36,5,1,42,0xea,0xfc,80}, {40,7,1,42,0xea,0xfe,80}, {44,5,1,42,0xe8,0xff,80}, {48,7,1,42,0xe9,0xfc,80},
+    {36,5,1,42,0xea,0xfc,80}, {40,7,1,42,0xea,0xfe,80}, {44,5,1,42,0xe8,0xfc,80}, {48,7,1,42,0xe9,0xfc,80},
     {149,5,1,155,0xea,0xfc,80}, {161,7,1,155,0xea,0xfc,80}, {161,7,1,42,0xea,0xfc,41},
     {44,5,0,0,0xea,0xfc,41}, {44,5,1,155,0xea,0xfc,41}, {44,5,2,50,0xea,0xfc,41}, // 41: VHT40.
-    {44,5,1,42,0xeb,0xfc,40}, {44,5,1,42,0xea,0xf0,40}, {44,0,1,42,0xea,0xfc,20}};
+    {44,5,1,42,0xeb,0xfc,40}, {44,5,1,42,0xea,0xff,40}, {44,0,1,42,0xea,0xfc,20},
+    // Real-world Basic VHT-MCS+NSS sets: 1SS field 0 (0xff00/0xfff0) keeps VHT80; only 1SS = 3 refuses.
+    {44,5,1,42,0xea,0x00,80}, {44,5,1,42,0xea,0xf0,80}};
   for (unsigned i = 0; i < COUNT(offers); i++) {
     struct Beacon vhtAp = {.channel=offers[i].channel, .ht40=true, .vht=true, .vht80=true};
     htAssoc[86] = offers[i].channel; htAssoc[87] = offers[i].side; htAssoc[114] = offers[i].rx;
@@ -6382,7 +6688,10 @@ static int selftest(void) {
   htAssoc[58] = 0;
   if (associationWmm(htAssoc, 112, &htAp)) return 1;
   htAssoc[58] = 0x62; htSgiTest = true;
+  if (!associationWmm(htAssoc, 112, &htAp)) return 1; // HT40 short GI needs the AP's SGI40 bit.
+  htAssoc[58] = 2;
   if (associationWmm(htAssoc, 112, &htAp)) return 1;
+  htAssoc[58] = 0x62;
   htSgiTest = false;
   htTest = false;
   puts("PASS: HT association complete profile, truncation, protection/basic MCS, channel and duplicate guards");
@@ -6856,13 +7165,17 @@ static int selftest(void) {
   if (decodeWmm(wmm + 2, 24, &wideAp)) return 1;
   struct Beacon lowAp = wideAp; // The same AP on 2.4 GHz: HT20 only.
   lowAp.channel = lowAp.htOperation[0] = 11; lowAp.htOperation[1] = 0; lowAp.rates[0] = 0x82; lowAp.rateCount = 1;
-  const struct { int signal; unsigned failures, width; int score; bool firmware; } choices[] = {
-    {-70,0,80,-49,true}, {-80,0,80,-59,true}, {-81,0,20,-66,true}, {-70,1,20,-65,true}, {-70,2,20,-85,false}, {-70,3,0,INT_MIN,false}};
+  // Ladder: VHT80 needs -78 dBm, 40 MHz -82 dBm; each failure drops one step (80 -> 40 -> HT20 -> legacy).
+  const struct { int signal; unsigned failures, width; int score; bool firmware, vht; } choices[] = {
+    {-70,0,80,-49,true,true}, {-78,0,80,-57,true,true}, {-79,0,40,-61,true,false},
+    {-82,0,40,-64,true,false}, {-83,0,20,-68,true,false}, {-70,1,40,-62,true,true},
+    {-70,2,20,-75,true,false}, {-70,3,20,-95,false,false}, {-70,4,0,INT_MIN,false,false}};
   for (unsigned i = 0; i < COUNT(choices); i++) {
     struct Beacon ap = wideAp; ap.signalDbm = choices[i].signal;
     int score = autoScore(&ap, choices[i].failures);
     if (score != choices[i].score || (score != INT_MIN && (apWidth(&ap) != choices[i].width ||
-        ap.vht != (choices[i].width == 80) || ap.htFirmware != choices[i].firmware))) return 1;
+        ap.vht != choices[i].vht || ap.vht80 != (choices[i].width == 80) ||
+        ap.htFirmware != choices[i].firmware))) return 1;
   }
   struct Beacon ap40 = wideAp, dfsAp = wideAp, openAp = wideAp, legacyAp = wideAp;
   ap40.hasVht = false; dfsAp.channel = dfsAp.htOperation[0] = 100; openAp.rsnLength = 0; legacyAp.hasWmm = false;
@@ -6912,7 +7225,7 @@ static int selftest(void) {
   if (managementFrame(txFrame, &ap, own, 0)) return 1;
   ap.hasHt = ap.hasHtOperation = true;
   ap.htMcs[0] = 255; ap.htOperation[0] = 1;
-  const uint8_t expectedHt[28] = {45,26,0x2c,0,31,255,0,0,0,0,0,0,0,0,0,72,0,1};
+  const uint8_t expectedHt[28] = {45,26,0x2c,1,31,255,0,0,0,0,0,0,0,0,0,72,0,1}; // 1SS RX STBC.
   if (managementFrame(txFrame, &ap, own, 0) != 148 ||
       memcmp(txFrame + 120, expectedHt, sizeof(expectedHt))) return 1;
   htSgiTest = true;
@@ -6926,14 +7239,14 @@ static int selftest(void) {
   ap.ht40 = true; ap.channel = ap.htOperation[0] = 36;
   ap.htCapabilities = 2; ap.htOperation[1] = 5;
   memcpy(ap.rates, (uint8_t[8]){0x8c,18,0x98,36,0xb0,72,96,108}, 8); ap.rateCount = 8;
-  const uint8_t expectedHt40[28] = {45,26,0x6e,0,31,255,0,0,0,0,0,0,0,0,0,150,0,1};
+  const uint8_t expectedHt40[28] = {45,26,0x6e,1,31,255,0,0,0,0,0,0,0,0,0,150,0,1};
   if (managementFrame(txFrame, &ap, own, 0) != 142 ||
       memcmp(txFrame + 114, expectedHt40, sizeof(expectedHt40))) return 1;
   ap.vht = ap.hasVht = ap.hasVhtOperation = true; ap.vhtRxMap = 0xffea;
   memcpy(ap.vhtOperation, (uint8_t[5]){1,42,0,0xfc,0xff}, 5);
-  uint8_t expectedVht[] = {191,12,0,0,0x80,1,0xfe,0xff,0x86,1,0xfe,0xff,0x86,1, 127,8,0,0,0,0,0,0,0,0x40, 199,1,1};
+  uint8_t expectedVht[] = {191,12,0,1,0x80,1,0xfe,0xff,0x86,1,0xfe,0xff,0x86,1, 127,8,0,0,0,0,0,0,0,0x40, 199,1,1}; // 1SS RX STBC.
   if (managementFrame(txFrame, &ap, own, 0) != 142 + 27 || memcmp(txFrame + 142, expectedVht, 27)) return 1;
-  ap.vht80 = true; expectedVht[2] = 0x20;
+  ap.vht80 = true; expectedVht[2] = 0x20; // SGI80.
   if (managementFrame(txFrame, &ap, own, 0) != 142 + 14 || memcmp(txFrame + 142, expectedVht, 14)) return 1;
   ap = beforeWide;
   htTest = false; qosTest = false;
@@ -6971,7 +7284,7 @@ static int selftest(void) {
     (void)decodeBeacon(record, length, &beacon);
   }
   puts("PASS: conditional radio tables, RX descriptor bounds and beacon IE bounds");
-  return phyDmSelftest() || hwAccelSelftest() || ipv6Selftest() || modesSelftest() || monitorSelftest() || monTxSelftest() || securitySelftest() || ccmpSelftest() || nd6Selftest() || dhcpSelftest() || leaseSelftest() || ipSelftest() || benchSelftest() || blockAckSelftest() || txBlockAckSelftest() || wpaSelftest();
+  return phyDmSelftest() || hwAccelSelftest() || ipv6Selftest() || modesSelftest() || monitorSelftest() || monTxSelftest() || securitySelftest() || ccmpSelftest() || throughputSelftest() || nd6Selftest() || dhcpSelftest() || leaseSelftest() || ipSelftest() || benchSelftest() || blockAckSelftest() || txBlockAckSelftest() || wpaSelftest();
 }
 
 static bool removed; // Set by rxFailure; cleared by any register success or a reopen.
@@ -8003,6 +8316,50 @@ static int sendLeased(libusb_device_handle *usb, struct WpaSession *w, struct Le
   return sendProtected(usb, w, dest, payload, length);
 }
 
+// Append one prepared MPDU to the USB TX batch, submitting it when the batch is full.
+static int txBatchAppend(libusb_device_handle *usb, struct TxAggBatch *b,
+                         const uint8_t *pkt, size_t length) {
+  if (!txAggAppend(b, pkt, length)) {
+    size_t aggLength = txAggFinalize(b);
+    int result = txAsyncSubmit(usb, 0x08, b->buf, aggLength);
+    if (result < 0) return result;
+    txAggReset(b);
+    if (!txAggAppend(b, pkt, length)) return LIBUSB_ERROR_INVALID_PARAM;
+  }
+  return 0;
+}
+
+// Flush pending small MSDUs: 2+ become one A-MSDU MPDU, a lone one stays a plain QoS MPDU.
+static int txPendingFlush(libusb_device_handle *usb, struct WpaSession *w,
+                          struct TxPending *p, struct TxAggBatch *b) {
+  if (!p->count) return 0;
+  uint8_t txPkt[4096];
+  // One MSDU drops its 14-byte A-MSDU subframe header and goes out as a plain QoS MPDU.
+  size_t txLen = p->count > 1 ? ccmpEncryptAmsdu(w, p, txPkt) :
+    ccmpEncrypt(w, p->dest, p->plain + 14, p->length - 14, 0, txPkt);
+  forced_memzero(p, sizeof(*p));
+  int result = txLen ? txBatchAppend(usb, b, txPkt, txLen) : LIBUSB_ERROR_OTHER;
+  forced_memzero(txPkt, sizeof(txPkt));
+  return result;
+}
+
+static int txQueuePayload(libusb_device_handle *usb, struct WpaSession *w,
+                          struct TxPending *p, struct TxAggBatch *b,
+                          const uint8_t dest[6], const uint8_t *payload, size_t length) {
+  if (amsduAppend(p, w, dest, payload, length)) return 0;
+  int result = txPendingFlush(usb, w, p, b);
+  if (result < 0) return result;
+  if (amsduAppend(p, w, dest, payload, length)) return 0;
+  uint8_t txPkt[4096];
+  size_t txLen = ccmpEncrypt(w, dest, payload, length, w->ap->qosEnabled ? 0 : -1, txPkt);
+  if (!txLen) { forced_memzero(txPkt, sizeof(txPkt)); return LIBUSB_ERROR_OTHER; }
+  result = txBatchAppend(usb, b, txPkt, txLen);
+  forced_memzero(txPkt, sizeof(txPkt));
+  if (result == 0 && w->ap->htEnabled && w->ap->htFirmware && !w->txBa.at)
+    w->txBa.at = monotonicMs() + BA_ASK_MS;
+  return result;
+}
+
 static int ipTest(libusb_device_handle *usb, struct WpaSession *w, struct LeaseState *s,
                   unsigned dataMode) {
   bool tunnelMode = dataMode == 3, renewTest = dataMode == 4;
@@ -8031,6 +8388,7 @@ static int ipTest(libusb_device_handle *usb, struct WpaSession *w, struct LeaseS
   uint64_t heartbeatAt = 0, arpReplyWindow = 0, nextSendAt = 0;
   uint64_t toHost = 0, toRadio = 0, dropped = 0;
   uint64_t start = monotonicMs(), previous = start;
+  struct TxPending pending = {0};
   int result = LIBUSB_ERROR_TIMEOUT;
   puts(tunnelMode ? "Tunnel test: probing lease ownership and resolving gateway before interface setup" :
     "IP test: probing lease ownership, resolving gateway, then up to three DNS queries");
@@ -8239,17 +8597,9 @@ rxWait:
           if (!mac6) { dropped++; continue; }
           result = checkLease(s, monotonicMs());
           if (result < 0) { forced_memzero(frame, sizeof(frame)); forced_memzero(payload, sizeof(payload)); goto done; }
-          uint8_t txPkt[4096];
-          size_t txLen = ccmpEncrypt(w, mac6, payload, len6, w->ap->qosEnabled ? 0 : -1, txPkt);
+          int queued = txQueuePayload(usb, w, &pending, &txBatch, mac6, payload, len6);
           forced_memzero(frame, sizeof(frame)); forced_memzero(payload, sizeof(payload));
-          if (!txLen) { result = LIBUSB_ERROR_OTHER; goto done; }
-          if (!txAggAppend(&txBatch, txPkt, txLen)) {
-            size_t aggLen = txAggFinalize(&txBatch);
-            result = txAsyncSubmit(usb, 0x08, txBatch.buf, aggLen);
-            if (result < 0) goto done;
-            txAggReset(&txBatch);
-            (void)txAggAppend(&txBatch, txPkt, txLen);
-          }
+          if (queued < 0) { result = queued; goto done; }
           toRadio++;
           continue;
         }
@@ -8279,22 +8629,13 @@ rxWait:
         }
         result = checkLease(s, monotonicMs());
         if (result < 0) { forced_memzero(frame, sizeof(frame)); forced_memzero(payload, sizeof(payload)); goto done; }
-        uint8_t txPkt[4096];
-        size_t txLen = ccmpEncrypt(w, mac, payload, length, w->ap->qosEnabled ? 0 : -1, txPkt);
+        int queued = txQueuePayload(usb, w, &pending, &txBatch, mac, payload, length);
         forced_memzero(frame, sizeof(frame)); forced_memzero(payload, sizeof(payload));
-        if (!txLen) { result = LIBUSB_ERROR_OTHER; goto done; }
-        if (!usb || !usbContext) {
-          result = transmitFrame(usb, 0x08, txPkt, txLen);
-          if (result < 0) goto done;
-        } else if (!txAggAppend(&txBatch, txPkt, txLen)) {
-          size_t aggLen = txAggFinalize(&txBatch);
-          result = txAsyncSubmit(usb, 0x08, txBatch.buf, aggLen);
-          if (result < 0) goto done;
-          txAggReset(&txBatch);
-          (void)txAggAppend(&txBatch, txPkt, txLen);
-        }
+        if (queued < 0) { result = queued; goto done; }
         toRadio++;
       }
+      result = txPendingFlush(usb, w, &pending, &txBatch);
+      if (result < 0) goto done;
       if (txBatch.count) {
         size_t aggLen = txAggFinalize(&txBatch);
         result = txAsyncSubmit(usb, 0x08, txBatch.buf, aggLen);
@@ -8492,6 +8833,7 @@ rxWait:
     }
   }
 done:
+  forced_memzero(&pending, sizeof(pending));
   txAsyncStop(usb);
   if (w->hwCryptoActive) {
     (void)camEnableEngine(usb, false);
@@ -8807,20 +9149,21 @@ static int joinTest(libusb_device_handle *usb, const uint8_t efuse[512], const s
   ap->open = secCfg.openMode;
   if (!ap->open && !selectApSecurity(ap, &ap->selectedKeyMgmt, &ap->selectedMfp, &ap->saeH2e))
     return LIBUSB_ERROR_NOT_SUPPORTED;
-  if (ap->ht40 && (!htTest || ap->htShortGi || (ap->htFirmware ? ap->htAdaptive : ap->vht)))
-    return LIBUSB_ERROR_NOT_SUPPORTED;
+  if (ap->ht40 && !htTest) return LIBUSB_ERROR_NOT_SUPPORTED;
   unsigned htPowerCh = ap->channel;
   if (ap->ht40 && band24(ap->channel)) {
     unsigned c, s;
     if (capturePlanEx(ap->channel, 40, htSecondaryDir(ap), &c, &s)) htPowerCh = c;
   }
   int htPower = txPower(efuse, htPowerCh, ap->ht40 ? POWER_HT40 : POWER_HT20);
+  if (ap->ht40 && ap->vht80) {
+    int widePower = txPower(efuse, ap->channel, POWER_VHT80);
+    if (widePower < htPower) htPower = widePower;
+  }
   if (ap->ht40 && ap->htFirmware) {
     // Firmware may select a narrower width. One TXAGC bank must respect every width cap.
     int narrowPower = txPower(efuse, ap->channel, POWER_HT20);
     if (narrowPower < htPower) htPower = narrowPower;
-    int widePower = ap->vht80 ? txPower(efuse, ap->channel, POWER_VHT80) : htPower;
-    if (widePower < htPower) htPower = widePower;
   }
   if (htTest && (!htTarget(ap, htSgiTest) || htPower < 0))
     return LIBUSB_ERROR_NOT_SUPPORTED;
@@ -8982,7 +9325,7 @@ static int joinTest(libusb_device_handle *usb, const uint8_t efuse[512], const s
       }
       if (result == 0 && ap->vht) { // rtw88xxa rate table 10; the MAC table leaves it empty.
         result = writeReg(usb, 0x44c, 4, 0x10);
-        if (result == 0) result = writeReg(usb, 0x450, 4, 0x003ff000);
+        if (result == 0) result = writeReg(usb, 0x450, 4, ((1u << vhtRates(ap)) - 1) << 12);
       }
       if (result == 0) {
         ap->htEnabled = true;
@@ -8996,8 +9339,8 @@ static int joinTest(libusb_device_handle *usb, const uint8_t efuse[512], const s
     }
     if (result == 0 && ap->htFirmware) {
       uint8_t command[8];
-      if (!ap->htEnabled || !firmwareRaCommand(ap->channel, apWidth(ap), ap->vht ? vhtRates(ap) : 0, ap->vht80 ?
-            ap->vhtCapabilities & 0x20 : ap->htCapabilities & (ap->ht40 ? 0x40u : 0x20u), command))
+      if (!ap->htEnabled || !firmwareRaCommand(ap->channel, apWidth(ap), ap->vht ? vhtRates(ap) : 0,
+            sgiSupported(ap), command))
         result = LIBUSB_ERROR_NOT_SUPPORTED;
       else {
         firmwareConnected = true; // Attempt disconnect even if command consumption fails.
@@ -9098,8 +9441,8 @@ static int prepareWide(libusb_device_handle *usb, const uint8_t efuse[512], cons
   unsigned center, subchannel, threshold;
   unsigned width = apWidth(ap);
   int secDir = htSecondaryDir(ap);
-  if (!ap->ht40 || ap->htShortGi || (ap->htFirmware && ap->htAdaptive) ||
-      !htTarget(ap, false) || !capturePlanEx(ap->channel, width, secDir, &center, &subchannel) ||
+  if (!ap->ht40 || !htTarget(ap, ap->htShortGi) ||
+      !capturePlanEx(ap->channel, width, secDir, &center, &subchannel) ||
       txPower(efuse, band24(ap->channel) ? center : ap->channel, POWER_HT40) < 0 ||
       (ap->vht80 && txPower(efuse, ap->channel, POWER_VHT80) < 0))
     return LIBUSB_ERROR_NOT_SUPPORTED;

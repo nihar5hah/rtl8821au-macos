@@ -173,6 +173,31 @@ static int hwAccelSelftest(void) {
   // Verify TX_AGG_MAX_NUM (6) cap.
   for (unsigned k = 2; k < TX_AGG_MAX_NUM; k++) HW_CHECK(txAggAppend(&batch, p1, sizeof(p1)));
   HW_CHECK(!txAggAppend(&batch, p1, sizeof(p1)));
+  // 4. Six distinct MPDUs: the finalized OUT buffer walks back to every intact sub-packet.
+  struct TxAggBatch full;
+  txAggReset(&full);
+  for (unsigned k = 0; k < TX_AGG_MAX_NUM; k++) {
+    uint8_t pkt[40 + 69];
+    memset(pkt, 0, sizeof(pkt));
+    txDescriptor(pkt, 64 + k, 36, 0);
+    memset(pkt + 40, (uint8_t)(0xa0 + k), 64 + k);
+    HW_CHECK(txAggAppend(&full, pkt, 40 + 64 + k));
+  }
+  size_t fullLength = txAggFinalize(&full);
+  HW_CHECK(full.buf[31] == TX_AGG_MAX_NUM);
+  size_t offset = 0, lastEnd = 0;
+  for (unsigned k = 0; k < TX_AGG_MAX_NUM; k++) {
+    uint8_t *pkt = full.buf + offset;
+    size_t pktLength = 40 + WPA_GET_LE16(pkt);
+    HW_CHECK(pktLength == 104 + k && offset + pktLength <= fullLength);
+    uint16_t sum = 0;
+    for (unsigned j = 0; j < 32; j += 2) sum ^= WPA_GET_LE16(pkt + j);
+    HW_CHECK(!sum);
+    for (unsigned j = 0; j < 64 + k; j++) HW_CHECK(pkt[40 + j] == (uint8_t)(0xa0 + k));
+    lastEnd = offset + pktLength;
+    offset = (lastEnd + 7) & ~(size_t)7;
+  }
+  HW_CHECK(fullLength == lastEnd); // No trailing pad after the last sub-packet.
 #undef HW_CHECK
   puts("PASS: HW AES Security CAM word encoding, TX/RX offload PN replay, and USB TX aggregation");
   return 0;

@@ -65,6 +65,7 @@ static struct {
   uint64_t benchPn;
   unsigned blockAck, sequence; // bench: 0 off, 1 request due, 2 reply due, 3 agreed.
   unsigned txAsked; // ADDBA requests from the driver; bench answers each one.
+  unsigned txAggregates; // Bulk OUTs that carried more than one MPDU (USB TX aggregation).
   bool txAnswerDue, txRefuse, txAgreed;
   const char *ring; // Scripted completions; see ringFinish.
   unsigned ringSerial, ringPolls, submits, submitFailAt, idlePasses;
@@ -194,39 +195,54 @@ static int benchTransfer(unsigned char endpoint, unsigned char *data, int length
            WPA_GET_LE16(data + 71) == w->txSeq[0] << 4);
     fake.txAnswerDue = true; *actual = length; return 0;
   }
-  if (endpoint == 0x08) {
-    fake.tx++; *actual = length;
+  if (endpoint == 0x08) { // One or more MPDUs packed into a USB TX aggregate (byte 31 = count).
     if (!length) return 0;
-    assert(WPA_GET_LE32(data + 8) == (fake.txAgreed ? 0x00501000u : 0) &&
-           WPA_GET_LE32(data + 12) == (fake.txAgreed ? 0x002a1000u : 0) &&
-           WPA_GET_LE32(data + 16) >> 24 == (fake.txAgreed ? 4u : 0)); // RTS at 6M.
-    const uint8_t *iv = data + 66;
-    uint64_t pn = iv[0] | (uint64_t)iv[1] << 8 | (uint64_t)WPA_GET_LE32(iv + 4) << 16;
-    uint8_t aad[24], nonce[13], tag[8];
-    size = (size_t)length - 40 - 26 - 16;
-    assert(size <= sizeof(plain));
-    size_t a = ccmpHeader(data + 40, 26, pn, aad, nonce);
-    memcpy(tag, data + length - 8, 8);
-    assert(a && !ccm(false, w->keys[4], nonce, aad, a, iv + 8, size, plain, tag));
-    if (WPA_GET_BE16(plain + 6) == 0x0806) {
-      uint32_t target = WPA_GET_BE32(plain + 32);
-      if (target == 0x0a000002) return 0; // Ownership probe: address is free.
-      arpPacket(plain, 2, w->ap->bssid, target, w->own, 0x0a000002);
-    } else {
-      assert(!memcmp(data + 56, w->ap->bssid, 6) && WPA_GET_BE32(plain + 24) == 0x0a000003);
-      if (plain[17] == 17) {
-        if (fake.benchSocket >= 0) (void)send(fake.benchSocket, plain + 36, size - 36, 0);
-        return 0;
+    *actual = length;
+    unsigned count = data[31] ? data[31] : 1;
+    assert(count >= 1 && count <= TX_AGG_MAX_NUM);
+    size_t offset = 0;
+    for (unsigned sub = 0; sub < count; sub++) {
+      const uint8_t *pkt = data + offset;
+      size_t pktLength = 40 + WPA_GET_LE16(pkt);
+      assert(offset + pktLength <= (size_t)length && pkt[64] == 0);
+      fake.tx++;
+      assert(WPA_GET_LE32(pkt + 8) == (fake.txAgreed ? 0x00501000u : 0) &&
+             WPA_GET_LE32(pkt + 12) == (fake.txAgreed ? 0x002a1000u : 0) &&
+             WPA_GET_LE32(pkt + 16) >> 24 == (fake.txAgreed ? 4u : 0)); // RTS at 6M.
+      const uint8_t *iv = pkt + 66;
+      uint64_t pn = iv[0] | (uint64_t)iv[1] << 8 | (uint64_t)WPA_GET_LE32(iv + 4) << 16;
+      uint8_t aad[24], nonce[13], tag[8];
+      size = pktLength - 40 - 26 - 16;
+      assert(size <= sizeof(plain));
+      size_t a = ccmpHeader(pkt + 40, 26, pn, aad, nonce);
+      memcpy(tag, pkt + pktLength - 8, 8);
+      assert(a && !ccm(false, w->keys[4], nonce, aad, a, iv + 8, size, plain, tag));
+      if (WPA_GET_BE16(plain + 6) == 0x0806) {
+        uint32_t target = WPA_GET_BE32(plain + 32);
+        if (target == 0x0a000002) { // Ownership probe: address is free.
+          offset = (offset + pktLength + 7) & ~(size_t)7;
+          continue;
+        }
+        arpPacket(plain, 2, w->ap->bssid, target, w->own, 0x0a000002);
+      } else {
+        assert(!memcmp(pkt + 56, w->ap->bssid, 6) && WPA_GET_BE32(plain + 24) == 0x0a000003);
+        if (plain[17] == 17) {
+          if (fake.benchSocket >= 0) (void)send(fake.benchSocket, plain + 36, size - 36, 0);
+          offset = (offset + pktLength + 7) & ~(size_t)7;
+          continue;
+        }
+        assert(plain[17] == 1 && plain[28] == 8);
+        uint8_t reply[1504]; memcpy(reply + 4, plain + 8, size - 8);
+        reply[24] = 0; WPA_PUT_BE16(reply + 26, 0);
+        benchFrame(reply, 0x0a000003, 0x0a000002, 1, size - 28);
+        memcpy(plain + 8, reply + 4, size - 8);
       }
-      assert(plain[17] == 1 && plain[28] == 8);
-      uint8_t reply[1504]; memcpy(reply + 4, plain + 8, size - 8);
-      reply[24] = 0; WPA_PUT_BE16(reply + 26, 0);
-      benchFrame(reply, 0x0a000003, 0x0a000002, 1, size - 28);
-      memcpy(plain + 8, reply + 4, size - 8);
+      assert(tail - head < COUNT(waiting));
+      memcpy(waiting[tail % COUNT(waiting)], plain, size); sizes[tail++ % COUNT(waiting)] = size;
+      assert(write(benchEvents[1], "", 1) == 1);
+      offset = (offset + pktLength + 7) & ~(size_t)7;
     }
-    assert(tail - head < COUNT(waiting));
-    memcpy(waiting[tail % COUNT(waiting)], plain, size); sizes[tail++ % COUNT(waiting)] = size;
-    assert(write(benchEvents[1], "", 1) == 1);
+    if (count > 1) fake.txAggregates++;
     return 0;
   }
   if (endpoint == 0x09) { // The ADDBA response leaves before any aggregated data arrives.
@@ -633,37 +649,47 @@ int LIBUSB_CALL libusb_bulk_transfer(libusb_device_handle *usb, unsigned char en
       assert(fake.negotiating->ap->htFirmware && length == 73 && data[65] == 0 && ++fake.txAsked <= 3);
       *actual = length; return 0;
     }
-    if (endpoint == 0x08) {
-      fake.tx++;
-      assert(fake.negotiating->state == WPA_COMPLETED);
-      bool qos = fake.negotiating->ap->qosEnabled;
-      if (fake.negotiating->ap->htFirmware) {
-        assert(WPA_GET_LE32(data + 20) == 0x20 && !WPA_GET_LE32(data + 8) &&
-               !WPA_GET_LE32(data + 12));
-      }
-      if (fake.configured) {
-        bool arp = fake.localPeer && fake.tx == 5;
-        unsigned payloadLength = arp ? 36 : 65;
-        bool second = fake.general && !fake.localPeer && fake.tx == 6;
-        bool group = fake.general && !fake.localPeer && fake.tx == 7;
-        bool broadcast = fake.general && !fake.localPeer && fake.tx >= 8 && fake.tx <= 9;
-        assert(fake.paused && fake.resume && (broadcast || group || second || fake.tx == (fake.localPeer && !arp ? 6u : 5u)) &&
-               length == (int)(40 + (qos ? 26 : 24) + 16 + payloadLength));
-        uint8_t aad[24], nonce[13], tag[8], plain[65];
-        size_t a = ccmpHeader(data + 40, qos ? 26 : 24, fake.tx, aad, nonce);
-        memcpy(tag, data + length - 8, 8);
-        assert(a && ccm(false, fake.negotiating->keys[4], nonce, aad, a,
-          data + (qos ? 74 : 72), payloadLength, plain, tag) == 0);
-        if (arp) assert(WPA_GET_BE16(plain + 14) == 1 && WPA_GET_BE32(plain + 32) == 0x0a000003);
-        else {
-          assert(!memcmp(plain, broadcast ? fake.broadcast[fake.tx - 8] :
-            group ? fake.multicast : second ? fake.second : fake.expected, 65));
-          const uint8_t *destination = broadcast ? (uint8_t[]){255,255,255,255,255,255} :
-            group ? (uint8_t[]){1,0,0x5e,0,0,0xfb} :
-            (uint8_t[]){2,0,0,0,0,fake.localPeer ? 3 : 1};
-          assert(!memcmp(data + 56, destination, 6));
+    if (endpoint == 0x08) { // One or more MPDUs packed into a USB TX aggregate (byte 31 = count).
+      unsigned count = data[31] ? data[31] : 1;
+      assert(count >= 1 && count <= TX_AGG_MAX_NUM);
+      size_t offset = 0;
+      for (unsigned sub = 0; sub < count; sub++) {
+        const uint8_t *pkt = data + offset;
+        size_t pktLength = 40 + WPA_GET_LE16(pkt);
+        assert(offset + pktLength <= (size_t)length);
+        fake.tx++;
+        assert(fake.negotiating->state == WPA_COMPLETED);
+        bool qos = fake.negotiating->ap->qosEnabled;
+        if (fake.negotiating->ap->htFirmware) {
+          assert(WPA_GET_LE32(pkt + 20) == 0x20 && !WPA_GET_LE32(pkt + 8) &&
+                 !WPA_GET_LE32(pkt + 12));
         }
-      } else assert(fake.tx <= 4 && length == (qos ? 118 : 116));
+        if (fake.configured) {
+          bool arp = fake.localPeer && fake.tx == 5;
+          unsigned payloadLength = arp ? 36 : 65;
+          bool second = fake.general && !fake.localPeer && fake.tx == 6;
+          bool group = fake.general && !fake.localPeer && fake.tx == 7;
+          bool broadcast = fake.general && !fake.localPeer && fake.tx >= 8 && fake.tx <= 9;
+          assert(fake.paused && fake.resume && (broadcast || group || second || fake.tx == (fake.localPeer && !arp ? 6u : 5u)) &&
+                 pktLength == (size_t)(40 + (qos ? 26 : 24) + 16 + payloadLength));
+          uint8_t aad[24], nonce[13], tag[8], plain[65];
+          size_t a = ccmpHeader(pkt + 40, qos ? 26 : 24, fake.tx, aad, nonce);
+          memcpy(tag, pkt + pktLength - 8, 8);
+          assert(a && ccm(false, fake.negotiating->keys[4], nonce, aad, a,
+            pkt + (qos ? 74 : 72), payloadLength, plain, tag) == 0);
+          if (arp) assert(WPA_GET_BE16(plain + 14) == 1 && WPA_GET_BE32(plain + 32) == 0x0a000003);
+          else {
+            assert(!memcmp(plain, broadcast ? fake.broadcast[fake.tx - 8] :
+              group ? fake.multicast : second ? fake.second : fake.expected, 65));
+            const uint8_t *destination = broadcast ? (uint8_t[]){255,255,255,255,255,255} :
+              group ? (uint8_t[]){1,0,0x5e,0,0,0xfb} :
+              (uint8_t[]){2,0,0,0,0,fake.localPeer ? 3 : 1};
+            assert(!memcmp(pkt + 56, destination, 6));
+          }
+        } else assert(fake.tx <= 4 && pktLength == (size_t)(qos ? 118 : 116));
+        offset = (offset + pktLength + 7) & ~(size_t)7;
+      }
+      if (count > 1) fake.txAggregates++;
       *actual = length;
       return 0;
     }
@@ -1448,7 +1474,7 @@ int main(int argc, char **argv) {
     if (invalid == 0) badWide.ht40 = false;
     if (invalid == 1) badWide.htShortGi = true;
     if (invalid == 2) badWide.htCapabilities = 0;
-    if (invalid == 3) badWide.htFirmware = badWide.htAdaptive = true;
+    if (invalid == 3) { badWide.htShortGi = true; badWide.htCapabilities = 0x20; } // SGI20 only, no SGI40.
     if (invalid == 4) badWide.channel = 40;
     if (invalid == 5) badWide.htOperation[1] = 0;
     if (invalid == 6) badWide.htOperation[1] = 7; // Secondary on the wrong side.
@@ -1456,6 +1482,11 @@ int main(int argc, char **argv) {
     assert(prepareWide(NULL, invalidEfuse, &badWide) == LIBUSB_ERROR_NOT_SUPPORTED);
     assert(!fake.controls);
   }
+  // Firmware rate control with the adaptive flag and HT40 short GI (AP SGI40) is accepted on the wide path.
+  reset(); fake.registerIo = true; fake.iqWidth = 40; fake.registers[0x41a] = 0x30;
+  struct Beacon wideSgi = wide;
+  wideSgi.htShortGi = true; wideSgi.htCapabilities = 0x42; wideSgi.htFirmware = wideSgi.htAdaptive = true;
+  assert(prepareWide(NULL, wideEfuse, &wideSgi) == 0 && fake.registers[0x522] == 0xff);
   reset();
   struct Beacon wider = wide;
   wider.vht = wider.vht80 = wider.hasVht = wider.hasVhtOperation = wider.htFirmware = true; wider.vhtRxMap = 0xffea;
@@ -1685,7 +1716,7 @@ int main(int argc, char **argv) {
     if (udpPeer) {
       assert(bench.up.measured && bench.up.received && bench.up.received <= bench.up.sent);
       assert(bench.down.measured && bench.down.received && bench.down.received <= bench.down.sent);
-      assert(!bench.echo.measured && usbOut.frames > bench.up.received);
+      assert(!bench.echo.measured && usbOut.frames && fake.txAggregates); // Upload used packed USB OUTs.
       assert(fake.blockAck == 3 && w.baStats.accepted == 1 && w.baStats.held && !w.baStats.missing &&
              !w.baStats.timeouts && !w.baStats.late && !w.baStats.discarded &&
              w.baStats.mpdus == fake.sequence - 4090 && w.rxPn[4][0] == fake.benchPn);
