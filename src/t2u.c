@@ -45,6 +45,7 @@
 #include "utils/eloop.h"
 #include "rtl8821a-tables.h"
 #include "t2u_kvr.h"
+#include "t2u_csa.h"
 
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 static volatile sig_atomic_t interrupted;
@@ -61,6 +62,7 @@ static bool htSgiTest;
 static bool ht40Test;
 static bool vhtTest, vht80Test; // vht40-* and vht80-* commands: fw40-* plus these.
 static bool autoTest; // connect and auto-bench: radioTest picks the access point and its mode.
+static bool dfsClientOptIn; // --dfs-client: STA join on DFS 5 GHz after hearing beacons (no-IR join).
 static uint64_t sessionReadyAt; // When this session's tunnel opened; 0 before that.
 static bool pairwiseRekeyTest;
 static bool qosReportTest;
@@ -600,6 +602,13 @@ static bool managedChannel(unsigned channel) {
 }
 
 static bool apChannel(unsigned channel) { return managedChannel(channel); }
+
+// Station transmit channels: normal managed channels plus DFS 52..144 only with --dfs-client.
+// This is client no-IR on an already-radiating BSS heard in beacons (never AP/IBSS/inject).
+static bool stationTxChannel(unsigned ch) {
+  return managedChannel(ch) ||
+    (dfsClientOptIn && ch >= 52 && ch <= 144 && ch % 4 == 0 && captureChannel(ch));
+}
 
 static unsigned channelFrequency(unsigned channel) {
   if (channel == 14) return 2484;
@@ -1462,7 +1471,7 @@ static bool sgiSupported(const struct Beacon *ap) {
 static bool htTarget(const struct Beacon *ap, bool shortGi) {
   unsigned center, side;
   int secDir = htSecondaryDir(ap);
-  if (ap->ht40 && (!managedChannel(ap->channel) || !(ap->htCapabilities & 2) ||
+  if (ap->ht40 && (!stationTxChannel(ap->channel) || !(ap->htCapabilities & 2) ||
       !secDir || !capturePlanEx(ap->channel, 40, secDir, &center, &side) ||
       (ap->htOperation[1] & 7) != (side == 2 ? 5 : 7))) return false;
   if (ap->vht ? !vhtTarget(ap) : ap->vht80) return false;
@@ -1648,6 +1657,50 @@ static int txPower(const uint8_t efuse[512], unsigned channel, enum PowerRate ra
   return index >= 0 && index <= 63 ? index : -1;
 }
 
+// Conservative DFS 5 GHz power index from factory 5G per-group PG base (0x22+group).
+// rtw_get_channel_group() in rtw88 phy.c: 52..58->2, 60..64->3, 100..106->4, 108..114->5,
+// 116..122->6, 124..130->7, 132..138->8, 140..144->9. Uses the same 5G PG bases (24/26)
+// and 80 MHz block average as txPower(), then hard-caps base index at 20 units (10 dBm)
+// so ratePower()'s DFS caps never exceed rtw8821a_txpwr_lmt minimums across FCC/ETSI/MKK.
+static int dfsTxPowerSafe(const uint8_t efuse[512], unsigned channel, enum PowerRate rate) {
+  if (!efuse || (unsigned)rate > POWER_VHT80 || rate == POWER_CCK || channel < 52 || channel > 144 ||
+      channel % 4 != 0 || !captureChannel(channel)) return -1;
+  unsigned group = channel <= 58 ? 2 : channel <= 64 ? 3 : channel <= 106 ? 4 : channel <= 114 ? 5 :
+    channel <= 122 ? 6 : channel <= 130 ? 7 : channel <= 138 ? 8 : 9;
+  const uint8_t *block = efuse + 0x22 + (group & ~1u);
+  if (efuse[0x22 + group] > 63 || (rate == POWER_VHT80 && (block[0] > 63 || block[1] > 63)))
+    return -1;
+  int base = rate == POWER_VHT80 ? (block[0] + block[1]) / 2 : efuse[0x22 + group];
+  int nibble = rate == POWER_OFDM ? efuse[0x30] & 15 : rate == POWER_VHT80 ? efuse[0x36] >> 4 :
+    rate == POWER_HT20 ? efuse[0x30] >> 4 : 0;
+  int diff = (rate == POWER_HT40) ? 0 : nibble >= 8 ? nibble - 16 : nibble;
+  int pgBase = rate >= POWER_HT20 ? 24 : 26;
+  int index = base + diff + 20 - pgBase;
+  if (index < 0) index = 0;
+  if (index > 20) index = 20; // Hard cap base index at 20 units (10 dBm) before per-rate extra.
+  return index;
+}
+
+static unsigned dfsRateCap(unsigned channel, bool ht40, bool vht80, unsigned rate) {
+  // Minimum regional limits across FCC/ETSI/MKK in rtw8821a_txpwr_lmt above 10 dBm (20 half-dBm).
+  // Channels 144/142/138 are absent from the table, so use the tightest adjacent limit.
+  if (rate >= 44 && vht80) return 0; // bw=2 centers 58/106/122 min=20 (10 dBm).
+  if (ht40 && rate >= 12) {
+    if (channel == 60 || channel == 64 || channel == 100 || channel == 104 || channel >= 140)
+      return 4; // bw=1 centers 62/102 min=24 (12 dBm); 142 absent.
+    return 10; // bw=1 centers 54/110/118/126/134 min=30 (15 dBm).
+  }
+  if (channel == 64 || channel >= 140) return 6; // bw=0 ch 64/140 min=26 (13 dBm); 144 absent.
+  if (channel == 100 || channel == 104 || channel == 132 || channel == 136)
+    return 8; // bw=0 min=28 (14 dBm).
+  return 10; // bw=0 min=30 (15 dBm).
+}
+
+static int staTxPower(const uint8_t efuse[512], unsigned ch, enum PowerRate rate) {
+  return managedChannel(ch) ? txPower(efuse, ch, rate) :
+    (dfsClientOptIn ? dfsTxPowerSafe(efuse, ch, rate) : -1);
+}
+
 // rtw88 per-rate targets above txPower's 10 dBm base: rtw8821a_bb_pg capped by the
 // lowest regional limit in rtw8821a_txpwr_lmt (FCC/ETSI/MKK) for both bands.
 // 2.4 GHz: CCK up to 14 dBm (13 on ch 13), OFDM/HT20 up to 16 dBm (12-15 at band edges),
@@ -1675,7 +1728,9 @@ static int ratePower(const struct Beacon *ap, unsigned rate, int index) {
     index += (int)(add > cap ? cap : add);
   } else if ((rate >= 4 && rate <= 19) || (rate >= 44 && rate <= 53)) {
     unsigned add = extra5[rate - (rate >= 44 ? 36 : 4)];
-    unsigned cap = rate >= 44 && ap->vht80 ? (ap->channel <= 48 ? 2 : 8) : ap->ht40 && ap->channel < 44 && rate >= 12 ? 6 : 10;
+    unsigned cap = (ap->channel >= 52 && ap->channel <= 144) ?
+      dfsRateCap(ap->channel, ap->ht40, ap->vht80, rate) :
+      rate >= 44 && ap->vht80 ? (ap->channel <= 48 ? 2 : 8) : ap->ht40 && ap->channel < 44 && rate >= 12 ? 6 : 10;
     index += (int)(add > cap ? cap : add);
   }
   return index > 63 ? 63 : index;
@@ -1720,7 +1775,7 @@ static unsigned *autoFailures(const uint8_t bssid[6]) {
 static int autoScore(struct Beacon *ap, unsigned failures) {
   uint32_t edca[4];
   int signal = ap->hasSignal ? ap->signalDbm : -100;
-  if (failures > 3 || !managedChannel(ap->channel) || !supportedTarget(ap)) return INT_MIN;
+  if (failures > 3 || !stationTxChannel(ap->channel) || !supportedTarget(ap)) return INT_MIN;
   // Each failed setup drops one step: widest -> 40 MHz -> HT20 firmware -> legacy. VHT80 needs
   // -78 dBm, 40 MHz -82 dBm; without that margin the narrower mode connects reliably.
   ap->ht40 = failures <= 1 && signal >= -82;
@@ -1768,10 +1823,12 @@ static uint32_t responseRates(const struct Beacon *ap) {
 }
 
 // vht: number of VHT rates in the mask, 0 for an HT session.
-static bool firmwareRaCommand(unsigned channel, unsigned width, unsigned vht, bool shortGi, uint8_t command[8]) {
+static bool firmwareRaCommandDfs(unsigned channel, unsigned width, unsigned vht, bool shortGi,
+                                 bool allowDfs, uint8_t command[8]) {
   unsigned center, side;
   memset(command, 0, 8);
-  if (!managedChannel(channel) || !capturePlan(channel, width, &center, &side) || vht > 10 ||
+  bool channelOk = managedChannel(channel) || (allowDfs && stationTxChannel(channel));
+  if (!channelOk || !capturePlan(channel, width, &center, &side) || vht > 10 ||
       (vht ? (band24(channel) || vht < 8 || width < 40) : width == 80)) return false;
   command[0] = 0x40; // Pinned rtw88 RA_INFO, MACID0.
   // Association-only: rtw_sta_add initializes RA level1 (bits22:21), then clears it.
@@ -1780,6 +1837,10 @@ static bool firmwareRaCommand(unsigned channel, unsigned width, unsigned vht, bo
   WPA_PUT_LE32(command + 4, vht ? ((1u << vht) - 1) << 12 | 0x10u :
     0x000ff000u | (band24(channel) ? 0x15u : 0x30u)); // One stream + rtw88 legacy fallback.
   return true;
+}
+
+static bool firmwareRaCommand(unsigned channel, unsigned width, unsigned vht, bool shortGi, uint8_t command[8]) {
+  return firmwareRaCommandDfs(channel, width, vht, shortGi, false, command);
 }
 
 static void txDescriptor(uint8_t descriptor[40], size_t length, unsigned channel, unsigned queue) {
@@ -2102,6 +2163,9 @@ struct WpaSession {
   uint8_t activeProtection; // HT protection mode from the latest beacon.
   bool edcaDirty;
   uint64_t rxDataRates[128], rxDataWidths[4];
+  struct StaCsa csa; // Pending Channel Switch Announcement from AP beacons or CSA Action frames.
+  bool csaPaused; // True while HW TX queues (0x522=0xff) are held paused for mode=1 quiet or failed retune.
+  uint32_t csaOldPaused;
   struct RxBa rxBa[8]; // One per EDCA TID.
   struct RxHeld *rxLoan; // Backs the last record from nextRx until the next call.
   uint8_t baReply[BA_FRAME];
@@ -2805,6 +2869,7 @@ static bool nextRx(struct WpaSession *w, const uint8_t *buffer, size_t size, siz
 
 // USB read timeout: short while a gap may expire.
 static int rxWaitMs(const struct WpaSession *w) {
+  if (w->csa.pending) return 10;
   for (unsigned i = 0; i < COUNT(w->rxBa); i++) if (w->rxBa[i].held) return 10;
   return 100;
 }
@@ -2923,11 +2988,28 @@ static size_t receiveWpa(struct WpaSession *w, const uint8_t *frame, size_t leng
       !memcmp(frame + 16, w->ap->bssid, 6) &&
       (uint32_t)crc32(0, frame, (uInt)length - 4) == WPA_GET_LE32(frame + length - 4)) {
     int parsed = decodeBeacon(frame, length, &beacon);
+    if (now != UINT64_MAX && staCsaExpired(&w->csa, now)) w->csa.pending = false;
+    uint8_t csaMode = 0, csaCh = 0, csaCount = 0;
+    if (!parsed && now != UINT64_MAX &&
+        staCsaParseIe(frame + 36, length - 40, &csaMode, &csaCh, &csaCount) == 1 &&
+        staCsaChannelAllowed(w->ap->channel, csaCh) && stationTxChannel(csaCh)) {
+      staCsaObserve(&w->csa, csaMode, csaCh, csaCount, apWidth(w->ap), htSecondaryDir(w->ap), now);
+    }
     // The join rule also decides which live changes end the session.
     beacon.ht40 = w->ap->ht40; beacon.vht = w->ap->vht; beacon.vht80 = w->ap->vht80;
+    // If DS Params moved to our pending CSA target ahead of our retune, do not treat that
+    // one field as an unexpected AP channel change (still validate all HT/WMM parameters).
+    bool csaAhead = !parsed && w->csa.pending && beacon.channel == w->csa.targetChannel &&
+                    beacon.channel != w->ap->channel;
+    uint8_t savedHtPrimary = beacon.htOperation[0];
+    if (csaAhead) {
+      beacon.channel = w->ap->channel;
+      beacon.htOperation[0] = w->ap->channel;
+    }
     uint32_t updatedEdca[4];
     bool invalidHt = w->ap->htEnabled && (parsed || beacon.channel != w->ap->channel ||
       !htTarget(&beacon, w->ap->htShortGi));
+    beacon.htOperation[0] = savedHtPrimary;
     if (!invalidHt && (parsed || (beacon.channel && beacon.channel != w->ap->channel) ||
         (memcmp(beacon.ssid, (const uint8_t[32]){0}, beacon.ssidLength) &&
          (beacon.ssidLength != w->ap->ssidLength ||
@@ -2957,6 +3039,19 @@ static size_t receiveWpa(struct WpaSession *w, const uint8_t *frame, size_t leng
     w->activeProtection = beacon.htOperation[2] & 3;
     w->lastLinkMs = now; w->linkBeacons++;
     return 0; // Availability only; this profile does not authenticate beacons.
+  }
+  if (length >= 40 && length <= 4096 && frame[0] == 0x50 &&
+      !(frame[1] & 0xc7) && !(frame[22] & 15) &&
+      (!memcmp(frame + 4, w->own, 6) || !memcmp(frame + 4, broadcast, 6)) &&
+      !memcmp(frame + 10, w->ap->bssid, 6) && !memcmp(frame + 16, w->ap->bssid, 6) &&
+      (uint32_t)crc32(0, frame, (uInt)length - 4) == WPA_GET_LE32(frame + length - 4)) {
+    uint8_t csaMode = 0, csaCh = 0, csaCount = 0;
+    if (now != UINT64_MAX &&
+        staCsaParseIe(frame + 36, length - 40, &csaMode, &csaCh, &csaCount) == 1 &&
+        staCsaChannelAllowed(w->ap->channel, csaCh) && stationTxChannel(csaCh)) {
+      staCsaObserve(&w->csa, csaMode, csaCh, csaCount, apWidth(w->ap), htSecondaryDir(w->ap), now);
+    }
+    return 0;
   }
   if (length >= 30 && (frame[0] == 0xa0 || frame[0] == 0xc0) &&
       !(frame[1] & 0x87) && !(frame[22] & 15) &&
@@ -2993,11 +3088,35 @@ static size_t receiveWpa(struct WpaSession *w, const uint8_t *frame, size_t leng
         uint8_t decMgmt[4096];
         size_t decLen = ccmpMgmtDecrypt(w, frame, length, decMgmt);
         if (decLen >= 30) {
-          if (decMgmt[24] == 8 && decMgmt[25] == 0) (void)queueSaQueryResponse(w, decMgmt, decLen);
+          if (decMgmt[24] == 0 && decMgmt[25] == 4) {
+            const uint8_t *body = NULL; size_t bodyLen = 0;
+            uint8_t csaMode = 0, csaCh = 0, csaCount = 0;
+            if (staCsaValidAction(decMgmt, decLen, w->own, w->ap->bssid, false, &body, &bodyLen) &&
+                staCsaParseIe(body, bodyLen, &csaMode, &csaCh, &csaCount) == 1 &&
+                staCsaChannelAllowed(w->ap->channel, csaCh) && stationTxChannel(csaCh) &&
+                now != UINT64_MAX) {
+              staCsaObserve(&w->csa, csaMode, csaCh, csaCount, apWidth(w->ap), htSecondaryDir(w->ap), now);
+            }
+          } else if (decMgmt[24] == 8 && decMgmt[25] == 0) (void)queueSaQueryResponse(w, decMgmt, decLen);
           else if (decMgmt[24] == 3) receiveBlockAck(w, decMgmt, decLen);
           else receiveKvrAction(w, decMgmt, decLen);
           forced_memzero(decMgmt, decLen);
         }
+      }
+      return 0;
+    }
+    // Spectrum Management CSA Action (category 0, action 4 = WLAN_ACTION_SPECTRUM_MGMT,
+    // action code 4 per IEEE 802.11 Table 9-356). Protected CSA was handled above.
+    if (frame[24] == 0 && frame[25] == 4) {
+      const uint8_t *body = NULL; size_t bodyLen = 0;
+      uint8_t csaMode = 0, csaCh = 0, csaCount = 0;
+      // Unprotected robust Spectrum Management action is dropped when PMF is active.
+      if (!(w->pmfActive && w->keySet[4]) &&
+          staCsaValidAction(frame, length, w->own, w->ap->bssid, false, &body, &bodyLen) &&
+          staCsaParseIe(body, bodyLen, &csaMode, &csaCh, &csaCount) == 1 &&
+          staCsaChannelAllowed(w->ap->channel, csaCh) && stationTxChannel(csaCh) &&
+          now != UINT64_MAX) {
+        staCsaObserve(&w->csa, csaMode, csaCh, csaCount, apWidth(w->ap), htSecondaryDir(w->ap), now);
       }
       return 0;
     }
@@ -6388,6 +6507,64 @@ static int wpaSelftest(void) {
         signalW.rssiAverage != 40u << 10) goto done;
     liveBeacon[signalBadOffsets[i]] ^= 1;
   }
+  wpaState(&w, WPA_COMPLETED); w.lastLinkMs = monotonicMs();
+  // CSA integration on receiveWpa: unprotected CSA Action and beacon IE 37 set pending switch
+  // without disconnecting; cross-band target is ignored; unprotected BlockAck still works.
+  {
+    uint8_t csaAct[40] = {0xd0};
+    memcpy(csaAct + 4, own, 6); memcpy(csaAct + 10, ap.bssid, 6); memcpy(csaAct + 16, ap.bssid, 6);
+    csaAct[24] = 0; csaAct[25] = 4; csaAct[26] = 37; csaAct[27] = 3;
+    csaAct[28] = 0; csaAct[29] = 40; csaAct[30] = 2;
+    WPA_PUT_LE32(csaAct + 31, (uint32_t)crc32(0, csaAct, 31));
+    struct WpaSession csaW = w;
+    if (receiveWpa(&csaW, csaAct, 35, decoded) || !csaW.csa.pending || csaW.csa.targetChannel != 40 ||
+        csaW.state != WPA_COMPLETED) goto done;
+    // Forged DA or bad FCS must not schedule CSA.
+    csaW.csa.pending = false;
+    csaAct[4] = 9; WPA_PUT_LE32(csaAct + 31, (uint32_t)crc32(0, csaAct, 31));
+    receiveWpa(&csaW, csaAct, 35, decoded);
+    if (csaW.csa.pending) goto done;
+    // Cross-band CSA target (36 -> 6) and DFS target without --dfs-client (36 -> 52) rejected.
+    csaAct[4] = own[0]; csaAct[29] = 6; WPA_PUT_LE32(csaAct + 31, (uint32_t)crc32(0, csaAct, 31));
+    receiveWpa(&csaW, csaAct, 35, decoded);
+    if (csaW.csa.pending) goto done;
+    csaAct[29] = 52; WPA_PUT_LE32(csaAct + 31, (uint32_t)crc32(0, csaAct, 31));
+    receiveWpa(&csaW, csaAct, 35, decoded);
+    if (csaW.csa.pending) goto done;
+    // Unprotected CSA Action dropped when PMF is active.
+    csaAct[29] = 40; WPA_PUT_LE32(csaAct + 31, (uint32_t)crc32(0, csaAct, 31));
+    csaW.pmfActive = true; csaW.keySet[4] = true;
+    receiveWpa(&csaW, csaAct, 35, decoded);
+    if (csaW.csa.pending) goto done;
+    csaW.pmfActive = false; csaW.keySet[4] = w.keySet[4];
+    // DFS target accepted when --dfs-client is opted in.
+    dfsClientOptIn = true;
+    csaAct[29] = 52; WPA_PUT_LE32(csaAct + 31, (uint32_t)crc32(0, csaAct, 31));
+    receiveWpa(&csaW, csaAct, 35, decoded);
+    dfsClientOptIn = false;
+    if (!csaW.csa.pending || csaW.csa.targetChannel != 52) goto done;
+    csaW.csa.pending = false;
+    // Beacon carrying IE 37 sets CSA without tripping channel-change disconnect.
+    uint8_t csaBeacon[64] = {0x80};
+    memcpy(csaBeacon + 4, (const uint8_t[6]){255,255,255,255,255,255}, 6);
+    memcpy(csaBeacon + 10, ap.bssid, 6); memcpy(csaBeacon + 16, ap.bssid, 6);
+    WPA_PUT_LE16(csaBeacon + 32, 100); WPA_PUT_LE16(csaBeacon + 34, 0x411);
+    csaBeacon[36] = 0; csaBeacon[37] = 4; memcpy(csaBeacon + 38, "IEEE", 4);
+    csaBeacon[42] = 3; csaBeacon[43] = 1; csaBeacon[44] = 36;
+    csaBeacon[45] = 37; csaBeacon[46] = 3; csaBeacon[47] = 1; csaBeacon[48] = 44; csaBeacon[49] = 2;
+    WPA_PUT_LE32(csaBeacon + 50, (uint32_t)crc32(0, csaBeacon, 50));
+    if (receiveWpa(&csaW, csaBeacon, 54, decoded) || !csaW.csa.pending ||
+        csaW.csa.targetChannel != 44 || csaW.state != WPA_COMPLETED) goto done;
+    // ProbeResp carrying Extended CSA IE 60 updates pending switch without touching linkBeacons.
+    uint8_t csaProbe[64] = {0x50};
+    memcpy(csaProbe + 4, own, 6); memcpy(csaProbe + 10, ap.bssid, 6); memcpy(csaProbe + 16, ap.bssid, 6);
+    csaProbe[36] = 60; csaProbe[37] = 4; csaProbe[38] = 1; csaProbe[39] = 115;
+    csaProbe[40] = 48; csaProbe[41] = 0;
+    WPA_PUT_LE32(csaProbe + 42, (uint32_t)crc32(0, csaProbe, 42));
+    unsigned beforeBeacons = csaW.linkBeacons;
+    if (receiveWpa(&csaW, csaProbe, 46, decoded) || !csaW.csa.pending ||
+        csaW.csa.targetChannel != 48 || csaW.csa.mode != 1 || csaW.linkBeacons != beforeBeacons) goto done;
+  }
   uint64_t stale = monotonicMs() - 1000;
   w.lastLinkMs = stale;
   if (receiveWpa(&w, liveBeacon, sizeof(liveBeacon), decoded) ||
@@ -6665,6 +6842,60 @@ done:
 static int securitySelftest(void);
 static int monTxSelftest(void);
 static int selftest(void) {
+  if (csaSelftest()) return 1;
+  // Verify DFS 40/80 capture geometry and DFS TX power policy.
+  unsigned dc, ds;
+  if (!capturePlanEx(52, 80, 0, &dc, &ds) || dc != 58 || ds != 0xa4 ||
+      !capturePlanEx(100, 80, 0, &dc, &ds) || dc != 106 ||
+      !capturePlanEx(116, 80, 0, &dc, &ds) || dc != 122 ||
+      !capturePlanEx(132, 80, 0, &dc, &ds) || dc != 138) return 1;
+  {
+    uint8_t pe[512] = {0};
+    for (unsigned g = 0; g < 10; g++) pe[0x22 + g] = 40;
+    pe[0x30] = 0x10; // HT20 diff nibble = +1, OFDM diff nibble = 0
+    int p52 = dfsTxPowerSafe(pe, 52, POWER_OFDM), p64 = dfsTxPowerSafe(pe, 64, POWER_HT40);
+    if (p52 < 0 || p52 > 20 || p64 < 0 || p64 > 20 || dfsTxPowerSafe(pe, 36, POWER_OFDM) != -1 ||
+        dfsTxPowerSafe(pe, 52, POWER_CCK) != -1) return 1;
+    pe[0x24] = 0xff; // group 2 (ch 52) invalid factory value
+    if (dfsTxPowerSafe(pe, 52, POWER_OFDM) != -1 || dfsTxPowerSafe(pe, 52, POWER_VHT80) != -1) return 1;
+    pe[0x24] = 40;
+    // Verify VHT80 checks both 40 MHz halves and DFS ratePower stays <= rtw8821a_txpwr_lmt mins.
+    pe[0x25] = 0xff;
+    if (dfsTxPowerSafe(pe, 52, POWER_VHT80) != -1) return 1;
+    pe[0x25] = 24;
+    pe[0x24] = 24; // Worst-case low factory base -> dfsTxPowerSafe returns 20 (10 dBm).
+    static const struct { uint8_t ch, min20, min40, min80; } dfsLimits[] = {
+      {52,30,30,20},{56,30,30,20},{60,30,24,20},{64,26,24,20},
+      {100,28,24,20},{104,28,24,20},{108,30,30,20},{112,30,30,20},
+      {116,30,30,20},{120,30,30,20},{124,30,30,20},{128,30,30,20},
+      {132,28,30,20},{136,28,30,20},{140,26,24,20},{144,26,24,20},
+    };
+    for (unsigned i = 0; i < COUNT(dfsLimits); i++) {
+      uint8_t ch = dfsLimits[i].ch;
+      struct Beacon p20 = {.channel=ch};
+      struct Beacon p40 = {.channel=ch, .ht40=true};
+      struct Beacon p80 = {.channel=ch, .ht40=true, .vht=true, .vht80=true};
+      int bOfdm = dfsTxPowerSafe(pe, ch, POWER_OFDM), bHt20 = dfsTxPowerSafe(pe, ch, POWER_HT20);
+      int bHt40 = dfsTxPowerSafe(pe, ch, POWER_HT40), bVht80 = dfsTxPowerSafe(pe, ch, POWER_VHT80);
+      if (bOfdm < 0 || bHt20 < 0 || bHt40 < 0 || bVht80 < 0) return 1;
+      for (unsigned r = 4; r <= 19; r++) {
+        if (ratePower(&p20, r, r < 12 ? bOfdm : bHt20) > dfsLimits[i].min20) return 1;
+        if (ratePower(&p40, r, r < 12 ? bOfdm : bHt40) > (r < 12 ? dfsLimits[i].min20 : dfsLimits[i].min40)) return 1;
+      }
+      for (unsigned r = 44; r <= 53; r++)
+        if (ratePower(&p80, r, bVht80) > dfsLimits[i].min80) return 1;
+    }
+    if (dfsClientOptIn) return 1; // must be off by default
+    dfsClientOptIn = true;
+    if (!stationTxChannel(52) || !stationTxChannel(144) || stationTxChannel(144 + 4) ||
+        stationTxChannel(68) || stationTxChannel(96) || !stationTxChannel(36)) { dfsClientOptIn = false; return 1; }
+    uint8_t rc[8];
+    if (!firmwareRaCommandDfs(100, 20, 0, false, true, rc) || firmwareRaCommand(100, 20, 0, false, rc)) {
+      dfsClientOptIn = false; return 1;
+    }
+    dfsClientOptIn = false;
+    if (stationTxChannel(52)) return 1;
+  }
   struct ApSession emptyAp = {0};
   if (startApSession(NULL, NULL, NULL) != LIBUSB_ERROR_INVALID_PARAM ||
       associateApSession(&emptyAp, NULL, NULL, 0) != LIBUSB_ERROR_INVALID_PARAM) return 1;
@@ -8037,10 +8268,26 @@ static int measureIq(libusb_device_handle *usb, unsigned channel, unsigned width
   return 0;
 }
 
+static int calibrateRadioImpl(libusb_device_handle *usb, unsigned channel, unsigned width);
+
 static int calibrateRadio(libusb_device_handle *usb, unsigned channel, unsigned width) {
   unsigned center, side, first = channel - (width - 20) / 10; // Lowest 20 MHz part of the center channel.
   if (!managedChannel(first) || !capturePlan(first, width, &center, &side) || center != channel)
     return LIBUSB_ERROR_INVALID_PARAM;
+  return calibrateRadioImpl(usb, channel, width);
+}
+
+// Same IQ calibration sequence for DFS channel centers (52..64, 100..144 primaries);
+// kept separate so calibrateRadio's non-DFS contract and tests stay byte-for-byte unchanged.
+static int calibrateRadioDfs(libusb_device_handle *usb, unsigned channel, unsigned width) {
+  if (width != 20 && width != 40 && width != 80) return LIBUSB_ERROR_INVALID_PARAM;
+  unsigned center, side, first = channel - (width - 20) / 10;
+  if (!captureChannel(first) || !capturePlan(first, width, &center, &side) || center != channel)
+    return LIBUSB_ERROR_INVALID_PARAM;
+  return calibrateRadioImpl(usb, channel, width);
+}
+
+static int calibrateRadioImpl(libusb_device_handle *usb, unsigned channel, unsigned width) {
   const uint16_t mac[] = {0x520,0x550,0x808,0xa04,0x90c,0xc00,0x838,0x82c};
   const uint16_t afe[] = {0xc5c,0xc60,0xc64,0xc68};
   const uint8_t rf[] = {0x65,0x8f,0,0x18}; // Preserve channel/width even if IQ measurement fails.
@@ -8570,6 +8817,7 @@ static int flushEapol(libusb_device_handle *usb, struct WpaSession *w) {
   uint8_t request[BA_FRAME];
   if (!wpaLinkAlive(w, now)) return LIBUSB_ERROR_ACCESS;
   TRY(syncWpaCam(usb, w));
+  if (staCsaQuiet(&w->csa)) return 0; // IEEE 802.11 CSA mode=1: hold TX until switch completes.
   if (w->saQueryReplyLen) {
     size_t n = w->saQueryReplyLen;
     w->saQueryReplyLen = 0;
@@ -8634,6 +8882,9 @@ static int sendLeased(libusb_device_handle *usb, struct WpaSession *w, struct Le
   return sendProtected(usb, w, dest, payload, length);
 }
 
+static int serviceStaCsa(libusb_device_handle *usb, const uint8_t efuse[512],
+                         struct WpaSession *w, uint64_t now);
+
 // Append one prepared MPDU to the USB TX batch, submitting it when the batch is full.
 static int txBatchAppend(libusb_device_handle *usb, struct TxAggBatch *b,
                          const uint8_t *pkt, size_t length) {
@@ -8679,7 +8930,7 @@ static int txQueuePayload(libusb_device_handle *usb, struct WpaSession *w,
 }
 
 static int ipTest(libusb_device_handle *usb, struct WpaSession *w, struct LeaseState *s,
-                  unsigned dataMode) {
+                  unsigned dataMode, const uint8_t efuse[512]) {
   bool tunnelMode = dataMode == 3, renewTest = dataMode == 4;
   const struct DhcpLease *lease = &s->lease;
   if (tunnelMode && tunnel.gateway) tunnel.remote = lease->router;
@@ -8730,9 +8981,10 @@ static int ipTest(libusb_device_handle *usb, struct WpaSession *w, struct LeaseS
     result = checkLease(s, leaseTime);
     if (result < 0) break;
     if (wpaTick(w)) { result = LIBUSB_ERROR_ACCESS; break; }
+    if ((result = serviceStaCsa(usb, efuse, w, now)) < 0) break;
     result = flushEapol(usb, w);
     if (result < 0) break;
-    bool dataReady = w->state == WPA_COMPLETED;
+    bool dataReady = w->state == WPA_COMPLETED && !staCsaQuiet(&w->csa);
     if (phase == 0 && sent == 3 && elapsed >= 3000 && now >= nextSendAt) {
       phase = 1; sent = 0; elapsed = 0; start = now; nextSendAt = 0;
     }
@@ -8972,6 +9224,7 @@ rxWait:
       observeFirmwareRate(w, &rx);
       if (rx.bad || rx.c2h) continue;
       size_t decodedLength = receiveManaged(w, &rx, decoded);
+      if ((result = serviceStaCsa(usb, efuse, w, monotonicMs())) < 0) goto done;
       result = flushFirmwareRssi(usb, w);
       if (result == LIBUSB_ERROR_TIMEOUT) {
         fputs("warning: firmware RSSI mailbox timed out; continuing session\n", stderr);
@@ -9016,7 +9269,8 @@ rxWait:
             fputs("address conflict observed; refusing to use this DHCP address\n", stderr);
             result = SESSION_LEASE_LOST; goto done;
           }
-          if (phase > 0 && operation == 1 && target == lease->address && replies < 16) {
+          if (phase > 0 && operation == 1 && target == lease->address && replies < 16 &&
+              !staCsaQuiet(&w->csa)) {
             arpPacket(packet, 2, w->own, lease->address, plain + 16, source);
             result = sendLeased(usb, w, s, plain + 16, packet, 36);
             if (result < 0) goto done;
@@ -9208,7 +9462,8 @@ static int releaseDhcp(libusb_device_handle *usb, struct WpaSession *w, struct L
   return result;
 }
 
-static int dataTest(libusb_device_handle *usb, struct WpaSession *w, unsigned dataMode) {
+static int dataTest(libusb_device_handle *usb, struct WpaSession *w, unsigned dataMode,
+                    const uint8_t efuse[512]) {
   // Reconnect/topology changes remain fail-closed; lease renewal runs in ipTest.
   // Software CCMP only: never mix hardware decryption/IV stripping with our
   // authenticated parser. Power-down resets these temporary settings.
@@ -9228,9 +9483,11 @@ static int dataTest(libusb_device_handle *usb, struct WpaSession *w, unsigned da
     int64_t elapsed = (now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000;
     if (interrupted || elapsed >= 20000) break;
     if (wpaTick(w)) { result = w->failure ? w->failure : LIBUSB_ERROR_ACCESS; goto done; }
+    uint64_t loopNowMs = monotonicMs();
+    if ((result = serviceStaCsa(usb, efuse, w, loopNowMs)) < 0) goto done;
     result = flushEapol(usb, w);
     if (result < 0) goto done;
-    if (w->state == WPA_COMPLETED &&
+    if (w->state == WPA_COMPLETED && !staCsaQuiet(&w->csa) &&
         (!sent || (sent == 1 && elapsed >= 4000) || (sent == 2 && elapsed >= 12000))) {
       if (type == 3 && !sent) requestedAt = monotonicMs();
       size_t length = dhcpPacket(packet, w->own, xid, type, &lease);
@@ -9248,6 +9505,7 @@ static int dataTest(libusb_device_handle *usb, struct WpaSession *w, unsigned da
       observeFirmwareRate(w, &rx);
       if (rx.bad || rx.c2h) continue;
       size_t decodedLength = receiveManaged(w, &rx, decoded);
+      if ((result = serviceStaCsa(usb, efuse, w, monotonicMs())) < 0) goto done;
       result = flushFirmwareRssi(usb, w);
       if (result == LIBUSB_ERROR_TIMEOUT) {
         fputs("warning: firmware RSSI mailbox timed out; continuing session\n", stderr);
@@ -9277,7 +9535,7 @@ static int dataTest(libusb_device_handle *usb, struct WpaSession *w, unsigned da
           puts("PASS: authenticated CCMP DHCP ACK; adapter obtained a temporary IPv4 lease");
           struct LeaseState retained = {.lease=reply, .start=requestedAt};
           memcpy(retained.serverHop, sourceMac, 6);
-          result = dataMode >= 2 ? ipTest(usb, w, &retained, dataMode) : 0;
+          result = dataMode >= 2 ? ipTest(usb, w, &retained, dataMode, efuse) : 0;
           result = releaseDhcp(usb, w, &retained, xid, dataMode, result);
           goto done;
         }
@@ -9312,9 +9570,11 @@ static int managedReceiveFilter(libusb_device_handle *usb, bool multicast, bool 
 // USB 2.0. rtw88 returns to 0x0100 when idle; do the same if idle round trips get slower.
 static int aggregateRx(libusb_device_handle *usb) { return writeReg(usb, 0x280, 2, 0x2005); }
 
+// Called only by joinTest with `ap` = &negotiated (a mutable stack Beacon); CSA updates
+// `w->ap` in place via a cast to keep AP channel/HT fields in sync across retunes.
 static int wpaTest(libusb_device_handle *usb, const struct Beacon *ap,
                     const uint8_t own[6], const uint8_t pmk[32], unsigned dataMode,
-                    unsigned *firmwareBox) {
+                    unsigned *firmwareBox, const uint8_t efuse[512]) {
   if (eloop_init()) return LIBUSB_ERROR_OTHER;
   struct WpaSession w = {0};
   unsigned rekeyBaseline = 0;
@@ -9335,7 +9595,7 @@ static int wpaTest(libusb_device_handle *usb, const struct Beacon *ap,
   if (result < 0) goto done;
   if (w.open) {
     puts("PASS: open network associated; running data path without WPA");
-    result = dataMode ? dataTest(usb, &w, dataMode) : 0;
+    result = dataMode ? dataTest(usb, &w, dataMode, efuse) : 0;
     goto done;
   }
   uint8_t buffer[32768], plain[4096];
@@ -9344,6 +9604,8 @@ static int wpaTest(libusb_device_handle *usb, const struct Beacon *ap,
   int64_t deadlineMs = w.eapol ? 35000 : 15000;
   do {
     if (wpaTick(&w)) { result = w.failure ? w.failure : LIBUSB_ERROR_ACCESS; goto done; }
+    uint64_t loopNowMs = monotonicMs();
+    if ((result = serviceStaCsa(usb, efuse, &w, loopNowMs)) < 0) goto done;
     result = flushEapol(usb, &w);
     if (result < 0) goto done;
     int received = 0;
@@ -9360,6 +9622,7 @@ static int wpaTest(libusb_device_handle *usb, const struct Beacon *ap,
       if (rx.bad || rx.c2h) continue;
       unsigned before = w.received;
       (void)receiveManaged(&w, &rx, plain);
+      if ((result = serviceStaCsa(usb, efuse, &w, monotonicMs())) < 0) goto done;
       result = flushFirmwareRssi(usb, &w);
       if (result == LIBUSB_ERROR_TIMEOUT) {
         fputs("warning: firmware RSSI mailbox timed out; continuing session\n", stderr);
@@ -9393,7 +9656,7 @@ static int wpaTest(libusb_device_handle *usb, const struct Beacon *ap,
                (ap->selectedKeyMgmt == WPA_KEY_MGMT_IEEE8021X || ap->selectedKeyMgmt == WPA_KEY_MGMT_IEEE8021X_SHA256) ? "802.1X" : "WPA2",
                w.pmfActive ? "/IGTK(PMF)" : "");
         if (!dataMode) puts("Protected data and an internet connection are not tested by this command.");
-        result = dataMode ? dataTest(usb, &w, dataMode) : 0;
+        result = dataMode ? dataTest(usb, &w, dataMode, efuse) : 0;
         goto done;
       }
     }
@@ -9404,7 +9667,7 @@ static int wpaTest(libusb_device_handle *usb, const struct Beacon *ap,
   fprintf(stderr, "WPA%s did not complete: received=%u sent=%u state=%d\n",
           rekeyBaseline ? " pairwise rekey" : "", w.received, w.sends, w.state);
 done:
-  if (w.pmfActive && w.keySet[4]) {
+  if (w.pmfActive && w.keySet[4] && !w.csaPaused) {
     uint8_t deauthRaw[26] = {0xc0}, encDeauth[4096];
     memcpy(deauthRaw + 4, ap->bssid, 6);
     memcpy(deauthRaw + 10, own, 6);
@@ -9473,22 +9736,22 @@ static int joinTest(libusb_device_handle *usb, const uint8_t efuse[512], const s
     unsigned c, s;
     if (capturePlanEx(ap->channel, 40, htSecondaryDir(ap), &c, &s)) htPowerCh = c;
   }
-  int htPower = txPower(efuse, htPowerCh, ap->ht40 ? POWER_HT40 : POWER_HT20);
+  int htPower = staTxPower(efuse, htPowerCh, ap->ht40 ? POWER_HT40 : POWER_HT20);
   if (ap->ht40 && ap->vht80) {
-    int widePower = txPower(efuse, ap->channel, POWER_VHT80);
+    int widePower = staTxPower(efuse, ap->channel, POWER_VHT80);
     if (widePower < htPower) htPower = widePower;
   }
   if (ap->ht40 && ap->htFirmware) {
     // Firmware may select a narrower width. One TXAGC bank must respect every width cap.
-    int narrowPower = txPower(efuse, ap->channel, POWER_HT20);
+    int narrowPower = staTxPower(efuse, ap->channel, POWER_HT20);
     if (narrowPower < htPower) htPower = narrowPower;
   }
   if (htTest && (!htTarget(ap, htSgiTest) || htPower < 0))
     return LIBUSB_ERROR_NOT_SUPPORTED;
   uint32_t edca[4];
   if (qosTest && !edcaValues(ap, edca)) return LIBUSB_ERROR_NOT_SUPPORTED;
-  int cck = band24(ap->channel) ? txPower(efuse, ap->channel, POWER_CCK) : 0;
-  int ofdm = txPower(efuse, ap->channel, POWER_OFDM);
+  int cck = band24(ap->channel) ? staTxPower(efuse, ap->channel, POWER_CCK) : 0;
+  int ofdm = staTxPower(efuse, ap->channel, POWER_OFDM);
   if (cck < 0 || ofdm < 0) {
     fputs("missing/invalid factory TX power; refusing transmit\n", stderr);
     return LIBUSB_ERROR_NOT_SUPPORTED;
@@ -9519,7 +9782,7 @@ static int joinTest(libusb_device_handle *usb, const uint8_t efuse[512], const s
                         injection.width ? injection.width : 20, injection.rate, 4))
       return LIBUSB_ERROR_INVALID_PARAM;
     if (injection.rate >= 12) {
-      int injPower = txPower(efuse, ap->channel, POWER_HT20);
+      int injPower = staTxPower(efuse, ap->channel, POWER_HT20);
       if (injPower < 0) return LIBUSB_ERROR_NOT_SUPPORTED;
       unsigned last = band24(ap->channel) ? 7 : 17;
       for (unsigned mcs = 0; mcs <= last; mcs++) {
@@ -9657,8 +9920,8 @@ static int joinTest(libusb_device_handle *usb, const uint8_t efuse[512], const s
     }
     if (result == 0 && ap->htFirmware) {
       uint8_t command[8];
-      if (!ap->htEnabled || !firmwareRaCommand(ap->channel, apWidth(ap), ap->vht ? vhtRates(ap) : 0,
-            sgiSupported(ap), command))
+      if (!ap->htEnabled || !firmwareRaCommandDfs(ap->channel, apWidth(ap), ap->vht ? vhtRates(ap) : 0,
+            sgiSupported(ap), dfsClientOptIn, command))
         result = LIBUSB_ERROR_NOT_SUPPORTED;
       else {
         firmwareConnected = true; // Attempt disconnect even if command consumption fails.
@@ -9670,7 +9933,7 @@ static int joinTest(libusb_device_handle *usb, const uint8_t efuse[512], const s
       }
     }
     if (result == 0 && (pmk || ap->open || secCfg.eapMode != EAP_MODE_NONE))
-      result = wpaTest(usb, ap, own, pmk, dataMode, &firmwareBox);
+      result = wpaTest(usb, ap, own, pmk, dataMode, &firmwareBox, efuse);
     forced_memzero(saePmk, sizeof(saePmk));
     forced_memzero(pendingSaePmkid, sizeof(pendingSaePmkid));
     hasPendingSaePmkid = false;
@@ -9755,21 +10018,198 @@ mismatch:
 #define radioChannelReadback(usb, primary, width, l1Threshold) \
   radioChannelReadbackDir((usb), (primary), (width), 0, (l1Threshold))
 
+// Program 2.4/5 GHz TXAGC rate registers for the active STA channel using staTxPower.
+static int programStaTxPower(libusb_device_handle *usb, const uint8_t efuse[512],
+                             const struct Beacon *ap, unsigned channel, unsigned width) {
+  unsigned htPowerCh = channel, center = channel, side = 0;
+  if (width == 40 && band24(channel) && capturePlanEx(channel, 40, htSecondaryDir(ap), &center, &side))
+    htPowerCh = center;
+  int cck = band24(channel) ? staTxPower(efuse, channel, POWER_CCK) : 0;
+  int ofdm = staTxPower(efuse, channel, POWER_OFDM);
+  int ht = staTxPower(efuse, htPowerCh, width == 40 ? POWER_HT40 : POWER_HT20);
+  int narrow = staTxPower(efuse, channel, POWER_HT20);
+  int vht = width == 80 ? staTxPower(efuse, channel, POWER_VHT80) : ht;
+  if (cck < 0 || ofdm < 0 || ht < 0 || narrow < 0 || vht < 0) return LIBUSB_ERROR_NOT_SUPPORTED;
+  struct Beacon profile = {.channel=(uint8_t)channel, .ht40=width >= 40,
+                           .vht=width >= 40 && !band24(channel), .vht80=width == 80};
+  if (width == 40) profile.htOperation[1] = side ? (side == 2 ? 5 : 7) : ap->htOperation[1];
+  if (width == 80 && vht < ht) ht = vht;
+  if (width >= 40 && ap->htFirmware && narrow < ht) ht = narrow;
+  if (width == 80 && ap->htFirmware) vht = ht;
+  uint32_t readback;
+  for (unsigned rate = 0; band24(channel) && rate < 4; rate++) {
+    uint32_t idx = (uint32_t)ratePower(&profile, rate, cck);
+    TRY(writeReg(usb, 0xc20 + rate, 1, idx));
+    TRY(readReg(usb, 0xc20 + rate, 1, &readback));
+    if (readback != idx) return LIBUSB_ERROR_IO;
+  }
+  if (!band24(channel)) TRY(writeReg(usb, 0xc20, 4, 0));
+  for (unsigned rate = 4; rate < 12; rate++) {
+    uint32_t idx = (uint32_t)ratePower(&profile, rate, ofdm);
+    TRY(writeReg(usb, 0xc20 + rate, 1, idx));
+    TRY(readReg(usb, 0xc20 + rate, 1, &readback));
+    if (readback != idx) return LIBUSB_ERROR_IO;
+  }
+  for (unsigned mcs = 0; mcs < 8; mcs++) {
+    uint32_t idx = (uint32_t)ratePower(&profile, 12 + mcs, ht);
+    TRY(writeReg(usb, 0xc2c + mcs, 1, idx));
+    TRY(readReg(usb, 0xc2c + mcs, 1, &readback));
+    if (readback != idx) return LIBUSB_ERROR_IO;
+  }
+  if (!band24(channel) && (ap->vht || width == 80)) {
+    for (unsigned mcs = 0; mcs < 10; mcs++) {
+      uint32_t idx = (uint32_t)ratePower(&profile, 44 + mcs, vht);
+      TRY(writeReg(usb, 0xc3c + mcs, 1, idx));
+      TRY(readReg(usb, 0xc3c + mcs, 1, &readback));
+      if (readback != idx) return LIBUSB_ERROR_IO;
+    }
+    if (ap->vht) {
+      unsigned rates = vhtRates(ap);
+      TRY(writeReg(usb, 0x44c, 4, 0x10));
+      TRY(writeReg(usb, 0x450, 4, rates ? (((1u << rates) - 1) << 12) : 0x003ff000u));
+    }
+  }
+  TRY(phyDmWriteTxPwrTraining(usb, ratePower(&profile, 19, narrow)));
+  return 0;
+}
+
+// Execute CSA quiet pause (mode=1) and due channel switches, re-verifying regulatory rules,
+// channel plan, TX power, and radio readback before allowing TX to resume.
+static int serviceStaCsa(libusb_device_handle *usb, const uint8_t efuse[512],
+                         struct WpaSession *w, uint64_t now) {
+  if (interrupted || !efuse || !w || !w->ap) return 0;
+  if (staCsaExpired(&w->csa, now)) {
+    w->csa.pending = false;
+    if (w->csaPaused) {
+      int resume = writeReg(usb, 0x522, 1, w->csaOldPaused);
+      if (resume == 0) w->csaPaused = false;
+      return resume;
+    }
+    return 0;
+  }
+  if (!w->csa.pending) return 0;
+  uint8_t target = w->csa.targetChannel;
+  if (!staCsaChannelAllowed(w->ap->channel, target) || !stationTxChannel(target)) {
+  abort_csa:
+    w->csa.pending = false;
+    w->csaPaused = true;
+    int paused = writeReg(usb, 0x522, 1, 0xff);
+    w->failure = SESSION_LINK_LOST;
+    if (w->sm) wpa_sm_notify_disassoc(w->sm);
+    wpaState(w, WPA_DISCONNECTED);
+    return afterCleanup(LIBUSB_ERROR_NOT_SUPPORTED, paused);
+  }
+  // mode=1 (quiet): pause TX queues immediately during countdown, not only at switch time.
+  if (staCsaQuiet(&w->csa) && !w->csaPaused) {
+    uint32_t oldPaused = 0x6b, confirmPaused = 0;
+    TRY(readReg(usb, 0x522, 1, &oldPaused));
+    TRY(writeReg(usb, 0x522, 1, 0xff));
+    TRY(readReg(usb, 0x522, 1, &confirmPaused));
+    if (confirmPaused != 0xff) return LIBUSB_ERROR_IO;
+    w->csaOldPaused = oldPaused;
+    w->csaPaused = true;
+  }
+  if (!staCsaDue(&w->csa, now)) return 0;
+  if (target == w->ap->channel) {
+    w->csa.pending = false;
+    if (w->csaPaused) {
+      int resume = writeReg(usb, 0x522, 1, w->csaOldPaused);
+      if (resume == 0) w->csaPaused = false;
+      return resume;
+    }
+    return 0;
+  }
+  unsigned width = apWidth(w->ap);
+  int secDir = htSecondaryDir(w->ap);
+  unsigned center, side;
+  struct Beacon targetAp = *w->ap;
+  targetAp.channel = target;
+  targetAp.htOperation[0] = target;
+  if (!capturePlanEx(target, width, secDir, &center, &side) ||
+      (width >= 40 && !htTarget(&targetAp, w->ap->htShortGi))) {
+    // Fall back to 20 MHz on the new primary channel if 40/80 geometry or caps don't fit.
+    if (!capturePlanEx(target, 20, 0, &center, &side)) goto abort_csa;
+    width = 20; secDir = 0;
+    targetAp.ht40 = targetAp.vht = targetAp.vht80 = false;
+    targetAp.htOperation[1] &= (uint8_t)~7u;
+  }
+  unsigned htPowerCh = target;
+  if (width == 40 && band24(target)) htPowerCh = center;
+  if ((band24(target) && staTxPower(efuse, target, POWER_CCK) < 0) ||
+      staTxPower(efuse, target, POWER_OFDM) < 0 ||
+      staTxPower(efuse, htPowerCh, width == 40 ? POWER_HT40 : POWER_HT20) < 0 ||
+      staTxPower(efuse, target, POWER_HT20) < 0 ||
+      (width == 80 && staTxPower(efuse, target, POWER_VHT80) < 0))
+    goto abort_csa;
+  if (!w->csaPaused) {
+    uint32_t oldPaused = 0x6b, confirmPaused = 0;
+    TRY(readReg(usb, 0x522, 1, &oldPaused));
+    TRY(writeReg(usb, 0x522, 1, 0xff));
+    TRY(readReg(usb, 0x522, 1, &confirmPaused));
+    if (confirmPaused != 0xff) return LIBUSB_ERROR_IO;
+    w->csaOldPaused = oldPaused;
+    w->csaPaused = true;
+  }
+  unsigned threshold = 8;
+  int result = setRadioChannelDir(usb, efuse, target, width, secDir, &threshold);
+  if (result == 0) {
+    // measureIq pauses queues and does not restore 0x522; keep them paused until power/EDCA finish.
+    result = managedChannel(target) ? calibrateRadio(usb, center, width) :
+                                     calibrateRadioDfs(usb, center, width);
+  }
+  if (result == 0) result = radioChannelReadbackDir(usb, target, width, secDir, threshold);
+  if (result == 0) result = programStaTxPower(usb, efuse, &targetAp, target, width);
+  if (result == 0 && targetAp.qosEnabled) {
+    uint32_t edca[4];
+    struct Beacon active = targetAp;
+    active.capability = w->activeCapability;
+    memcpy(active.wmmAc, w->activeWmmAc, sizeof(active.wmmAc));
+    result = edcaValues(&active, edca) ? writeEdca(usb, target, active.capability, edca)
+                                      : LIBUSB_ERROR_NOT_SUPPORTED;
+  }
+  if (result == 0 && targetAp.htFirmware && w->firmwareBox) {
+    uint8_t command[8];
+    if (!firmwareRaCommandDfs(target, width, targetAp.vht ? vhtRates(&targetAp) : 0,
+                              sgiSupported(&targetAp), dfsClientOptIn, command)) result = LIBUSB_ERROR_NOT_SUPPORTED;
+    else result = sendFirmwareCommand(usb, w->firmwareBox, command);
+  }
+  if (result < 0) {
+    // Keep 0x522=0xff (w->csaPaused stays true) when retune or readback fails.
+    w->csa.pending = false;
+    return result;
+  }
+  result = writeReg(usb, 0x522, 1, w->csaOldPaused);
+  if (result < 0) { w->csa.pending = false; return result; }
+  w->csaPaused = false;
+  // w->ap points to joinTest's mutable stack `negotiated` Beacon (verified caller).
+  struct Beacon *mutableAp = (struct Beacon *)(uintptr_t)w->ap;
+  *mutableAp = targetAp;
+  unsigned previousEvents = w->csa.events;
+  w->csa = (struct StaCsa){0};
+  w->csa.events = previousEvents + 1;
+  w->lastLinkMs = now;
+  w->activeProtection = mutableAp->htOperation[2] & 3;
+  if (jsonOutput) printf("{\"type\":\"csa_switch\",\"channel\":%u,\"width\":%u}\n", target, width);
+  else printf("CSA switched channel=%u width=%u\n", target, width);
+  return 0;
+}
+
 static int prepareWide(libusb_device_handle *usb, const uint8_t efuse[512], const struct Beacon *ap) {
   unsigned center, subchannel, threshold;
   unsigned width = apWidth(ap);
   int secDir = htSecondaryDir(ap);
   if (!ap->ht40 || !htTarget(ap, ap->htShortGi) ||
       !capturePlanEx(ap->channel, width, secDir, &center, &subchannel) ||
-      txPower(efuse, band24(ap->channel) ? center : ap->channel, POWER_HT40) < 0 ||
-      (ap->vht80 && txPower(efuse, ap->channel, POWER_VHT80) < 0))
+      staTxPower(efuse, band24(ap->channel) ? center : ap->channel, POWER_HT40) < 0 ||
+      (ap->vht80 && staTxPower(efuse, ap->channel, POWER_VHT80) < 0))
     return LIBUSB_ERROR_NOT_SUPPORTED;
   TRY(writeReg(usb, 0x522, 1, 0xff));
   uint32_t paused;
   TRY(readReg(usb, 0x522, 1, &paused));
   if (paused != 0xff) return LIBUSB_ERROR_IO;
   TRY(setRadioChannelDir(usb, efuse, ap->channel, width, secDir, &threshold));
-  TRY(calibrateRadio(usb, center, width));
+  if (managedChannel(ap->channel)) TRY(calibrateRadio(usb, center, width));
+  else TRY(calibrateRadioDfs(usb, center, width));
   TRY(radioChannelReadbackDir(usb, ap->channel, width, secDir, threshold));
   TRY(readReg(usb, 0x522, 1, &paused));
   return paused == 0xff ? 0 : LIBUSB_ERROR_IO;
@@ -10273,7 +10713,7 @@ static int radioTest(libusb_device_handle *usb, const uint8_t efuse[512], const 
   if (scanAttempt) printf("targeted scan found no matching beacon; retuning (attempt %u/%u)\n",
                           scanAttempt + 1, scanAttempts);
   for (unsigned c = 0; c < COUNT(channels) && !interrupted; c++) {
-    if (calibrationChannel ? channels[c] != calibrationChannel : associate && !managedChannel(channels[c])) continue;
+    if (calibrationChannel ? channels[c] != calibrationChannel : associate && !stationTxChannel(channels[c])) continue;
     TRY(setChannel(usb, channels[c], efuse));
     struct timespec start, now;
     clock_gettime(CLOCK_MONOTONIC, &start);
@@ -10445,7 +10885,10 @@ static int radioTest(libusb_device_handle *usb, const uint8_t efuse[512], const 
     calibrationChannel = ap->channel;
     TRY(setChannel(usb, calibrationChannel, efuse));
   }
-  if (calibrationChannel && (best < 0 || !seen[best].ht40)) TRY(calibrateRadio(usb, calibrationChannel, 20));
+  if (calibrationChannel && (best < 0 || !seen[best].ht40)) {
+    if (managedChannel(calibrationChannel)) TRY(calibrateRadio(usb, calibrationChannel, 20));
+    else TRY(calibrateRadioDfs(usb, calibrationChannel, 20));
+  }
   if (associate) return joinTest(usb, efuse, &seen[best], pmk, dataMode);
   return 0;
 }
@@ -10781,6 +11224,7 @@ static void printUsage(FILE *stream, const char *program) {
   fputs("fw-connect FILE SSID CHANNEL [TEST_IP] maintains a foreground firmware-HT20 connection with cleanup-gated recovery until Ctrl-C or terminal failure\n", stream);
   fputs("fw40-connect FILE SSID 36..48|149..161 [TEST_IP] uses the same maintained loop with firmware-HT40\n", stream);
   fputs("connect FILE SSID [CHANNEL] picks the access point and the fastest mode (VHT80 to legacy), prints the choice, falls back if setup fails, and then maintains the connection like fw-connect with destination 'all'\n", stream);
+  fputs("connect also accepts --dfs-client to join a DFS-channel (52-64, 100-144) AP already radiating beacons (client no-IR); default stays non-DFS. CSA follows the AP channel switch in-station.\n", stream);
   fputs("auto-bench takes the fw-bench arguments, with CHANNEL 'auto' for every transmit channel, and measures the mode that connect picks\n", stream);
   fputs("fw-bench FILE SSID CHANNEL PEER_IP|gateway [SECONDS] measures RTT, upload and download through the fw-tunnel-test data loop, without utun or administrator rights; run tests/bench-peer.py on the peer (SECONDS per direction 1..10, default 10)\n", stream);
   fputs("fw40-bench takes the fw-bench arguments and measures firmware-HT40 on channels 36-48 and 149-161\n", stream);
@@ -10844,6 +11288,8 @@ int main(int argc, char **argv) {
       } else if (!endFlags && !strcmp(argv[i], "--csa")) {
         if (i + 1 >= argc || !parseCsaSpec(argv[i + 1], &apCfg.csaAfter, &apCfg.csaChannel)) return 2;
         i += 2;
+      } else if (!endFlags && !strcmp(argv[i], "--dfs-client")) {
+        dfsClientOptIn = true; i++;
       } else {
         argv[out++] = argv[i++];
       }
@@ -10933,6 +11379,13 @@ int main(int argc, char **argv) {
     argv = connectArgs; argc = 6; autoTest = true;
   } else if ((argc == 6 || argc == 7) && !strcmp(argv[1], "auto-bench")) {
     argv[1] = "fw40-bench"; autoTest = true;
+  }
+  // --dfs-client is station-only (connect / fw-connect / fw40-connect / fw-tunnel-test).
+  if (dfsClientOptIn) {
+    const char *cmd = argv[1];
+    bool staCmd = !strcmp(cmd, "connect") || !strcmp(cmd, "fw-connect") || !strcmp(cmd, "fw40-connect") ||
+      !strcmp(cmd, "fw-tunnel-test") || !strcmp(cmd, "ip-test") || !strcmp(cmd, "tunnel-test");
+    if (!staCmd) return 2;
   }
   if (argc >= 5 && !strcmp(argv[1], "inject") && !strcmp(argv[argc - 1], "--ack")) {
     injection.ack = true;
@@ -11208,7 +11661,8 @@ int main(int argc, char **argv) {
   } else if (calibrate && !(autoTest && !strcmp(argv[4], "auto"))) {
     char *end;
     unsigned long channel = strtoul(argv[4], &end, 10);
-    if (*end || !managedChannel((unsigned)channel) || (apTestMode && !apChannel((unsigned)channel))) return 2;
+    if (*end || !stationTxChannel((unsigned)channel) ||
+        ((apTestMode || modesCfg.ibss) && !apChannel((unsigned)channel))) return 2;
     calibrationChannel = (unsigned)channel;
     if (injecting) {
       uint8_t prepared[4096];

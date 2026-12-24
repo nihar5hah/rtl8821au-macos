@@ -480,6 +480,46 @@ class CommandArgs(unittest.TestCase):
                 stdin=subprocess.DEVNULL, capture_output=True, start_new_session=True, timeout=3)
             self.assertEqual(refused.returncode, 2)
 
+    def test_dfs_client_flag(self):
+        root = Path(__file__).resolve().parents[1]
+        for binary in ("t2u", "t2u-sanitized"):
+            # Default: DFS channels stay rejected for station TX.
+            for channel in ("52", "64", "100", "128", "144"):
+                r = subprocess.run([root / "build" / binary, "connect", "unused", "Guest", channel],
+                    stdin=subprocess.DEVNULL, capture_output=True, start_new_session=True, timeout=3)
+                self.assertEqual(r.returncode, 2, (binary, channel))
+            # With --dfs-client: DFS 52..64 and 100..144 pass channel validation and reach
+            # credential prompt (exit 1 on stdin EOF), never opening USB or claiming interface.
+            for channel in ("52", "60", "64", "100", "128", "136", "140", "144"):
+                r = subprocess.run([root / "build" / binary, "connect", "unused", "Guest", channel, "--dfs-client"],
+                    stdin=subprocess.DEVNULL, capture_output=True, start_new_session=True, timeout=3)
+                self.assertEqual(r.returncode, 1, (binary, channel))
+                self.assertNotIn(b"interface_claimed", r.stdout)
+            # Invalid/non-capture channels still refused even with --dfs-client.
+            for channel in ("14", "66", "68", "96", "145", "0"):
+                r = subprocess.run([root / "build" / binary, "connect", "unused", "Guest", channel, "--dfs-client"],
+                    stdin=subprocess.DEVNULL, capture_output=True, start_new_session=True, timeout=3)
+                self.assertEqual(r.returncode, 2, (binary, channel))
+            # Rejected on non-station commands.
+            for args in (
+                ["ap-local", "unused", "MyAP", "52", "--dfs-client"],
+                ["ap-test", "unused", "MyAP", "1", "--dfs-client"],
+                ["ibss", "unused", "MyIBSS", "52", "--dfs-client"],
+                ["p2p-go", "unused", "MyGO", "52", "--dfs-client"],
+                ["p2p-scan", "unused", "--dfs-client"],
+                ["inject", "unused", "52", "raw.bin", "0", "1", "0", "20", "--dfs-client"],
+                ["monitor-inject", "unused", "52", "out.pcap", "--dfs-client"],
+                ["monitor", "unused", "52", "1", "out.pcap", "--dfs-client"],
+                ["calibrate", "unused", "Guest", "52", "--dfs-client"],
+                ["fw-bench", "unused", "Guest", "52", "gateway", "--dfs-client"],
+                ["fw40-bench", "unused", "Guest", "52", "gateway", "--dfs-client"],
+                ["scan", "unused", "--dfs-client"],
+            ):
+                r = subprocess.run([root / "build" / binary, *args],
+                    stdin=subprocess.DEVNULL, capture_output=True, start_new_session=True, timeout=3)
+                self.assertEqual(r.returncode, 2, (binary, args))
+                self.assertNotIn(b"interface_claimed", r.stdout)
+
     def test_firmware_tunnel_arguments(self):
         root = Path(__file__).resolve().parents[1]
         for binary, command in (
