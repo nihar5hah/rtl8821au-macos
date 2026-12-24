@@ -1552,12 +1552,12 @@ int main(int argc, char **argv) {
         .lease={.address=0x0a000002, .router=0x0a000001, .mask=0xffffff00,
                 .server=0x0a000001, .seconds=120, .renew=60, .rebind=105}};
       reset(); fake.negotiating = &negotiating; fake.resume = resume;
-      assert(ipTest(NULL, &negotiating, &lease, 2) == LIBUSB_ERROR_NO_DEVICE);
+      assert(ipTest(NULL, &negotiating, &lease, 2, NULL) == LIBUSB_ERROR_NO_DEVICE);
       assert(fake.rx == 1 && fake.tx == resume && negotiating.txPn == resume);
       negotiating.state = phase ? WPA_GROUP_HANDSHAKE : WPA_4WAY_HANDSHAKE;
       negotiating.txPn = 0;
       reset(); fake.negotiating = &negotiating; fake.resume = resume;
-      assert(dataTest(NULL, &negotiating, 1) == LIBUSB_ERROR_NO_DEVICE);
+      assert(dataTest(NULL, &negotiating, 1, NULL) == LIBUSB_ERROR_NO_DEVICE);
       assert(fake.rx == 1 && fake.tx == resume && negotiating.txPn == resume);
     }
   }
@@ -1621,7 +1621,7 @@ int main(int argc, char **argv) {
     }
     const int expected[] = {LIBUSB_ERROR_NO_DEVICE, LIBUSB_ERROR_NO_DEVICE,
       SESSION_LEASE_LOST, LIBUSB_ERROR_INTERRUPTED, LIBUSB_ERROR_ACCESS};
-    assert(ipTest(NULL, &w, &lease, 3) == expected[scenario]);
+    assert(ipTest(NULL, &w, &lease, 3, NULL) == expected[scenario]);
     if (scenario == TUNNEL_TIMEOUT)
       assert(w.failure == LIBUSB_ERROR_TIMEOUT && w.state == WPA_DISCONNECTED && !w.keySet[4]);
     assert(fake.configured && fake.paused && fake.heartbeats == 1 && fake.drops == 1 &&
@@ -1679,7 +1679,7 @@ int main(int argc, char **argv) {
                              .remote=udpPeer ? 0x0a000003 : 0x01010101};
     bench.probes = 5; bench.durationUs = 300000; bench.waitUs = 1000000;
     assert(!tunnelStart());
-    assert(ipTest(NULL, &w, &lease, 3) == 0);
+    assert(ipTest(NULL, &w, &lease, 3, NULL) == 0);
     assert(tunnel.fd == -1 && tunnel.control == -1 && bench.fd == -1 && !bench.running && bench.done);
     assert(bench.peer == 0x0a000003 && bench.udp == udpPeer && bench.rttCount == 5);
     if (udpPeer) {
@@ -1803,5 +1803,138 @@ int main(int argc, char **argv) {
   close(pair[0]); tunnel.control = -1;
   assert(waitForAdapter(NULL, &usb, 2000) == LIBUSB_ERROR_IO && !fake.lists);
   puts("PASS: real USB discovery/wait with fake transport: ownership, duplicates, removal races, timeout, cancellation and cleanup/helper gates");
+  // Fake-USB STA CSA integration tests: countdown, immediate, quiet TX pause, readback failure,
+  // VHT80->HT20 downgrade, invalid/disallowed target abort, and opt-in DFS client switch.
+  {
+    uint8_t csaEfuse[512] = {0};
+    for (unsigned g = 0; g < 12; g++) csaEfuse[0x22 + g] = 24;
+    csaEfuse[0x2d] = csaEfuse[0x2e] = 24;
+    uint64_t t0 = monotonicMs();
+    assert(t0 != UINT64_MAX);
+    // 1. Non-quiet countdown (mode=0, count=4): no pause/retune before due, switches once due.
+    {
+      reset(); fake.registerIo = true; fake.iqWidth = 20;
+      fake.registers[0x41a] = 0x30; fake.registers[0x522] = 0x6b;
+      fake.rfRegisters[0x18] = 36 | 0xc00;
+      struct Beacon ap = {.bssid={2,0,0,0,0,1}, .channel=36, .hasWmm=true, .qosEnabled=true,
+                          .htOperation={36,0,0}};
+      unsigned fwBox = 0;
+      struct WpaSession w = {.ap=&ap, .own={2,0,0,0,0,2}, .state=WPA_COMPLETED,
+                             .lastLinkMs=t0, .firmwareBox=&fwBox,
+                             .activeWmmAc={{0x03,0xa4,0,0},{0x27,0xa4,0,0},{0x42,0x43,0,0},{0x62,0x32,0,0}}};
+      assert(staCsaObserve(&w.csa, 0, 44, 4, 20, 0, t0));
+      assert(serviceStaCsa(NULL, csaEfuse, &w, t0 + 100) == 0);
+      assert(fake.registers[0x522] == 0x6b && (fake.rfRegisters[0x18] & 0xff) == 36 && !w.csaPaused);
+      assert(serviceStaCsa(NULL, csaEfuse, &w, w.csa.switchAtMs) == 0);
+      assert(fake.registers[0x522] == 0x6b && (fake.rfRegisters[0x18] & 0xff) == 44);
+      assert(ap.channel == 44 && !w.csa.pending && !w.csaPaused && w.csa.events == 1);
+    }
+    // 2. Immediate switch (mode=0, count=0).
+    {
+      reset(); fake.registerIo = true; fake.iqWidth = 20;
+      fake.registers[0x41a] = 0x30; fake.registers[0x522] = 0x6b;
+      fake.rfRegisters[0x18] = 36 | 0xc00;
+      struct Beacon ap = {.bssid={2,0,0,0,0,1}, .channel=36};
+      struct WpaSession w = {.ap=&ap, .own={2,0,0,0,0,2}, .state=WPA_COMPLETED, .lastLinkMs=t0};
+      assert(staCsaObserve(&w.csa, 0, 40, 0, 20, 0, t0));
+      assert(serviceStaCsa(NULL, csaEfuse, &w, t0) == 0);
+      assert((fake.rfRegisters[0x18] & 0xff) == 40 && ap.channel == 40 &&
+             fake.registers[0x522] == 0x6b && w.csa.events == 1);
+    }
+    // 3. Quiet mode (mode=1, count=4): pauses 0x522=0xff immediately, blocks flushEapol TX,
+    //    then resumes oldPaused only after retune + readback succeed.
+    {
+      reset(); fake.registerIo = true; fake.iqWidth = 20;
+      fake.registers[0x41a] = 0x30; fake.registers[0x522] = 0x6b;
+      fake.rfRegisters[0x18] = 36 | 0xc00;
+      struct Beacon ap = {.bssid={2,0,0,0,0,1}, .channel=36};
+      struct WpaSession w = {.ap=&ap, .own={2,0,0,0,0,2}, .state=WPA_COMPLETED,
+                             .lastLinkMs=t0, .pendingLength=64};
+      assert(staCsaObserve(&w.csa, 1, 44, 4, 20, 0, t0));
+      assert(serviceStaCsa(NULL, csaEfuse, &w, t0 + 10) == 0);
+      assert(w.csaPaused && w.csaOldPaused == 0x6b && fake.registers[0x522] == 0xff);
+      assert((fake.rfRegisters[0x18] & 0xff) == 36);
+      assert(flushEapol(NULL, &w) == 0 && fake.tx == 0 && w.pendingLength == 64);
+      assert(serviceStaCsa(NULL, csaEfuse, &w, w.csa.switchAtMs) == 0);
+      assert(!w.csaPaused && fake.registers[0x522] == 0x6b &&
+             (fake.rfRegisters[0x18] & 0xff) == 44 && ap.channel == 44 && w.csa.events == 1);
+    }
+    // 4. Quiet mode expiry without switching restores oldPaused on the original channel.
+    {
+      reset(); fake.registerIo = true; fake.iqWidth = 20;
+      fake.registers[0x41a] = 0x30; fake.registers[0x522] = 0x6b;
+      fake.rfRegisters[0x18] = 36 | 0xc00;
+      struct Beacon ap = {.bssid={2,0,0,0,0,1}, .channel=36};
+      struct WpaSession w = {.ap=&ap, .own={2,0,0,0,0,2}, .state=WPA_COMPLETED, .lastLinkMs=t0};
+      assert(staCsaObserve(&w.csa, 1, 44, 4, 20, 0, t0));
+      assert(serviceStaCsa(NULL, csaEfuse, &w, t0 + 10) == 0 && w.csaPaused && fake.registers[0x522] == 0xff);
+      assert(serviceStaCsa(NULL, csaEfuse, &w, t0 + 3500) == 0);
+      assert(!w.csa.pending && !w.csaPaused && fake.registers[0x522] == 0x6b &&
+             (fake.rfRegisters[0x18] & 0xff) == 36);
+    }
+    // 5. Retune/readback failure leaves 0x522=0xff paused (never resumes TX on unverified channel).
+    {
+      reset(); fake.registerIo = true; fake.iqWidth = 20; fake.iqRestoreMismatch = true;
+      fake.registers[0x41a] = 0x30; fake.registers[0x522] = 0x6b;
+      fake.rfRegisters[0x18] = 36 | 0xc00;
+      struct Beacon ap = {.bssid={2,0,0,0,0,1}, .channel=36};
+      struct WpaSession w = {.ap=&ap, .own={2,0,0,0,0,2}, .state=WPA_COMPLETED, .lastLinkMs=t0};
+      assert(staCsaObserve(&w.csa, 1, 44, 0, 20, 0, t0));
+      assert(serviceStaCsa(NULL, csaEfuse, &w, t0) < 0);
+      assert(fake.registers[0x522] == 0xff && w.csaPaused && !w.csa.pending && ap.channel == 36);
+    }
+    // 6. VHT80 -> HT20 fallback when target channel cannot keep 80 MHz operation params (36 -> 149).
+    {
+      reset(); fake.registerIo = true; fake.iqWidth = 20;
+      fake.registers[0x41a] = 0x30; fake.registers[0x522] = 0x6b;
+      fake.rfRegisters[0x18] = 42;
+      struct Beacon ap = {.bssid={2,0,0,0,0,1}, .channel=36, .ht40=true, .vht=true, .vht80=true,
+                          .hasHt=true, .hasHtOperation=true, .hasVht=true, .hasVhtOperation=true,
+                          .hasWmm=true, .htFirmware=true, .htEnabled=true, .qosEnabled=true,
+                          .htCapabilities=2, .htMcs={255}, .htOperation={36,5,0},
+                          .vhtRxMap=0xffea, .vhtOperation={1,42,0,0xfc,0xff}};
+      unsigned fwBox = 0;
+      struct WpaSession w = {.ap=&ap, .own={2,0,0,0,0,2}, .state=WPA_COMPLETED,
+                             .lastLinkMs=t0, .firmwareBox=&fwBox,
+                             .activeWmmAc={{0x03,0xa4,0,0},{0x27,0xa4,0,0},{0x42,0x43,0,0},{0x62,0x32,0,0}}};
+      assert(staCsaObserve(&w.csa, 0, 149, 0, 80, 1, t0));
+      assert(serviceStaCsa(NULL, csaEfuse, &w, t0) == 0);
+      assert(ap.channel == 149 && !ap.ht40 && !ap.vht && !ap.vht80 && (ap.htOperation[1] & 7) == 0);
+      assert(fake.registers[0x522] == 0x6b && (fake.rfRegisters[0x18] & 0xff) == 149);
+    }
+    // 7. Invalid/disallowed targets (ch 14, cross-band, DFS without opt-in, bad DFS EFUSE)
+    //    abort cleanly before touching RF 0x18 and leave 0x522=0xff.
+    for (unsigned bad = 0; bad < 4; bad++) {
+      reset(); fake.registerIo = true; fake.iqWidth = 20;
+      fake.registers[0x41a] = 0x30; fake.registers[0x522] = 0x6b;
+      fake.rfRegisters[0x18] = 36 | 0xc00;
+      uint8_t badEfuse[512]; memcpy(badEfuse, csaEfuse, sizeof(badEfuse));
+      struct Beacon ap = {.bssid={2,0,0,0,0,1}, .channel=36};
+      struct WpaSession w = {.ap=&ap, .own={2,0,0,0,0,2}, .state=WPA_COMPLETED, .lastLinkMs=t0};
+      w.csa = (struct StaCsa){.pending=true, .mode=0, .switchAtMs=t0, .lastSeenMs=t0,
+        .targetChannel=bad == 0 ? 14 : bad == 1 ? 6 : 52};
+      if (bad == 3) { dfsClientOptIn = true; badEfuse[0x24] = 0xff; }
+      assert(serviceStaCsa(NULL, badEfuse, &w, t0) == LIBUSB_ERROR_NOT_SUPPORTED);
+      dfsClientOptIn = false;
+      assert((fake.rfRegisters[0x18] & 0xff) == 36 && fake.registers[0x522] == 0xff);
+      assert(w.csaPaused && !w.csa.pending && w.state == WPA_DISCONNECTED && w.failure == SESSION_LINK_LOST);
+    }
+    // 8. Valid opt-in DFS client CSA (36 -> 52) switches with capped DFS TXAGC (<= 30 = 15 dBm).
+    {
+      reset(); fake.registerIo = true; fake.iqWidth = 20;
+      fake.registers[0x41a] = 0x30; fake.registers[0x522] = 0x6b;
+      fake.rfRegisters[0x18] = 36 | 0xc00;
+      struct Beacon ap = {.bssid={2,0,0,0,0,1}, .channel=36};
+      struct WpaSession w = {.ap=&ap, .own={2,0,0,0,0,2}, .state=WPA_COMPLETED, .lastLinkMs=t0};
+      dfsClientOptIn = true;
+      assert(staCsaObserve(&w.csa, 1, 52, 0, 20, 0, t0));
+      assert(serviceStaCsa(NULL, csaEfuse, &w, t0) == 0);
+      dfsClientOptIn = false;
+      assert((fake.rfRegisters[0x18] & 0xff) == 52 && ap.channel == 52 &&
+             fake.registers[0x522] == 0x6b && !w.csaPaused && w.csa.events == 1);
+      for (unsigned reg = 0xc24; reg <= 0xc33; reg++) assert(fake.registers[reg] <= 30);
+    }
+    puts("PASS: fake-USB STA CSA countdown, immediate, quiet TX pause/expiry, readback abort, VHT80 downgrade, invalid target rejection and DFS cap");
+  }
   return 0;
 }
