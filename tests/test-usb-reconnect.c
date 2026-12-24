@@ -1138,8 +1138,21 @@ static void testRing(void) {
     assert(m.saved == (canceled ? 2 : 1) && !flyingCount && !captureClose(&m) && !unlink(path));
   }
   assert(!rmdir(directory));
+  // Passive read-only survey: DFS channel 52 (20 MHz) and VHT80 channel 36 work without
+  // calibrateRadio/IQK, TX queues stay paused, and FA/CCA reset registers are untouched.
+  for (unsigned wide = 0; wide < 2; wide++) {
+    ringReset("DD I");
+    fake.registers[0x41a] = 0x30; fake.registers[0x100] = 0x80;
+    fake.registers[0x9a4] = 0xaa; fake.registers[0xa2c] = 0x55; fake.registers[0xb58] = 0x77;
+    unsigned ch = wide ? 36 : 52, width = wide ? 80 : 20;
+    struct Monitor m = {.channel=ch, .width=width, .seconds=5, .survey=true, .hopCount=1, .hopChannels={ch}};
+    assert(capturePlan(ch, width, &m.center, &m.subchannel));
+    assert(surveyRadio(NULL, (uint8_t[512]){0}, &m) == LIBUSB_ERROR_INTERRUPTED);
+    assert(fake.registers[0x522] == 0xff && !fake.tx && !fake.iqReads && !flyingCount);
+    assert(fake.registers[0x9a4] == 0xaa && fake.registers[0xa2c] == 0x55 && fake.registers[0xb58] == 0x77);
+  }
   reset();
-  puts("PASS: actual monitor loop with the USB receive ring ends cleanly on unplug and cancellation");
+  puts("PASS: actual monitor and passive survey loops end cleanly without TX or counter resets");
 }
 
 static void testReconnectBackoff(void) {

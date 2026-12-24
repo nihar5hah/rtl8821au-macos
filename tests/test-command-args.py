@@ -1,5 +1,8 @@
 """CLI checks without a controlling TTY: no password, USB or helper access."""
 from pathlib import Path
+import importlib.util
+import os
+import shutil
 import socket
 import struct
 import subprocess
@@ -57,6 +60,86 @@ class CommandArgs(unittest.TestCase):
                 "14", "1", "unused", "not a valid bpf"], capture_output=True, timeout=3)
             self.assertEqual(ch14.returncode, 1)
             self.assertNotIn(b"interface_claimed", ch14.stdout)
+
+    def test_monitor_tsf_rssi_offset_and_survey_arguments(self):
+        root = Path(__file__).resolve().parents[1]
+        for binary in ("t2u", "t2u-sanitized"):
+            # Valid interleaved monitor options stop before USB only at the invalid BPF filter.
+            for extra in (
+                ["--tsf"],
+                ["--rssi-offset", "-60"],
+                ["--rssi-offset", "0"],
+                ["--rssi-offset", "+5"],
+                ["--rssi-offset", "60"],
+                ["--tsf", "--rssi-offset", "-4", "--hop", "250"],
+            ):
+                with self.subTest(binary=binary, extra=extra):
+                    res = subprocess.run(
+                        [root / "build" / binary, "monitor", "unused", "36", "1", "unused",
+                         "not a valid bpf", *extra], capture_output=True, timeout=3)
+                    self.assertEqual(res.returncode, 1)
+                    self.assertNotIn(b"interface_claimed", res.stdout)
+            bad_cases = (
+                ["monitor", "unused", "36", "1", "unused", "--rssi-offset", "-61"],
+                ["monitor", "unused", "36", "1", "unused", "--rssi-offset", "61"],
+                ["monitor", "unused", "36", "1", "unused", "--rssi-offset", " 5"],
+                ["monitor", "unused", "36", "1", "unused", "--rssi-offset", "5x"],
+                ["monitor", "unused", "36", "1", "unused", "--rssi-offset", "-"],
+                ["monitor", "unused", "36", "1", "unused", "--rssi-offset", ""],
+                ["monitor", "unused", "36", "1", "unused", "--rssi-offset"],
+                ["monitor", "unused", "36", "1", "unused", "--unknown"],
+                ["survey", "unused", "36"],
+                ["survey", "unused", "36", "1", "20", "extra"],
+                ["survey", "unused", "36", "0x", "20"],
+                ["survey", "unused", "99", "1"],
+                ["survey", "unused", "36", "1", "160"],
+                ["survey", "unused", "36", "1", "--tsf"],
+                ["survey", "unused", "36", "1", "--hop", "250"],
+                ["survey", "unused", "36", "1", "--rssi-offset", "61"],
+                ["survey", "unused", "36", "1", "--open"],
+                ["survey", "unused", "36", "1", "--unknown"],
+            )
+            for args in bad_cases:
+                with self.subTest(binary=binary, args=args):
+                    res = subprocess.run([root / "build" / binary, *args],
+                        stdin=subprocess.DEVNULL, capture_output=True, timeout=3)
+                    self.assertEqual(res.returncode, 2)
+                    self.assertNotIn(b"interface_claimed", res.stdout)
+
+    def test_radiotap_export_decodes_with_tcpdump_and_verifier(self):
+        root = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location("verify_monitor", root / "tests/verify-monitor.py")
+        verify_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(verify_mod)
+        tcpdump = shutil.which("tcpdump")
+        with tempfile.TemporaryDirectory() as directory:
+            for binary in ("t2u", "t2u-sanitized"):
+                pcap_path = Path(directory) / f"{binary}-rt.pcap"
+                env = dict(os.environ, T2U_SELFTEST_EXPORT_PCAP=str(pcap_path))
+                res = subprocess.run([root / "build" / binary, "selftest"],
+                    env=env, capture_output=True, timeout=15)
+                self.assertEqual(res.returncode, 0, res.stderr.decode(errors="replace"))
+                counts = verify_mod.verify(str(pcap_path), require_ht_data=True, require_vht_data=True)
+                self.assertEqual(counts["packets"], 13)
+                self.assertEqual(counts["hardware_timestamps"], 13)
+                self.assertEqual(counts["bad_fcs"], 2)
+                self.assertEqual(counts["ht_fec_ldpc"], 1)
+                if tcpdump:
+                    td = subprocess.run([tcpdump, "-nn", "-r", str(pcap_path)],
+                        capture_output=True, text=True, timeout=10)
+                    self.assertEqual(td.returncode, 0, td.stderr)
+                    out = td.stdout
+                    for needle in (
+                        "1.0 Mb/s", "6.0 Mb/s", "11b", "11g", "bad-fcs", "dBm signal",
+                        "MCS 0 20 MHz long GI BCC FEC",
+                        "MCS 3 40 MHz short GI LDPC FEC",
+                        "User 0 MCS 0 BCC FEC 20 MHz long GI",
+                        "User 0 MCS 4 BCC FEC 40 MHz long GI",
+                        "User 0 MCS 2 LDPC FEC 80 MHz short GI",
+                        "User 0 MCS 9 BCC FEC 80 MHz short GI",
+                        "4294967360us tsft",
+                    ):
+                        self.assertIn(needle, out)
 
     def test_share_requires_inherited_root_control(self):
         root = Path(__file__).resolve().parents[1]
