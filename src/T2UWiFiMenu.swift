@@ -39,7 +39,7 @@ func decodeRateLabel(code: Int, sgi: Bool) -> String {
     default:
         base = "Rate \(code)"
     }
-    return sgi ? base + " SGI" : base
+    return (sgi && code >= 12) ? base + " SGI" : base
 }
 
 func rssiDbmFromRaw(_ raw: Int) -> Int? {
@@ -666,9 +666,10 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
     private var liveIgi: Int?
     private var liveFa: Int?
     private var liveThermal: Int?
-    private var liveNeighborCount = 0
+    private var liveNeighborBssids: Set<String> = []
     private var lastBtmInfo = ""
     private var apClients = 0
+    private weak var hotspotPmfPopup: NSPopUpButton?
 
     // Resource resolution: prefer bundled Resources inside T2U Wi-Fi.app, fall back to repo checkout.
     private lazy var repoRoot: URL = {
@@ -782,7 +783,7 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         liveIgi = nil
         liveFa = nil
         liveThermal = nil
-        liveNeighborCount = 0
+        liveNeighborBssids.removeAll()
         lastBtmInfo = ""
         apClients = 0
     }
@@ -842,9 +843,9 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
             info.isEnabled = false
             menu.addItem(info)
         }
-        if liveNeighborCount > 0 || !lastBtmInfo.isEmpty {
+        if !liveNeighborBssids.isEmpty || !lastBtmInfo.isEmpty {
             var kvrParts: [String] = []
-            if liveNeighborCount > 0 { kvrParts.append("11k neighbors: \(liveNeighborCount)") }
+            if !liveNeighborBssids.isEmpty { kvrParts.append("11k neighbors: \(liveNeighborBssids.count)") }
             if !lastBtmInfo.isEmpty { kvrParts.append("11v BTM \(lastBtmInfo)") }
             let kvrItem = NSMenuItem(title: kvrParts.joined(separator: " • "), action: nil, keyEquivalent: "")
             kvrItem.isEnabled = false
@@ -1058,6 +1059,7 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         let proc = DriverProcess()
         activeProcess = proc
         shareBroker = broker
+        liveNeighborBssids.removeAll()
         mode = newMode
         updateStatusIcon()
         rebuildMenu()
@@ -1177,9 +1179,8 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
             let width = obj["width"] as? Int
             if phase == "switched" {
                 if let width { liveWidth = width }
-                if case .hotspot(let ssid, _, _, let shared) = mode, toCh > 0 {
-                    let wStr = width.map(String.init) ?? String(liveWidth ?? 20)
-                    mode = .hotspot(ssid: ssid, channel: toCh, width: wStr, shared: shared)
+                if case .hotspot(let ssid, _, let curW, let shared) = mode, toCh > 0 {
+                    mode = .hotspot(ssid: ssid, channel: toCh, width: width.map(String.init) ?? curW, shared: shared)
                 }
                 logWindow.append("AP CSA switched to channel \(toCh)\(width.map { " (\($0) MHz)" } ?? "")")
                 updateStatusIcon()
@@ -1190,13 +1191,14 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
             }
 
         case "neighbor":
-            liveNeighborCount += 1
-            if let count = obj["count"] as? Int { liveNeighborCount = max(liveNeighborCount, count) }
-            let bssid = (obj["bssid"] as? String) ?? "unknown"
+            let bssid = ((obj["bssid"] as? String) ?? "unknown").lowercased()
+            if bssid != "unknown", !bssid.isEmpty {
+                liveNeighborBssids.insert(bssid)
+            }
             if let ch = obj["channel"] as? Int {
-                logWindow.append("11k neighbor report: \(bssid) ch \(ch) (total \(liveNeighborCount))")
+                logWindow.append("11k neighbor report: \(bssid) ch \(ch) (total \(liveNeighborBssids.count))")
             } else {
-                logWindow.append("11k neighbor report: \(bssid) (total \(liveNeighborCount))")
+                logWindow.append("11k neighbor report: \(bssid) (total \(liveNeighborBssids.count))")
             }
 
         case "btm_request":
@@ -1351,7 +1353,8 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
 
         var args = ["connect", firmwarePath, ssid, String(channel)]
         if let bssid, !bssid.isEmpty { args.append(contentsOf: ["--bssid", bssid]) }
-        let isWpa3Only = !isOpen && security.contains("WPA3") && !security.contains("WPA2")
+        let secLower = security.lowercased()
+        let isWpa3Only = !isOpen && secLower.contains("wpa3") && !secLower.contains("wpa2")
         if isOpen { args.append("--open") }
         else if isWpa3Only { args.append("--wpa3") }
         args.append(contentsOf: staPmfArgs(preferRequired: Prefs.preferPmf, isOpen: isOpen, isWpa3: isWpa3Only))
@@ -1401,6 +1404,10 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         secPopup.addItems(withTitles: ["WPA2/WPA3", "WPA2", "WPA3", "Open"])
         let pmfPopup = NSPopUpButton()
         pmfPopup.addItems(withTitles: ["Off", "Optional", "Required"])
+        hotspotPmfPopup = pmfPopup
+        secPopup.target = self
+        secPopup.action = #selector(hotspotSecurityChanged(_:))
+        hotspotSecurityChanged(secPopup)
         let pwField = NSSecureTextField(string: "")
         pwField.placeholderString = "Passphrase (8-63 chars; blank for Open)"
 
@@ -1413,7 +1420,9 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         alert.accessoryView = stack
 
         NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let modalResult = alert.runModal()
+        hotspotPmfPopup = nil
+        guard modalResult == .alertFirstButtonReturn else { return }
         let ssid = ssidField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !ssid.isEmpty else { return }
         let chStr = chPopup.titleOfSelectedItem ?? "36"
@@ -1465,6 +1474,13 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
                 passphrase: isOpen ? nil : pw
             )
         }
+    }
+
+    @objc private func hotspotSecurityChanged(_ sender: NSPopUpButton) {
+        let sec = sender.titleOfSelectedItem ?? ""
+        let enabled = sec != "Open" && sec != "WPA3"
+        hotspotPmfPopup?.isEnabled = enabled
+        if !enabled { hotspotPmfPopup?.selectItem(withTitle: "Off") }
     }
 
     @objc private func actionStartMonitor() {

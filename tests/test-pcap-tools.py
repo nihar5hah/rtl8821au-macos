@@ -307,6 +307,39 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(stats["records_merged"], 2)
         self.assertEqual(stats["records_read"], 2)
 
+    def test_stdin_merge_frac_normalization_and_symlink_refusal(self):
+        a = F(b"ST0", 1)
+        b = F(b"FL0", 2)
+        stdin_pcap = make_pcap([(a, 100, 2_500_000)])  # normalizes to 102.5s
+        fb = self.put("b.pcap", make_pcap([(b, 102, 100_000)]))
+        out = self.dir / "stdin_merged.pcap"
+        r = subprocess.run(
+            [sys.executable, str(MERGE), "-o", str(out), "--nano", "-", str(fb)],
+            input=stdin_pcap, capture_output=True, timeout=30,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr.decode())
+        p = parse_pcap(out.read_bytes())
+        self.assertEqual(
+            [(rec["sec"], rec["frac"], rec["payload"]) for rec in p["records"]],
+            [(102, 100_000_000, b), (102, 500_000_000, a)],
+        )
+
+        # Duplicate stdin '-' rejected with exit 2
+        r_dup = subprocess.run(
+            [sys.executable, str(MERGE), "-", "-"],
+            input=stdin_pcap, capture_output=True, timeout=30,
+        )
+        self.assertEqual(r_dup.returncode, 2)
+        self.assertIn(b"once", r_dup.stderr)
+
+        # Output symlink refused (O_NOFOLLOW)
+        target = self.put("real.pcap", b"untouched")
+        sym = self.dir / "sym.pcap"
+        os.symlink(target, sym)
+        r_sym = run_tool(MERGE, ["-o", sym, fb])
+        self.assertEqual(r_sym.returncode, 2)
+        self.assertEqual(target.read_bytes(), b"untouched")
+
 
 # ===========================================================================
 # t2u-remote-pcap.py
@@ -587,8 +620,16 @@ class RemoteTests(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn("linktype 105", r.stderr.decode())
         self.assertIn("127", r.stderr.decode())
-        self.assertEqual(out_bad.read_bytes(), b"")
+        self.assertFalse(out_bad.exists())
         self.assertEqual(r.stdout, b"")
+
+        # Existing output file must not be clobbered on bad linktype / connect failure
+        keep = self.put("keep.pcap", b"existing")
+        port2, state2 = self.raw_server([bad])
+        r2 = self.run_client("127.0.0.1:%d" % port2, "-w", keep, timeout=15)
+        state2["done"].wait(timeout=10)
+        self.assertEqual(r2.returncode, 2)
+        self.assertEqual(keep.read_bytes(), b"existing")
 
         # Server drops mid-record: exit 0, valid prefix written, stats clean.
         good_rec = record_bytes(F(b"K0", 3), 5000, 10)
@@ -723,6 +764,51 @@ class RemoteTests(unittest.TestCase):
         r = run_tool(REMOTE, ["--listen", "127.0.0.1:0"], timeout=10)
         self.assertEqual(r.returncode, 2)
         self.assertIn("--replay", r.stderr.decode())
+
+    def test_bad_cmd_quotes_unbracketed_ipv6_symlink_and_write_error(self):
+        # Unbalanced --cmd quotes -> clean exit 2 (no traceback)
+        r = run_tool(REMOTE, ["--listen", "127.0.0.1:0", "--cmd", "echo 'unterminated"], timeout=10)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn(b"invalid --cmd quoting", r.stderr)
+        self.assertNotIn(b"Traceback", r.stderr)
+
+        # Unbracketed IPv6 rejected
+        r = run_tool(REMOTE, ["--connect", "::1"], timeout=10)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn(b"bracket IPv6", r.stderr)
+
+        # Symlink target refused (O_NOFOLLOW) after valid header arrives
+        good = make_pcap([(F(b"S0", 1), 9000, 1)])
+        port, state = self.raw_server([good])
+        target = self.put("real_remote.pcap", b"untouched")
+        sym = self.dir / "sym_remote.pcap"
+        os.symlink(target, sym)
+        r = self.run_client("127.0.0.1:%d" % port, "-w", sym, timeout=15)
+        state["done"].wait(timeout=10)
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(target.read_bytes(), b"untouched")
+
+        # Write error in stream_client_records propagates instead of looking like peer drop
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("t2u_remote_pcap", REMOTE)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        rec = record_bytes(F(b"W0", 1), 1, 0)
+        stream = mod.ByteStream(lambda _n: b"")
+        stream.buf.extend(rec)
+
+        class FullDisk:
+            def write(self, _data):
+                raise OSError(28, "No space left on device")
+            def flush(self):
+                pass
+
+        with self.assertRaises(mod.RemotePcapError):
+            mod.stream_client_records(
+                stream, {"endian": "<", "is_ns": False}, FullDisk(),
+                {"endian": "<", "is_ns": False},
+                {"records": 0, "bytes_written": 0, "truncated_tail": 0}, False,
+            )
 
 
 if __name__ == "__main__":

@@ -107,6 +107,8 @@ def validate_filter(value: str, flag: str) -> str:
         raise ValueError(f"{flag} is too long (max {FILTER_MAX} characters)")
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
         raise ValueError(f"{flag} must not contain control characters")
+    if value.startswith("-"):
+        raise ValueError(f"{flag} must not start with '-'")
     return value
 
 
@@ -234,16 +236,23 @@ def cmd_capture(args: argparse.Namespace) -> int:
     except OSError as exc:
         print(f"cannot open fifo {fifo_path}: {exc}", file=sys.stderr)
         return 2
-    proc: subprocess.Popen[bytes] | None = None
+    try:
+        fd_stat = os.fstat(fifo_fd)
+    except OSError as exc:
+        os.close(fifo_fd)
+        print(f"cannot fstat fifo {fifo_path}: {exc}", file=sys.stderr)
+        return 2
+    if not stat.S_ISFIFO(fd_stat.st_mode):
+        os.close(fifo_fd)
+        print(f"fifo path is not a named pipe: {fifo_path}", file=sys.stderr)
+        return 2
+    pending_signal = 0
 
     def forward_signal(signum: int, _frame: object) -> None:
-        if proc is not None and proc.poll() is None:
-            try:
-                # t2u handles SIGINT and SIGTERM with radio/tunnel cleanup; a
-                # hangup is mapped to SIGINT so cleanup still runs.
-                proc.send_signal(signal.SIGINT if signum == signal.SIGHUP else signum)
-            except OSError:
-                pass
+        nonlocal pending_signal
+        # t2u handles SIGINT and SIGTERM with radio/tunnel cleanup; a
+        # hangup is mapped to SIGINT so cleanup still runs.
+        pending_signal = signal.SIGINT if signum == signal.SIGHUP else signum
 
     for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, forward_signal)
@@ -262,21 +271,20 @@ def cmd_capture(args: argparse.Namespace) -> int:
     finally:
         os.close(fifo_fd)
 
-    try:
-        code = proc.wait()
-    except KeyboardInterrupt:
-        if proc.poll() is None:
-            try:
-                proc.send_signal(signal.SIGINT)
-                return proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.terminate()
+    while True:
+        sig = pending_signal
+        if sig:
+            pending_signal = 0
+            if proc.poll() is None:
                 try:
-                    return proc.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    return proc.wait()
-        code = proc.returncode or 0
+                    proc.send_signal(sig)
+                except OSError:
+                    pass
+        try:
+            code = proc.wait(timeout=0.05)
+            break
+        except subprocess.TimeoutExpired:
+            continue
     # Wireshark treats non-zero as capture failure; map signal deaths to 128+N.
     return code if code >= 0 else 128 - code
 
