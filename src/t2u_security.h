@@ -496,6 +496,7 @@ static void eapolDoneCb(void *ctx) {
   uint8_t msk[32];
   if (eapol_sm_get_key(w->eapol, msk, sizeof(msk)) == 0) {
     wpa_sm_set_pmk(w->sm, msk, sizeof(msk), NULL, w->ap->bssid);
+    if (sidecarKeylogFd >= 0) (void)sidecarKeylogWritePmk(msk);
     puts("PASS: 802.1X EAP authentication succeeded; PMK installed for 4-way handshake");
   }
   forced_memzero(msk, sizeof(msk));

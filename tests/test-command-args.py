@@ -296,6 +296,80 @@ class CommandArgs(unittest.TestCase):
                 self.assertEqual(res.returncode, 1)
                 self.assertIn(b"pipe", res.stderr.lower())
 
+    def test_sidecar_arguments(self):
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory(prefix="t2u-sidecar-cli-") as directory:
+            pcap = str(Path(directory) / "cap.pcap")
+            keylog = str(Path(directory) / "keys.uat")
+            for binary in ("t2u", "t2u-sanitized"):
+                help_out = subprocess.run([root / "build" / binary, "--help"],
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=3)
+                self.assertEqual(help_out.returncode, 0)
+                self.assertIn(b"--monitor-pcap", help_out.stdout)
+                self.assertIn(b"--keylog", help_out.stdout)
+                self.assertIn(b"0600", help_out.stdout)
+                # Valid STA session commands reach the passphrase prompt (exit 1) without creating files.
+                for cmd_args in (
+                    ["wpa-test", "unused", "TestNet", "36"],
+                    ["data-test", "unused", "TestNet", "36"],
+                    ["ip-test", "unused", "TestNet", "36"],
+                    ["connect", "unused", "TestNet", "36"],
+                    ["fw-connect", "unused", "TestNet", "36"],
+                    ["fw40-connect", "unused", "TestNet", "36"],
+                    ["vht80-connect", "unused", "TestNet", "36"],
+                    ["tunnel-test", "unused", "TestNet", "36"],
+                    ["reconnect-test", "unused", "TestNet", "36"],
+                    ["renew-test", "unused", "TestNet", "36"],
+                    ["rekey-test", "unused", "TestNet", "36"],
+                    ["qos-test", "unused", "TestNet", "36"],
+                    ["ht-test", "unused", "TestNet", "36"],
+                    ["fw-bench", "unused", "TestNet", "36", "gateway"],
+                ):
+                    with self.subTest(binary=binary, cmd=cmd_args[0]):
+                        res = subprocess.run(
+                            [root / "build" / binary, *cmd_args,
+                             "--monitor-pcap", pcap, "--keylog", keylog],
+                            stdin=subprocess.DEVNULL, capture_output=True,
+                            start_new_session=True, timeout=3)
+                        self.assertEqual(res.returncode, 1, (binary, cmd_args, res.stderr))
+                        self.assertNotIn(b"interface_claimed", res.stdout)
+                        self.assertFalse(Path(pcap).exists())
+                        self.assertFalse(Path(keylog).exists())
+                # Rejected cases must return exit code 2 without creating files.
+                bad_cases = (
+                    ["data-test", "unused", "TestNet", "36", "--monitor-pcap"],
+                    ["data-test", "unused", "TestNet", "36", "--keylog"],
+                    ["data-test", "unused", "TestNet", "36", "--monitor-pcap", ""],
+                    ["data-test", "unused", "TestNet", "36", "--monitor-pcap", "-"],
+                    ["data-test", "unused", "TestNet", "36", "--keylog", ""],
+                    ["data-test", "unused", "TestNet", "36", "--keylog", "-"],
+                    ["data-test", "unused", "TestNet", "36", "--monitor-pcap", "x" * 1024],
+                    ["data-test", "unused", "TestNet", "36", "--keylog", "x" * 1024],
+                    ["data-test", "unused", "TestNet", "36", "--monitor-pcap", pcap, "--monitor-pcap", keylog],
+                    ["data-test", "unused", "TestNet", "36", "--keylog", keylog, "--keylog", pcap],
+                    ["data-test", "unused", "TestNet", "36", "--monitor-pcap", pcap, "--keylog", pcap],
+                    ["probe", "--monitor-pcap", pcap],
+                    ["efuse", "--keylog", keylog],
+                    ["scan", "unused", "--monitor-pcap", pcap],
+                    ["monitor", "unused", "36", "1", pcap, "--keylog", keylog],
+                    ["ap-test", "unused", "MyAP", "36", "--monitor-pcap", pcap],
+                    ["ap-local", "unused", "MyAP", "36", "5", "--keylog", keylog],
+                    ["ibss", "unused", "AdHoc", "6", "--monitor-pcap", pcap],
+                    ["p2p-scan", "unused", "1", "--monitor-pcap", pcap],
+                    ["p2p-go", "unused", "TestGO", "6", "--monitor-pcap", pcap],
+                    ["join-test", "unused", "TestNet", "36", "--monitor-pcap", pcap],
+                    ["calibrate", "unused", "TestNet", "36", "--keylog", keylog],
+                )
+                for args in bad_cases:
+                    with self.subTest(binary=binary, args=args):
+                        res = subprocess.run([root / "build" / binary, *args],
+                            stdin=subprocess.DEVNULL, capture_output=True,
+                            start_new_session=True, timeout=3)
+                        self.assertEqual(res.returncode, 2, (binary, args, res.stderr))
+                        self.assertNotIn(b"interface_claimed", res.stdout)
+                        self.assertFalse(Path(pcap).exists())
+                        self.assertFalse(Path(keylog).exists())
+
     def test_bssid_selection_arguments(self):
         root = Path(__file__).resolve().parents[1]
         for binary in ("t2u", "t2u-sanitized"):

@@ -782,6 +782,8 @@ static size_t radiotapPacket(const struct RxRecord *rx, unsigned channel, uint8_
   return headerLength + rx->length;
 }
 
+#include "t2u_sidecar.h"
+
 // At 40/80 MHz the chip also receives 20 MHz frames sent on the other parts of the channel.
 // Everything else, and later parts of an aggregate, which have no PHY report, get the primary.
 static unsigned receivedChannel(const struct Monitor *m, const struct RxRecord *rx) {
@@ -7019,7 +7021,7 @@ static int selftest(void) {
     (void)decodeBeacon(record, length, &beacon);
   }
   puts("PASS: conditional radio tables, RX descriptor bounds and beacon IE bounds");
-  return phyDmSelftest() || hwAccelSelftest() || ipv6Selftest() || modesSelftest() || monitorSelftest() || monTxSelftest() || securitySelftest() || ccmpSelftest() || nd6Selftest() || dhcpSelftest() || leaseSelftest() || ipSelftest() || benchSelftest() || blockAckSelftest() || txBlockAckSelftest() || wpaSelftest() || kvrSelftest();
+  return phyDmSelftest() || hwAccelSelftest() || ipv6Selftest() || modesSelftest() || monitorSelftest() || monTxSelftest() || securitySelftest() || ccmpSelftest() || nd6Selftest() || dhcpSelftest() || leaseSelftest() || ipSelftest() || benchSelftest() || blockAckSelftest() || txBlockAckSelftest() || wpaSelftest() || kvrSelftest() || sidecarSelftest();
 }
 
 static bool removed; // Set by rxFailure; cleared by any register success or a reopen.
@@ -8016,6 +8018,9 @@ static int flushEapol(libusb_device_handle *usb, struct WpaSession *w) {
   }
   if (!w->pendingLength) return 0;
   int result = transmitFrame(usb, 0x08, w->pending, w->pendingLength);
+  if (result == 0 && sidecar.fd >= 0 && w->pendingLength > 40)
+    (void)sidecarRecordTxMpdu(&sidecar, w->pending + 40, w->pendingLength - 40,
+                              w->ap->channel, sidecarNowWallUs());
   forced_memzero(w->pending, sizeof(w->pending));
   w->pendingLength = 0;
   return result;
@@ -8038,7 +8043,12 @@ static int sendProtected(libusb_device_handle *usb, struct WpaSession *w,
     w->txReportPending |= UINT64_C(1) << index;
   }
   int result = transmitFrame(usb, 0x08, buffer, total);
-  if (result == 0 && w->ap->qosEnabled) w->qosSends++;
+  if (result == 0) {
+    if (w->ap->qosEnabled) w->qosSends++;
+    if (sidecar.fd >= 0 && (w->open || !w->hwCryptoActive) && total > 40)
+      (void)sidecarRecordTxMpdu(&sidecar, buffer + 40, total - 40,
+                                w->ap->channel, sidecarNowWallUs());
+  }
   // Fixed-rate tests stay unaggregated: they count one report per frame.
   if (w->ap->htEnabled && w->ap->htFirmware && !w->txBa.at) w->txBa.at = monotonicMs() + BA_ASK_MS;
   forced_memzero(buffer, sizeof(buffer));
@@ -8332,6 +8342,9 @@ rxWait:
         size_t txLen = ccmpEncrypt(w, mac, payload, length, w->ap->qosEnabled ? 0 : -1, txPkt);
         forced_memzero(frame, sizeof(frame)); forced_memzero(payload, sizeof(payload));
         if (!txLen) { result = LIBUSB_ERROR_OTHER; goto done; }
+        if (sidecar.fd >= 0 && (w->open || !w->hwCryptoActive) && txLen > 40)
+          (void)sidecarRecordTxMpdu(&sidecar, txPkt + 40, txLen - 40,
+                                    w->ap->channel, sidecarNowWallUs());
         if (!usb || !usbContext) {
           result = transmitFrame(usb, 0x08, txPkt, txLen);
           if (result < 0) goto done;
@@ -8360,6 +8373,7 @@ rxWait:
     for (size_t offset = 0; nextRx(w, buffer, (size_t)received, &offset, monotonicMs(), &rx);) {
       observeTxReport(w, &rx);
       observeFirmwareRate(w, &rx);
+      sidecarTapRx(&sidecar, &rx, w->hwCryptoActive, w->ap->channel);
       if (rx.bad || rx.c2h) continue;
       size_t decodedLength = receiveManaged(w, &rx, decoded);
       result = flushFirmwareRssi(usb, w);
@@ -8635,6 +8649,7 @@ static int dataTest(libusb_device_handle *usb, struct WpaSession *w, unsigned da
     for (size_t offset = 0; nextRx(w, buffer, (size_t)received, &offset, monotonicMs(), &rx);) {
       observeTxReport(w, &rx);
       observeFirmwareRate(w, &rx);
+      sidecarTapRx(&sidecar, &rx, w->hwCryptoActive, w->ap->channel);
       if (rx.bad || rx.c2h) continue;
       size_t decodedLength = receiveManaged(w, &rx, decoded);
       result = flushFirmwareRssi(usb, w);
@@ -8704,6 +8719,8 @@ static int aggregateRx(libusb_device_handle *usb) { return writeReg(usb, 0x280, 
 static int wpaTest(libusb_device_handle *usb, const struct Beacon *ap,
                     const uint8_t own[6], const uint8_t pmk[32], unsigned dataMode,
                     unsigned *firmwareBox) {
+  sidecarKeylogWritten = false;
+  if (sidecarKeylogFd >= 0 && pmk && sidecarKeylogWritePmk(pmk)) return LIBUSB_ERROR_IO;
   if (eloop_init()) return LIBUSB_ERROR_OTHER;
   struct WpaSession w = {0};
   unsigned rekeyBaseline = 0;
@@ -8746,6 +8763,7 @@ static int wpaTest(libusb_device_handle *usb, const struct Beacon *ap,
         int report = decodeTxReport(&rx, PAIRWISE_REQUEST_TOKEN);
         if (report == 1 || report == -1) rekeyAck = report;
       }
+      sidecarTapRx(&sidecar, &rx, w.hwCryptoActive, ap->channel);
       if (rx.bad || rx.c2h) continue;
       unsigned before = w.received;
       (void)receiveManaged(&w, &rx, plain);
@@ -9934,6 +9952,7 @@ static void printUsage(FILE *stream, const char *program) {
   fputs("ht40-auto-test FILE SSID 36..48|149..161 [MCS] uses ACK-guided HT40 rate selection (default initial MCS0)\n", stream);
   fputs("fw40-rate-test FILE SSID 36..48|149..161 requests firmware-controlled HT40 MCS0..7 with RSSI feedback\n", stream);
   fputs("Global flags: --json (NDJSON telemetry), --mac random|XX:XX:XX:XX:XX:XX (custom MAC), --passphrase-fd N (pipe/socketpair secret input), --hw-crypto (HW AES CAM)\n", stream);
+  fputs("Sidecar flags (STA session commands only): --monitor-pcap PATH (DLT 127 Radiotap pcap of STA RX + EAPOL/SW TX, O_CREAT|O_TRUNC|O_NOFOLLOW 0600; never '-') and --keylog PATH (0600 Wireshark 80211_keys UAT file with own-session PMK)\n", stream);
   fputs("AP flags (ap-local/ap-test/ap-share-test/p2p-go): --ap-width 20|40|40+|40-|80 (5G VHT80=433Mbps), --open, --wpa3, --wpa2-wpa3, --pmf optional|required|off, --csa SECONDS:CHANNEL (announce IE 37 and switch), --hw-crypto, --mac\n", stream);
   fputs("Association commands accept --bssid MAC, --open (open Wi-Fi), --wpa3 (SAE), --pmf optional|required|off, --hw-crypto (HW AES CAM), and 802.1X: --eap peap|ttls|tls --identity USER [--anon-identity ID] [--ca-cert PATH|--no-ca-verify] [--client-cert PATH --private-key PATH] [--phase2 STR]\n", stream);
   fputs("Tunnel/connect commands also accept --default-route (split /1 IPv4+IPv6 default route) and --dns auto|IP1[,IP2] (session-scoped macOS DNS)\n", stream);
@@ -9998,6 +10017,11 @@ int main(int argc, char **argv) {
         char *end; long fd = strtol(argv[i + 1], &end, 10);
         if (!argv[i + 1][0] || *end || fd < 3 || fd > INT_MAX) return 2;
         passphraseFd = (int)fd; i += 2;
+      } else if (!strcmp(argv[i], "--monitor-pcap") || !strcmp(argv[i], "--keylog")) {
+        char *dst = !strcmp(argv[i], "--monitor-pcap") ? sidecarPcapPath : sidecarKeylogPath;
+        if (i + 1 >= argc || !argv[i + 1][0] || !strcmp(argv[i + 1], "-") ||
+            strlen(argv[i + 1]) >= sizeof(sidecarPcapPath) || dst[0]) return 2;
+        snprintf(dst, sizeof(sidecarPcapPath), "%s", argv[i + 1]); i += 2;
       } else if (!strcmp(argv[i], "--ap-width")) {
         if (i + 1 >= argc || !parseWidthSpec(argv[i + 1], &apCfg.width, &apCfg.secondaryDir)) return 2;
         i += 2;
@@ -10359,6 +10383,15 @@ int main(int argc, char **argv) {
     return 2;
   }
   if ((tunnel.defaultRoute || tunnel.dnsSpec[0]) && !tunnelMode) return 2;
+  if (sidecarPcapPath[0] || sidecarKeylogPath[0]) {
+    const char *c = argv[1];
+    bool sidecarOk = !apTestMode && (dataMode || !strcmp(c, "wpa-test"));
+    if (!sidecarOk) { fputs("--monitor-pcap/--keylog need a STA session command\n", stderr); return 2; }
+    if (sidecarPcapPath[0] && sidecarKeylogPath[0] && !strcmp(sidecarPcapPath, sidecarKeylogPath)) {
+      fputs("--monitor-pcap and --keylog must be different files\n", stderr);
+      return 2;
+    }
+  }
   if ((bssidSelected || anySecFlag) && ((!apTestMode && (directInject || monInject || modesCfg.ibss || modesCfg.p2pScan || !calibrate || !ssid)) ||
       (apTestMode && (bssidSelected || secCfg.eapMode != EAP_MODE_NONE)))) return 2;
   bool firmware = (argc == 3 && strcmp(argv[1], "firmware-test") == 0) || scan;
@@ -10410,10 +10443,37 @@ int main(int argc, char **argv) {
   libusb_context *context = NULL;
   int result = 0;
   bool openCapture = monitoring || (monInject && strcmp(monTxConfig.outPath, "none") != 0);
+  bool sidecarOpened = false;
   if (dataMode == 3 && tunnelStart()) { result = LIBUSB_ERROR_ACCESS; goto done; }
   if (openCapture && captureOpen(&monitor, monInject ? monTxConfig.outPath : argv[5], monitorFilter)) {
     result = SESSION_SETUP_FAILED;
     goto done;
+  }
+  if (sidecarPcapPath[0]) {
+    sidecar.fd = sidecarOpenOutput(sidecarPcapPath);
+    if (sidecar.fd < 0) {
+      perror("sidecar --monitor-pcap"); result = SESSION_SETUP_FAILED; goto done;
+    }
+  }
+  if (sidecarKeylogPath[0]) {
+    sidecarKeylogFd = sidecarOpenOutput(sidecarKeylogPath);
+    if (sidecarKeylogFd < 0) {
+      perror("sidecar --keylog"); result = SESSION_SETUP_FAILED; goto done;
+    }
+  }
+  if (sidecar.fd >= 0 && sidecarKeylogFd >= 0) {
+    struct stat stPcap, stKey;
+    if (fstat(sidecar.fd, &stPcap) || fstat(sidecarKeylogFd, &stKey) ||
+        (stPcap.st_dev == stKey.st_dev && stPcap.st_ino == stKey.st_ino)) {
+      fputs("sidecar: --monitor-pcap and --keylog must be different files\n", stderr);
+      result = SESSION_SETUP_FAILED; goto done;
+    }
+  }
+  if (sidecar.fd >= 0) {
+    if (sidecarPcapInitFd(sidecar.fd)) {
+      perror("sidecar --monitor-pcap"); result = SESSION_SETUP_FAILED; goto done;
+    }
+    sidecarOpened = true;
   }
   result = libusb_init(&context);
   if (result < 0) goto done;
@@ -10523,6 +10583,12 @@ int main(int argc, char **argv) {
   if (usb) libusb_close(usb);
   libusb_exit(context);
 done:
+  if (sidecarOpened)
+    fprintf(stderr, "sidecar: saved=%llu skipped=%llu write_errors=%llu\n",
+            (unsigned long long)sidecar.saved, (unsigned long long)sidecar.skipped,
+            (unsigned long long)sidecar.writeErrors);
+  if (sidecarClose(&sidecar) && result >= 0) result = LIBUSB_ERROR_IO;
+  sidecarKeylogClose();
   if (dataMode == 3) result = afterCleanup(result, tunnelClose());
   if (apShareMode) result = afterCleanup(result, apShareClose());
   if (openCapture) result = afterCleanup(result, captureClose(&monitor));

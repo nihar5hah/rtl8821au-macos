@@ -17,7 +17,7 @@ AP_OBJECTS = build/wpa/ap/wpa_auth.o build/wpa/ap/wpa_auth_ie.o build/wpa/ap/pmk
 AP_SANITIZED = $(AP_OBJECTS:build/wpa/%=build/wpa-sanitized/%)
 $(AP_OBJECTS) $(AP_SANITIZED): CPPFLAGS += -DCONFIG_NO_RADIUS
 
-T2U_HEADERS = src/t2u_kvr.h src/t2u_mon_tx.h src/t2u_security.h src/t2u_ap.h src/t2u_hwaccel.h src/t2u_ipv6.h src/t2u_modes.h src/t2u_phy_dm.h
+T2U_HEADERS = src/t2u_kvr.h src/t2u_mon_tx.h src/t2u_security.h src/t2u_ap.h src/t2u_hwaccel.h src/t2u_ipv6.h src/t2u_modes.h src/t2u_phy_dm.h src/t2u_sidecar.h
 
 build/test-ap-auth: tests/test-ap-auth.c src/t2u.c $(T2U_HEADERS) build/rtl8821a-tables.h $(WPA_OBJECTS) $(AP_OBJECTS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(WPA_OBJECTS) $(AP_OBJECTS) $(LDLIBS) -o $@
