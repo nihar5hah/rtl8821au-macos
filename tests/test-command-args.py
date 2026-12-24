@@ -237,6 +237,52 @@ class CommandArgs(unittest.TestCase):
                         stdin=subprocess.DEVNULL, capture_output=True, start_new_session=True, timeout=3)
                     self.assertEqual(res.returncode, 2)
                     self.assertNotIn(b"interface_claimed", res.stdout)
+            # AP --pmf optional|required|off and --csa SECONDS:CHANNEL.
+            ok_ap_pmf_csa = (
+                ["ap-local", "unused", "MyAP", "36", "60", "--pmf", "optional"],
+                ["ap-local", "unused", "MyAP", "36", "60", "--pmf", "required"],
+                ["ap-local", "unused", "MyAP", "36", "60", "--pmf", "off"],
+                ["ap-local", "unused", "MyAP", "36", "60", "--wpa2-wpa3", "--pmf", "required"],
+                ["ap-local", "unused", "MyAP", "36", "60", "--csa", "10:40"],
+                ["ap-local", "unused", "MyAP", "36", "60", "--csa", "5:149"],
+                ["ap-local", "unused", "MyAP", "1", "60", "--csa", "5:6"],
+                ["ap-local", "unused", "MyAP", "36", "--ap-width", "80", "60", "--csa", "10:44"],
+                ["ap-local", "unused", "MyAP", "36", "60", "--csa", "10:40", "--pmf", "required"],
+                ["--csa", "10:40", "ap-local", "unused", "MyAP", "36", "60"],
+            )
+            for args in ok_ap_pmf_csa:
+                with self.subTest(binary=binary, args=args):
+                    res = subprocess.run([root / "build" / binary, *args],
+                        stdin=subprocess.DEVNULL, capture_output=True, start_new_session=True, timeout=3)
+                    self.assertEqual(res.returncode, 1, (binary, args, res.stderr))
+                    self.assertNotIn(b"interface_claimed", res.stdout)
+            bad_ap_pmf_csa = (
+                ["ap-local", "unused", "MyAP", "36", "60", "--pmf"],
+                ["ap-local", "unused", "MyAP", "36", "60", "--pmf", "bogus"],
+                ["ap-local", "unused", "MyAP", "36", "60", "--wpa3", "--pmf", "off"],
+                ["ap-local", "unused", "MyAP", "36", "60", "--open", "--pmf", "required"],
+                ["ap-local", "unused", "MyAP", "36", "60", "--csa"],
+                ["ap-local", "unused", "MyAP", "36", "60", "--csa", "10"],
+                ["ap-local", "unused", "MyAP", "36", "60", "--csa", "0:40"],
+                ["ap-local", "unused", "MyAP", "36", "60", "--csa", "86401:40"],
+                ["ap-local", "unused", "MyAP", "36", "60", "--csa", "-1:40"],
+                ["ap-local", "unused", "MyAP", "36", "60", "--csa", "10x:40"],
+                ["ap-local", "unused", "MyAP", "36", "60", "--csa", "10:40x"],
+                ["ap-local", "unused", "MyAP", "36", "60", "--csa", "10:52"],   # DFS
+                ["ap-local", "unused", "MyAP", "36", "60", "--csa", "10:100"],  # DFS
+                ["ap-local", "unused", "MyAP", "36", "60", "--csa", "10:14"],   # non-managed
+                ["ap-local", "unused", "MyAP", "36", "60", "--csa", "10:36"],   # same channel
+                ["ap-local", "unused", "MyAP", "36", "--ap-width", "80", "60", "--csa", "10:165"],
+                ["ap-local", "unused", "MyAP", "36", "60", "--csa", "10:40", "extra"],
+                ["wpa-test", "unused", "TestNet", "36", "--csa", "10:40"],
+                ["ap-local", "unused", "MyAP", "36", "60", "--pmf", "off", "--csa", "10:52"],
+            )
+            for args in bad_ap_pmf_csa:
+                with self.subTest(binary=binary, args=args):
+                    res = subprocess.run([root / "build" / binary, *args],
+                        stdin=subprocess.DEVNULL, capture_output=True, start_new_session=True, timeout=3)
+                    self.assertEqual(res.returncode, 2, (binary, args, res.stderr))
+                    self.assertNotIn(b"interface_claimed", res.stdout)
             # --passphrase-fd must reject regular files (only pipes/socketpairs allowed).
             with tempfile.NamedTemporaryFile(mode="w+", prefix="t2u-regfd-") as regf:
                 regf.write("secret1234\n")

@@ -79,7 +79,7 @@ static struct {
 enum PmfMode { PMF_OPTIONAL = 0, PMF_REQUIRED = 1, PMF_OFF = 2 };
 enum EapMode { EAP_MODE_NONE = 0, EAP_MODE_PEAP = 1, EAP_MODE_TTLS = 2, EAP_MODE_TLS = 3 };
 static struct SecurityConfig {
-  bool openMode, wpa3Mode, hasPassphrase, eapNoCaVerify;
+  bool openMode, wpa3Mode, hasPassphrase, eapNoCaVerify, pmfExplicit;
   enum PmfMode pmfMode;
   enum EapMode eapMode;
   char passphrase[256];
@@ -1752,6 +1752,12 @@ static size_t apManagementReply(uint8_t buffer[512], const struct Beacon *ap,
       frame[length++] = 50; frame[length++] = ap->rateCount - first;
       memcpy(frame + length, ap->rates + first, ap->rateCount - first);
       length += ap->rateCount - first;
+    }
+    // Include the AP RSN IE in a successful Association Response (802.11 9.3.3.6), as
+    // hostapd does: iOS/macOS check the negotiated RSN capabilities and PMF cipher here.
+    if (!status && !ap->open && ap->rsnLength && length + ap->rsnLength <= 512 - 40) {
+      memcpy(frame + length, ap->rsn, ap->rsnLength);
+      length += ap->rsnLength;
     }
     if (!status) length = apAppendHtWmmIes(frame, length, 512 - 40, ap);
   }
@@ -9885,7 +9891,7 @@ static void printUsage(FILE *stream, const char *program) {
   fputs("ht40-auto-test FILE SSID 36..48|149..161 [MCS] uses ACK-guided HT40 rate selection (default initial MCS0)\n", stream);
   fputs("fw40-rate-test FILE SSID 36..48|149..161 requests firmware-controlled HT40 MCS0..7 with RSSI feedback\n", stream);
   fputs("Global flags: --json (NDJSON telemetry), --mac random|XX:XX:XX:XX:XX:XX (custom MAC), --passphrase-fd N (pipe/socketpair secret input), --hw-crypto (HW AES CAM)\n", stream);
-  fputs("AP flags (ap-local/ap-test/ap-share-test/p2p-go): --ap-width 20|40|40+|40-|80 (5G VHT80=433Mbps), --open, --wpa3, --wpa2-wpa3, --hw-crypto, --mac\n", stream);
+  fputs("AP flags (ap-local/ap-test/ap-share-test/p2p-go): --ap-width 20|40|40+|40-|80 (5G VHT80=433Mbps), --open, --wpa3, --wpa2-wpa3, --pmf optional|required|off, --csa SECONDS:CHANNEL (announce IE 37 and switch), --hw-crypto, --mac\n", stream);
   fputs("Association commands accept --bssid MAC, --open (open Wi-Fi), --wpa3 (SAE), --pmf optional|required|off, --hw-crypto (HW AES CAM), and 802.1X: --eap peap|ttls|tls --identity USER [--anon-identity ID] [--ca-cert PATH|--no-ca-verify] [--client-cert PATH --private-key PATH] [--phase2 STR]\n", stream);
   fputs("Tunnel/connect commands also accept --default-route (split /1 IPv4+IPv6 default route) and --dns auto|IP1[,IP2] (session-scoped macOS DNS)\n", stream);
   fputs("ibss FILE SSID CHANNEL [SECONDS]: start an IEEE 802.11 IBSS (Ad-Hoc) network (192.168.78.1 ARP/ICMP responder)\n", stream);
@@ -9954,6 +9960,9 @@ int main(int argc, char **argv) {
         i += 2;
       } else if (!strcmp(argv[i], "--wpa2-wpa3")) {
         apCfg.transitionMode = true; i++;
+      } else if (!strcmp(argv[i], "--csa")) {
+        if (i + 1 >= argc || !parseCsaSpec(argv[i + 1], &apCfg.csaAfter, &apCfg.csaChannel)) return 2;
+        i += 2;
       } else {
         argv[out++] = argv[i++];
       }
@@ -9992,6 +10001,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i + 1], "required")) secCfg.pmfMode = PMF_REQUIRED;
         else if (!strcmp(argv[i + 1], "off")) secCfg.pmfMode = PMF_OFF;
         else return 2;
+        secCfg.pmfExplicit = true;
         anySecFlag = true; i += 2;
       } else if (!strcmp(argv[i], "--eap") && i + 1 < argc) {
         if (!strcmp(argv[i + 1], "peap")) secCfg.eapMode = EAP_MODE_PEAP;
@@ -10290,18 +10300,24 @@ int main(int argc, char **argv) {
     apCfg.openMode = secCfg.openMode;
     apCfg.wpa3Mode = secCfg.wpa3Mode;
     if (apCfg.openMode && (apCfg.wpa3Mode || apCfg.transitionMode)) return 2;
+    if (apCfg.openMode && secCfg.pmfExplicit && secCfg.pmfMode != PMF_OFF) return 2;
     if (apCfg.wpa3Mode && apCfg.transitionMode) return 2;
     if (apCfg.width == 80 && band24(calibrationChannel)) return 2;
     if (apCfg.width > 20) {
       unsigned cc, cs;
       if (!capturePlanEx(calibrationChannel, apCfg.width, apCfg.secondaryDir, &cc, &cs)) return 2;
     }
-  } else if (apCfg.width != 20 || apCfg.transitionMode) {
+    if (apCfg.csaChannel) {
+      unsigned cc, cs;
+      if (apCfg.csaChannel == calibrationChannel ||
+          (apCfg.width > 20 && !capturePlanEx(apCfg.csaChannel, apCfg.width, apCfg.secondaryDir, &cc, &cs))) return 2;
+    }
+  } else if (apCfg.width != 20 || apCfg.transitionMode || apCfg.csaAfter || apCfg.csaChannel) {
     return 2;
   }
   if ((tunnel.defaultRoute || tunnel.dnsSpec[0]) && !tunnelMode) return 2;
   if ((bssidSelected || anySecFlag) && ((!apTestMode && (directInject || monInject || modesCfg.ibss || modesCfg.p2pScan || !calibrate || !ssid)) ||
-      (apTestMode && (bssidSelected || secCfg.eapMode != EAP_MODE_NONE || secCfg.pmfMode != PMF_OPTIONAL)))) return 2;
+      (apTestMode && (bssidSelected || secCfg.eapMode != EAP_MODE_NONE)))) return 2;
   bool firmware = (argc == 3 && strcmp(argv[1], "firmware-test") == 0) || scan;
   bool shutdownOnly = argc == 2 && !strcmp(argv[1], "power-off");
   if (!firmware && !shutdownOnly && (argc != 2 || (strcmp(argv[1], "probe") != 0 &&
