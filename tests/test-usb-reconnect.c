@@ -1091,8 +1091,13 @@ static void testRing(void) {
     assert(flyingCount == (partial ? 4 : RX_SLOTS) && rxStart(NULL) == LIBUSB_ERROR_BUSY);
     fake.cancelStuck = false;
     assert(!rxStop() && !flyingCount);
+    for (unsigned i = 0; i < RX_SLOTS; i++) assert(!rxRing[i].busy && !rxRing[i].transfer);
+    assert(!rxHead && !rxHeld && !rxFdCount);
+    fake.submitFailAt = 0;
+    assert(!rxStart(NULL) && flyingCount == RX_SLOTS && !rxStop() && !flyingCount);
   }
   puts("PASS: USB receive ring stop is bounded and fails closed when cancellation never completes");
+  puts("PASS: receive ring busy/held state is cleared after a stuck stop recovers, so the next session starts");
 
   char directory[] = "/tmp/t2u-ring.XXXXXX", path[64];
   assert(mkdtemp(directory)); snprintf(path, sizeof(path), "%s/capture", directory);
@@ -1111,11 +1116,36 @@ static void testRing(void) {
   puts("PASS: actual monitor loop with the USB receive ring ends cleanly on unplug and cancellation");
 }
 
+static void testReconnectBackoff(void) {
+  const unsigned bases[] = {1000, 1000, 2000, 4000, 8000, 16000, 16000, 16000, 16000};
+  for (unsigned i = 0; i < COUNT(bases); i++) {
+    unsigned base = bases[i];
+    assert(reconnectBackoffMs(i, 0) == base);
+    const uint64_t jitters[] = {1, 249, 250, 251, 999, 1000, UINT64_MAX, 987654321};
+    for (unsigned j = 0; j < COUNT(jitters); j++) {
+      unsigned delay = reconnectBackoffMs(i, jitters[j]);
+      assert(delay >= base && delay <= base + base / 4);
+      assert(delay == reconnectBackoffMs(i, jitters[j]));
+    }
+  }
+  // A maintained connect keeps retrying after many good sessions; bounded tests do not.
+  assert(reconnectAgain(SESSION_LINK_LOST, true, 100, 100, false, false, true));
+  assert(!reconnectAgain(SESSION_LINK_LOST, true, 100, 100, false, false, false));
+  assert(reconnectAgain(SESSION_LEASE_LOST, true, 100, 100, false, false, true));
+  assert(!reconnectAgain(SESSION_LEASE_LOST, true, 100, 100, false, false, false));
+  assert(!reconnectAgain(LIBUSB_ERROR_ACCESS, true, 1, 0, false, true, true));
+  assert(!reconnectAgain(SESSION_LINK_LOST, false, 1, 0, false, true, true));
+  assert(reconnectAgain(LIBUSB_ERROR_NO_DEVICE, false, 100, 100, false, true, true));
+  assert(reconnectAgain(0, true, 1, 0, false, false, true));
+  assert(!reconnectAgain(0, true, 1, 0, true, false, true));
+  puts("PASS: capped reconnect backoff with jitter and maintained-session retry table");
+}
+
 int main(int argc, char **argv) {
   bool apOnly = argc == 2 && !strcmp(argv[1], "--ap-only");
   assert(argc == 1 || apOnly);
   libusb_device_handle *usb = NULL;
-  if (!apOnly) testRing();
+  if (!apOnly) { testRing(); testReconnectBackoff(); }
   for (unsigned scenario = 1; scenario <= 19; scenario++) {
     reset(); fake.apCase = scenario; fake.registerIo = true; fake.iqWidth = 20;
     apLocalMode = scenario == 13 || scenario == 14 || scenario == 18;
