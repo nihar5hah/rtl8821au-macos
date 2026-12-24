@@ -2637,6 +2637,18 @@ static size_t ccmpMgmtEncrypt(struct WpaSession *w, const uint8_t *mgmtNoFcs,
 static bool isRobustActionCategory(uint8_t cat);
 static bool queueSaQueryResponse(struct WpaSession *w, const uint8_t *plainMgmt, size_t lenWithFcs);
 
+static void receiveKvrAction(const struct WpaSession *w, const uint8_t *frame, size_t length) {
+  if (!w || !w->ap || !jsonOutput) return;
+  struct BtmInfo btm;
+  if (kvrParseBtmRequest(frame, length, w->own, w->ap->bssid, &btm))
+    kvrPrintBtmJson(&btm);
+  struct NeighborInfo neighbors[KVR_MAX_NEIGHBORS];
+  unsigned truncated = 0;
+  unsigned count = kvrParseNeighborFrame(frame, length, w->own, w->ap->bssid,
+                                         neighbors, &truncated);
+  for (unsigned i = 0; i < count; i++) kvrPrintNeighborJson(&neighbors[i]);
+}
+
 static size_t receiveWpa(struct WpaSession *w, const uint8_t *frame, size_t length,
                           uint8_t plain[4096]) {
   uint64_t now = monotonicMs();
@@ -2714,21 +2726,6 @@ static size_t receiveWpa(struct WpaSession *w, const uint8_t *frame, size_t leng
     return 0;
   }
   if (length >= 26 && frame[0] == 0xd0) {
-    if (!(frame[1] & 0x40) && w->ap) {
-      struct BtmInfo kvrBtmInfo;
-      if (kvrParseBtmRequest(frame, length, w->own, w->ap->bssid, &kvrBtmInfo)) {
-        kvrBtmFrames++;
-        if (jsonOutput) kvrPrintBtmJson(&kvrBtmInfo);
-      }
-      struct NeighborInfo kvrNeighbors[KVR_MAX_NEIGHBORS];
-      unsigned kvrTruncated = 0;
-      unsigned kvrCount = kvrParseNeighborFrame(frame, length, w->own,
-          w->ap->bssid, kvrNeighbors, &kvrTruncated);
-      if (kvrCount) {
-        kvrNeighborFrames++;
-        if (jsonOutput) for (unsigned i = 0; i < kvrCount; i++) kvrPrintNeighborJson(&kvrNeighbors[i]);
-      }
-    }
     if (frame[1] & 0x40) {
       if (w->pmfActive && w->keySet[4]) {
         uint8_t decMgmt[4096];
@@ -2736,12 +2733,14 @@ static size_t receiveWpa(struct WpaSession *w, const uint8_t *frame, size_t leng
         if (decLen >= 30) {
           if (decMgmt[24] == 8 && decMgmt[25] == 0) (void)queueSaQueryResponse(w, decMgmt, decLen);
           else if (decMgmt[24] == 3) receiveBlockAck(w, decMgmt, decLen);
+          else receiveKvrAction(w, decMgmt, decLen);
           forced_memzero(decMgmt, decLen);
         }
       }
       return 0;
     }
     if (w->pmfActive && w->keySet[4] && isRobustActionCategory(frame[24])) return 0;
+    receiveKvrAction(w, frame, length);
     receiveBlockAck(w, frame, length);
     return 0;
   }
@@ -6094,6 +6093,76 @@ static int injectionExchange(libusb_device_handle *usb, const uint8_t *frame, si
 static int beaconUpload(libusb_device_handle *usb, const struct Beacon *ap);
 static int beaconStart(libusb_device_handle *usb, const struct Beacon *ap);
 
+static int kvrPmfSelftest(void) {
+  struct Beacon ap = {.bssid={0x02,0xaa,0xbb,0xcc,0xdd,0xee}, .channel=36};
+  const uint8_t own[6] = {0x02,0x11,0x22,0x33,0x44,0x55};
+  struct WpaSession w = {.ap=&ap, .state=WPA_COMPLETED, .pmfActive=true, .lastLinkMs=monotonicMs()};
+  struct WpaSession apTx = {.ap=&ap, .pmfActive=true};
+  memcpy(w.own, own, 6);
+  memset(w.keys[4], 0x42, 16); w.keySet[4] = true;
+  memset(apTx.keys[4], 0x42, 16); apTx.keySet[4] = true;
+  uint8_t nrBody[16] = {52, WLAN_EID_NEIGHBOR_REPORT, 13};
+  nrBody[13] = 81; nrBody[14] = 6; nrBody[15] = 7;
+  uint8_t btmBody[20] = {7, WNM_BSS_TM_REQ_PREF_CAND_LIST_INCLUDED, 0, 0, 10,
+                         WLAN_EID_NEIGHBOR_REPORT, 13};
+  btmBody[17] = 115; btmBody[18] = 36; btmBody[19] = 9;
+  uint8_t nrFrame[128], btmFrame[128], enc[4096], wire[4096], plain[4096];
+  size_t nrLen = kvrTestBuildFrame(nrFrame, sizeof(nrFrame), own, ap.bssid,
+                                   WLAN_ACTION_RADIO_MEASUREMENT,
+                                   WLAN_RRM_NEIGHBOR_REPORT_RESPONSE, nrBody, sizeof(nrBody));
+  size_t btmLen = kvrTestBuildFrame(btmFrame, sizeof(btmFrame), own, ap.bssid,
+                                    WLAN_ACTION_WNM, WNM_BSS_TRANS_MGMT_REQ, btmBody, sizeof(btmBody));
+  if (!nrLen || !btmLen) return 1;
+  bool savedJson = jsonOutput;
+  int pfd[2] = {-1, -1}, savedOut = -1, rc = 1;
+  char captured[1024] = {0};
+  ssize_t got = 0;
+  fflush(stdout);
+  if (pipe(pfd) || (savedOut = dup(STDOUT_FILENO)) < 0 || dup2(pfd[1], STDOUT_FILENO) < 0)
+    goto done;
+  (void)fcntl(pfd[0], F_SETFL, O_NONBLOCK);
+  jsonOutput = true;
+  // Unprotected Cat 5/10 frames on a PMF link must be dropped without emitting JSON.
+  (void)receiveWpa(&w, nrFrame, nrLen, plain);
+  (void)receiveWpa(&w, btmFrame, btmLen, plain);
+  fflush(stdout);
+  got = read(pfd[0], captured, sizeof(captured) - 1);
+  if (got > 0) goto done;
+  // CCMP-protected Cat 5/10 frames on a PMF link must decrypt and emit JSON.
+  size_t en = ccmpMgmtEncrypt(&apTx, nrFrame, nrLen - 4, enc, 18);
+  if (!en) goto done;
+  memcpy(wire, enc + 40, en - 40);
+  WPA_PUT_LE32(wire + en - 40, (uint32_t)crc32(0, wire, (uInt)(en - 40)));
+  (void)receiveWpa(&w, wire, en - 40 + 4, plain);
+  en = ccmpMgmtEncrypt(&apTx, btmFrame, btmLen - 4, enc, 18);
+  if (!en) goto done;
+  memcpy(wire, enc + 40, en - 40);
+  WPA_PUT_LE32(wire + en - 40, (uint32_t)crc32(0, wire, (uInt)(en - 40)));
+  (void)receiveWpa(&w, wire, en - 40 + 4, plain);
+  fflush(stdout);
+  got = read(pfd[0], captured, sizeof(captured) - 1);
+  if (got <= 0) goto done;
+  captured[got] = 0;
+  if (!strstr(captured, "\"type\":\"neighbor\"") ||
+      !strstr(captured, "\"channel\":6") ||
+      !strstr(captured, "\"inconsistent\":false") ||
+      !strstr(captured, "\"type\":\"btm_request\"") ||
+      !strstr(captured, "\"dialog_token\":7") ||
+      !strstr(captured, "\"channel\":36"))
+    goto done;
+  rc = 0;
+done:
+  fflush(stdout);
+  if (savedOut >= 0) { (void)dup2(savedOut, STDOUT_FILENO); close(savedOut); }
+  if (pfd[0] >= 0) close(pfd[0]);
+  if (pfd[1] >= 0) close(pfd[1]);
+  jsonOutput = savedJson;
+  forced_memzero(&w, sizeof(w));
+  forced_memzero(&apTx, sizeof(apTx));
+  if (!rc) puts("PASS: receiveWpa drops spoofed unprotected 11k/11v and parses CCMP-protected frames on PMF links");
+  return rc;
+}
+
 static int securitySelftest(void);
 static int monTxSelftest(void);
 static int selftest(void) {
@@ -7019,7 +7088,7 @@ static int selftest(void) {
     (void)decodeBeacon(record, length, &beacon);
   }
   puts("PASS: conditional radio tables, RX descriptor bounds and beacon IE bounds");
-  return phyDmSelftest() || hwAccelSelftest() || ipv6Selftest() || modesSelftest() || monitorSelftest() || monTxSelftest() || securitySelftest() || ccmpSelftest() || nd6Selftest() || dhcpSelftest() || leaseSelftest() || ipSelftest() || benchSelftest() || blockAckSelftest() || txBlockAckSelftest() || wpaSelftest() || kvrSelftest();
+  return phyDmSelftest() || hwAccelSelftest() || ipv6Selftest() || modesSelftest() || monitorSelftest() || monTxSelftest() || securitySelftest() || ccmpSelftest() || nd6Selftest() || dhcpSelftest() || leaseSelftest() || ipSelftest() || benchSelftest() || blockAckSelftest() || txBlockAckSelftest() || wpaSelftest() || kvrSelftest() || kvrPmfSelftest();
 }
 
 static bool removed; // Set by rxFailure; cleared by any register success or a reopen.
@@ -9340,8 +9409,8 @@ static int injectRadio(libusb_device_handle *usb, const uint8_t efuse[512], unsi
   return afterCleanup(result, writeReg(usb, 0x522, 1, 0xff));
 }
 
-static size_t apProbeReply(const struct Beacon *ap, const uint8_t *request,
-                            size_t length, uint8_t buffer[4096]) {
+static size_t apProbeReply(const struct Beacon *ap, const struct ApCsaState *csa,
+                            const uint8_t *request, size_t length, uint8_t buffer[4096]) {
   if (length < 26 || request[0] != 0x40 || (request[1] & 0xc7) || (request[22] & 15) ||
       !unicastMac(request + 10) || !memcmp(request + 10, ap->bssid, 6) ||
       (!is_broadcast_ether_addr(request + 4) && memcmp(request + 4, ap->bssid, 6)) ||
@@ -9352,7 +9421,8 @@ static size_t apProbeReply(const struct Beacon *ap, const uint8_t *request,
       memcmp(elems.ssid, ap->ssid, ap->ssidLength)))) return 0;
   memset(buffer, 0, 4096);
   uint8_t *frame = buffer + 40;
-  size_t size = apBeacon(frame, ap);
+  static const uint8_t zero[3] = {0};
+  size_t size = apBeaconTimEx(frame, ap, 0, zero, NULL, csa);
   if (!size) return 0;
   frame[0] = 0x50; memcpy(frame + 4, request + 10, 6);
   for (size_t offset = 36; offset + 2 <= size; offset += frame[offset + 1] + 2) {
@@ -9986,26 +10056,29 @@ int main(int argc, char **argv) {
     putchar('\n');
     return 0;
   }
-  // Parse global flags anywhere on the command line (--json, --mac, --passphrase-fd, --ap-width, --wpa2-wpa3).
+  // Parse global flags anywhere on the command line until "--" (--json, --mac, --passphrase-fd, --ap-width, --wpa2-wpa3, --csa).
   if (argc >= 2 && strcmp(argv[1], "monitor-channels") != 0) {
     int out = 1;
+    bool endFlags = false;
     for (int i = 1; i < argc; ) {
-      if (!strcmp(argv[i], "--json")) {
+      if (!endFlags && !strcmp(argv[i], "--")) {
+        endFlags = true; i++;
+      } else if (!endFlags && !strcmp(argv[i], "--json")) {
         jsonOutput = true; i++;
-      } else if (!strcmp(argv[i], "--mac")) {
+      } else if (!endFlags && !strcmp(argv[i], "--mac")) {
         if (i + 1 >= argc || !parseMacOption(argv[i + 1])) return 2;
         i += 2;
-      } else if (!strcmp(argv[i], "--passphrase-fd")) {
+      } else if (!endFlags && !strcmp(argv[i], "--passphrase-fd")) {
         if (i + 1 >= argc) return 2;
         char *end; long fd = strtol(argv[i + 1], &end, 10);
         if (!argv[i + 1][0] || *end || fd < 3 || fd > INT_MAX) return 2;
         passphraseFd = (int)fd; i += 2;
-      } else if (!strcmp(argv[i], "--ap-width")) {
+      } else if (!endFlags && !strcmp(argv[i], "--ap-width")) {
         if (i + 1 >= argc || !parseWidthSpec(argv[i + 1], &apCfg.width, &apCfg.secondaryDir)) return 2;
         i += 2;
-      } else if (!strcmp(argv[i], "--wpa2-wpa3")) {
+      } else if (!endFlags && !strcmp(argv[i], "--wpa2-wpa3")) {
         apCfg.transitionMode = true; i++;
-      } else if (!strcmp(argv[i], "--csa")) {
+      } else if (!endFlags && !strcmp(argv[i], "--csa")) {
         if (i + 1 >= argc || !parseCsaSpec(argv[i + 1], &apCfg.csaAfter, &apCfg.csaChannel)) return 2;
         i += 2;
       } else {
@@ -10346,6 +10419,7 @@ int main(int argc, char **argv) {
     apCfg.wpa3Mode = secCfg.wpa3Mode;
     if (apCfg.openMode && (apCfg.wpa3Mode || apCfg.transitionMode)) return 2;
     if (apCfg.openMode && secCfg.pmfExplicit && secCfg.pmfMode != PMF_OFF) return 2;
+    if ((apCfg.wpa3Mode || apCfg.transitionMode) && secCfg.pmfExplicit && secCfg.pmfMode == PMF_OFF) return 2;
     if (apCfg.wpa3Mode && apCfg.transitionMode) return 2;
     if (apCfg.width == 80 && band24(calibrationChannel)) return 2;
     if (apCfg.width > 20) {
@@ -10355,6 +10429,7 @@ int main(int argc, char **argv) {
     if (apCfg.csaChannel) {
       unsigned cc, cs;
       if (apCfg.csaChannel == calibrationChannel ||
+          band24(apCfg.csaChannel) != band24(calibrationChannel) ||
           (apCfg.width > 20 && !capturePlanEx(apCfg.csaChannel, apCfg.width, apCfg.secondaryDir, &cc, &cs))) return 2;
     }
   } else if (apCfg.width != 20 || apCfg.transitionMode || apCfg.csaAfter || apCfg.csaChannel) {

@@ -200,6 +200,7 @@ static int parseRequest(const void *data, size_t length, uint32_t pinnedTarget,
 static int parseRequest6(const void *data, size_t length, struct Request6 *req) {
   if (!data || !req || length != sizeof(*req)) return -1;
   memcpy(req, data, sizeof(*req));
+  if ((req->flags & ~0x0fu) || req->reserved) return -1;
   if (!(req->flags & 1) || !IN6_IS_ADDR_LINKLOCAL(&req->ll6)) return -1;
   if ((req->flags & 2) && !validIpv6(&req->global6, false)) return -1;
   if ((req->flags & 4) && !validIpv6(&req->dns6[0], true)) return -1;
@@ -644,6 +645,12 @@ static int selftest(void) {
     if (parseRequest6(&bad6, sizeof(bad6), &out6) != -1) goto done;
     bad6 = valid6; bad6.flags = 1; inet_pton(AF_INET6, "2001:db8::1", &bad6.dns6[1]);
     if (parseRequest6(&bad6, sizeof(bad6), &out6)) goto done;
+    bad6 = valid6; bad6.flags = 0x11;
+    if (parseRequest6(&bad6, sizeof(bad6), &out6) != -1) goto done;
+    bad6 = valid6; bad6.flags = 0x81;
+    if (parseRequest6(&bad6, sizeof(bad6), &out6) != -1) goto done;
+    bad6 = valid6; bad6.reserved = 1;
+    if (parseRequest6(&bad6, sizeof(bad6), &out6) != -1) goto done;
   }
   puts("PASS: helper request/request6 parser bounds and validation");
   for (unsigned mode = 0; mode < 2; mode++) {

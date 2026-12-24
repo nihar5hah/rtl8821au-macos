@@ -27,30 +27,18 @@ struct BtmInfo {
   struct NeighborInfo candidates[KVR_MAX_NEIGHBORS];
 };
 
-static unsigned kvrNeighborFrames, kvrBtmFrames;
-
-static uint16_t kvrLe16(const uint8_t *p) {
-  return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
-}
-
-static uint32_t kvrLe32(const uint8_t *p) {
-  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
-         ((uint32_t)p[3] << 24);
-}
-
 static bool kvrFcsOk(const uint8_t *frame, size_t lengthWithFcs) {
   if (!frame || lengthWithFcs < 4) return false;
   return (uint32_t)crc32(0, frame, (uInt)(lengthWithFcs - 4)) ==
-         kvrLe32(frame + lengthWithFcs - 4);
+         WPA_GET_LE32(frame + lengthWithFcs - 4);
 }
 
 static bool kvrOpClassBand(uint8_t opClass, bool *is24) {
-  if ((opClass >= 1 && opClass <= 5) || opClass == 81) {
+  if ((opClass >= 1 && opClass <= 5) || (opClass >= 81 && opClass <= 84)) {
     *is24 = true;
     return true;
   }
-  if ((opClass >= 115 && opClass <= 123) || opClass == 125 || opClass == 126 ||
-      opClass == 128) {
+  if (opClass >= 115 && opClass <= 130) {
     *is24 = false;
     return true;
   }
@@ -68,7 +56,7 @@ unsigned kvrParseNeighborIe(const uint8_t *body, size_t len,
                             struct NeighborInfo *out) {
   if (!body || !out || len < 13) return 0;
   memcpy(out->bssid, body, 6);
-  out->bssidInfo = kvrLe32(body + 6);
+  out->bssidInfo = WPA_GET_LE32(body + 6);
   out->opClass = body[10];
   out->channel = body[11];
   out->phyType = body[12];
@@ -92,11 +80,13 @@ unsigned kvrParseNeighborFrame(const uint8_t *frame, size_t lengthWithFcs,
                                struct NeighborInfo out[KVR_MAX_NEIGHBORS],
                                unsigned *truncated) {
   if (truncated) *truncated = 0;
-  if (!out || !kvrActionHeaderOk(frame, lengthWithFcs, own, bssid,
-                                 WLAN_ACTION_RADIO_MEASUREMENT,
-                                 WLAN_RRM_NEIGHBOR_REPORT_RESPONSE))
+  // 24 MAC + 2 action + 1 dialog token + 4 FCS = 31 bytes minimum.
+  if (!out || lengthWithFcs < 31 ||
+      !kvrActionHeaderOk(frame, lengthWithFcs, own, bssid,
+                         WLAN_ACTION_RADIO_MEASUREMENT,
+                         WLAN_RRM_NEIGHBOR_REPORT_RESPONSE))
     return 0;
-  const uint8_t *pos = frame + 26;
+  const uint8_t *pos = frame + 27;
   const uint8_t *end = frame + lengthWithFcs - 4;
   unsigned count = 0, more = 0;
   while ((size_t)(end - pos) >= 2) {
@@ -133,7 +123,7 @@ int kvrParseBtmRequest(const uint8_t *frame, size_t lengthWithFcs,
   memset(out, 0, sizeof(*out));
   out->dialogToken = frame[26];
   out->mode = frame[27];
-  out->disassocTimer = kvrLe16(frame + 28);
+  out->disassocTimer = WPA_GET_LE16(frame + 28);
   const uint8_t *pos = frame + 31;
   const uint8_t *end = frame + lengthWithFcs - 4;
   if (out->mode & WNM_BSS_TM_REQ_BSS_TERMINATION_INCLUDED) {
@@ -171,9 +161,9 @@ void kvrPrintNeighborJson(const struct NeighborInfo *n) {
   printf("{\"type\":\"neighbor\",\"bssid\":\"");
   kvrPrintMac(n->bssid);
   printf("\",\"channel\":%u,\"op_class\":%u,\"phy\":%u,\"bssid_info\":%" PRIu32
-         "}\n",
+         ",\"inconsistent\":%s}\n",
          (unsigned)n->channel, (unsigned)n->opClass, (unsigned)n->phyType,
-         n->bssidInfo);
+         n->bssidInfo, n->inconsistent ? "true" : "false");
 }
 
 void kvrPrintBtmJson(const struct BtmInfo *b) {
@@ -253,15 +243,32 @@ int kvrSelftest(void) {
   KVR_TEST_CHECK(kvrParseNeighborIe(cleanIe, 13, &ni) == 1 && !ni.inconsistent);
   cleanIe[11] = 11;
   KVR_TEST_CHECK(kvrParseNeighborIe(cleanIe, 13, &ni) == 1 && ni.inconsistent);
+  cleanIe[10] = 82; cleanIe[11] = 14;
+  KVR_TEST_CHECK(kvrParseNeighborIe(cleanIe, 13, &ni) == 1 && !ni.inconsistent);
+  cleanIe[10] = 83; cleanIe[11] = 36;
+  KVR_TEST_CHECK(kvrParseNeighborIe(cleanIe, 13, &ni) == 1 && ni.inconsistent);
+  cleanIe[10] = 84; cleanIe[11] = 11;
+  KVR_TEST_CHECK(kvrParseNeighborIe(cleanIe, 13, &ni) == 1 && !ni.inconsistent);
+  cleanIe[10] = 124; cleanIe[11] = 149;
+  KVR_TEST_CHECK(kvrParseNeighborIe(cleanIe, 13, &ni) == 1 && !ni.inconsistent);
+  cleanIe[10] = 124; cleanIe[11] = 6;
+  KVR_TEST_CHECK(kvrParseNeighborIe(cleanIe, 13, &ni) == 1 && ni.inconsistent);
+  cleanIe[10] = 127; cleanIe[11] = 153;
+  KVR_TEST_CHECK(kvrParseNeighborIe(cleanIe, 13, &ni) == 1 && !ni.inconsistent);
+  cleanIe[10] = 129; cleanIe[11] = 36;
+  KVR_TEST_CHECK(kvrParseNeighborIe(cleanIe, 13, &ni) == 1 && !ni.inconsistent);
+  cleanIe[10] = 130; cleanIe[11] = 11;
+  KVR_TEST_CHECK(kvrParseNeighborIe(cleanIe, 13, &ni) == 1 && ni.inconsistent);
   puts("PASS: kvr Neighbor Report IE fixed fields, bounds and band consistency");
 
   uint8_t body[2048], frame[2200];
   struct NeighborInfo out[KVR_MAX_NEIGHBORS];
   unsigned truncated = 99;
-  // 1, 8 and 12 Neighbor Report IEs (+ unrelated IE 0 in between).
+  // 1, 8 and 12 Neighbor Report IEs (+ unrelated IE 0 in between), preceded by Dialog Token.
   const unsigned counts[] = {1, 8, 12};
   for (unsigned t = 0; t < 3; t++) {
     size_t bpos = 0;
+    body[bpos++] = (uint8_t)(t == 0 ? 52 : t + 1); // Byte 26: Dialog Token (even when == 52).
     unsigned want = counts[t];
     for (unsigned i = 0; i < want; i++) {
       if (i == 1) { body[bpos++] = 0; body[bpos++] = 2; body[bpos++] = 'x'; body[bpos++] = 'y'; }
@@ -281,6 +288,7 @@ int kvrSelftest(void) {
     unsigned got = kvrParseNeighborFrame(frame, flen, own, ap, out, &gotTrunc);
     KVR_TEST_CHECK(got == (want < KVR_MAX_NEIGHBORS ? want : KVR_MAX_NEIGHBORS));
     KVR_TEST_CHECK(gotTrunc == (want > KVR_MAX_NEIGHBORS ? 1u : 0u));
+    KVR_TEST_CHECK(out[0].opClass == 81 && out[0].channel == 6 && out[0].phyType == 9);
 
     // Wrong SA, wrong DA, bad FCS, protected bit, wrong cat/action, short lengths.
     uint8_t other[6] = {0x02, 1, 2, 3, 4, 5};
@@ -298,15 +306,25 @@ int kvrSelftest(void) {
     frame[25] = WLAN_RRM_NEIGHBOR_REPORT_REQUEST;
     KVR_TEST_CHECK(kvrParseNeighborFrame(frame, flen, own, ap, out, &truncated) == 0);
     frame[25] = WLAN_RRM_NEIGHBOR_REPORT_RESPONSE;
-    for (size_t shortLen = 0; shortLen < 30; shortLen++)
+    for (size_t shortLen = 0; shortLen < 31; shortLen++)
       KVR_TEST_CHECK(kvrParseNeighborFrame(frame, shortLen, own, ap, out, &truncated) == 0);
     KVR_TEST_CHECK(kvrParseNeighborFrame(NULL, flen, own, ap, out, &truncated) == 0);
+  }
+  // Empty Neighbor Report Response (dialog token only, 31 bytes with FCS) returns 0.
+  {
+    body[0] = 9;
+    size_t flen = kvrTestBuildFrame(frame, sizeof(frame), own, ap,
+                                   WLAN_ACTION_RADIO_MEASUREMENT,
+                                   WLAN_RRM_NEIGHBOR_REPORT_RESPONSE, body, 1);
+    KVR_TEST_CHECK(flen == 31);
+    KVR_TEST_CHECK(kvrParseNeighborFrame(frame, flen, own, ap, out, &truncated) == 0);
   }
   // Truncated TLV length inside otherwise valid FCS frame.
   {
     uint8_t nbody[13] = {0};
     nbody[10] = 81; nbody[11] = 1; nbody[12] = 4;
     size_t bpos = 0;
+    body[bpos++] = 3; // dialog token
     body[bpos++] = WLAN_EID_NEIGHBOR_REPORT; body[bpos++] = 13;
     memcpy(body + bpos, nbody, 13); bpos += 13;
     body[bpos++] = WLAN_EID_NEIGHBOR_REPORT; body[bpos++] = 250; // impossible len
@@ -318,10 +336,10 @@ int kvrSelftest(void) {
     KVR_TEST_CHECK(kvrParseNeighborFrame(frame, flen, own, ap, out, &truncated) == 1);
     KVR_TEST_CHECK(truncated == 0);
     // Huge TLV length on a tiny buffer.
-    body[1] = 255;
+    body[2] = 255;
     flen = kvrTestBuildFrame(frame, sizeof(frame), own, ap,
                              WLAN_ACTION_RADIO_MEASUREMENT,
-                             WLAN_RRM_NEIGHBOR_REPORT_RESPONSE, body, 5);
+                             WLAN_RRM_NEIGHBOR_REPORT_RESPONSE, body, 6);
     KVR_TEST_CHECK(kvrParseNeighborFrame(frame, flen, own, ap, out, &truncated) == 0);
   }
   puts("PASS: kvr Neighbor Report Response 1/8/12 IEs, truncation, filters and bad TLVs");
@@ -427,19 +445,21 @@ int kvrSelftest(void) {
     (void)kvrParseBtmRequest(fuzz, len, own, ap, &bOut);
     // Also exercise structured action frames with valid FCS and fuzzed bodies.
     if (len > 64 && (iter % 2 == 0)) {
-      size_t bodyLen = (len % 200);
-      size_t pos = 26;
-      while (pos + 2 <= 26 + bodyLen) {
-        uint8_t id = fuzz[pos], l = fuzz[pos + 1];
+      uint8_t fuzzBody[200];
+      size_t bodyLen = (len % sizeof(fuzzBody));
+      memcpy(fuzzBody, fuzz, bodyLen);
+      size_t pos = (iter % 4 == 0) ? 1 : 0; // Leave byte 0 as dialog token for RRM.
+      while (pos + 2 <= bodyLen) {
+        uint8_t id = fuzzBody[pos], l = fuzzBody[pos + 1];
         if (id == 52) l = (l % 32); // bias toward plausible IE lengths
-        fuzz[pos] = (iter % 4 == 0) ? WLAN_EID_NEIGHBOR_REPORT : id;
-        fuzz[pos + 1] = l;
+        fuzzBody[pos] = (iter % 4 == 0) ? WLAN_EID_NEIGHBOR_REPORT : id;
+        fuzzBody[pos + 1] = l;
         pos += 2 + l;
       }
       size_t fl = kvrTestBuildFrame(fuzz, sizeof(fuzz), own, ap,
                                    (iter % 4 == 0) ? WLAN_ACTION_RADIO_MEASUREMENT : WLAN_ACTION_WNM,
                                    (iter % 4 == 0) ? WLAN_RRM_NEIGHBOR_REPORT_RESPONSE : WNM_BSS_TRANS_MGMT_REQ,
-                                   body, bodyLen);
+                                   fuzzBody, bodyLen);
       (void)kvrParseNeighborFrame(fuzz, fl, own, ap, nOut, &tr);
       (void)kvrParseBtmRequest(fuzz, fl, own, ap, &bOut);
     }

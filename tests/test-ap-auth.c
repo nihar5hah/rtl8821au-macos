@@ -58,15 +58,15 @@ static void handshake(void) {
   }
   uint8_t probe[64] = {0x40}, probeReply[4096];
   memset(probe + 4, 255, 6); memcpy(probe + 10, own, 6); memset(probe + 16, 255, 6);
-  size_t probeLength = apProbeReply(&ap, probe, 26, probeReply); // Wildcard SSID IE.
+  size_t probeLength = apProbeReply(&ap, NULL, probe, 26, probeReply); // Wildcard SSID IE.
   assert(probeLength && probeReply[40] == 0x50 && !memcmp(probeReply + 44, own, 6));
   for (size_t offset = 76; offset < probeLength; offset += probeReply[offset + 1] + 2)
     assert(probeReply[offset] != 5); // No TIM in a probe response.
   probe[25] = 4; memcpy(probe + 26, "test", 4);
-  assert(apProbeReply(&ap, probe, 30, probeReply));
-  probe[26] ^= 1; assert(!apProbeReply(&ap, probe, 30, probeReply)); probe[26] ^= 1;
-  for (size_t cut = 0; cut < 30; cut++) assert(!apProbeReply(&ap, probe, cut, probeReply));
-  probe[10] |= 1; assert(!apProbeReply(&ap, probe, 30, probeReply));
+  assert(apProbeReply(&ap, NULL, probe, 30, probeReply));
+  probe[26] ^= 1; assert(!apProbeReply(&ap, NULL, probe, 30, probeReply)); probe[26] ^= 1;
+  for (size_t cut = 0; cut < 30; cut++) assert(!apProbeReply(&ap, NULL, probe, cut, probeReply));
+  probe[10] |= 1; assert(!apProbeReply(&ap, NULL, probe, 30, probeReply));
   struct Beacon invalid = ap; invalid.ssidLength = 0;
   assert(!apBeacon(beacon, &invalid));
   invalid = ap; invalid.channel = 52; assert(!apBeacon(beacon, &invalid));
@@ -648,7 +648,17 @@ static void testApPmf(void) {
     assert((adv.capabilities & (WPA_CAPABILITY_MFPC | WPA_CAPABILITY_MFPR)) ==
            (WPA_CAPABILITY_MFPC | WPA_CAPABILITY_MFPR));
     assert(adv.mgmt_group_cipher == WPA_CIPHER_AES_128_CMAC);
-    assert(adv.key_mgmt == WPA_KEY_MGMT_PSK);
+    assert(adv.key_mgmt == (WPA_KEY_MGMT_PSK | WPA_KEY_MGMT_PSK_SHA256));
+  }
+  // A non-PMF station associating to a --pmf required AP fails with WPA_MGMT_FRAME_PROTECTION_VIOLATION.
+  {
+    static const uint8_t nonPmfRsn[22] = {
+      48, 20, 1, 0, 0x00, 0x0f, 0xac, 0x04, 1, 0, 0x00, 0x0f, 0xac, 0x04,
+      1, 0, 0x00, 0x0f, 0xac, 0x02, 0x00, 0x00
+    };
+    assert(associateApSta(&keys, (const uint8_t[6]){2,0,0,0,0,9}, nonPmfRsn, sizeof(nonPmfRsn), NULL, 0, NULL, NULL) ==
+           WPA_MGMT_FRAME_PROTECTION_VIOLATION);
+    apResetSta(&keys, apFindSta(&keys, (const uint8_t[6]){2,0,0,0,0,9}));
   }
   struct WpaSession client = {0};
   struct ApSta *sta = pmfJoin(&keys, &client, own, keys.psk);
@@ -860,9 +870,9 @@ static void testApCsa(void) {
   assert(!parseCsaSpec(NULL, &seconds, &channel));
   assert(!parseCsaSpec("10:40", NULL, &channel));
 
-  // IE 37 bytes: ID 37, len 3, mode 1, new channel, switch count.
+  // IE 37 bytes: ID 37, len 3, mode 0 (no TX pause), new channel, switch count.
   uint8_t ie[5];
-  assert(apCsaIe(ie, 40, 5) == 5 && ie[0] == 37 && ie[1] == 3 && ie[2] == 1 && ie[3] == 40 && ie[4] == 5);
+  assert(apCsaIe(ie, 40, 5) == 5 && ie[0] == 37 && ie[1] == 3 && ie[2] == 0 && ie[3] == 40 && ie[4] == 5);
   assert(apCsaIe(ie, 149, 300) == 5 && ie[4] == 255); // Count saturates at 255.
 
   // Countdown state machine.
@@ -891,7 +901,7 @@ static void testApCsa(void) {
       assert(p + 2 + beacon[p + 1] <= bl);
       if (beacon[p] == 37) {
         sawCsa = true;
-        assert(beacon[p + 1] == 3 && beacon[p + 2] == 1 && beacon[p + 3] == 40 && beacon[p + 4] == 5);
+        assert(beacon[p + 1] == 3 && beacon[p + 2] == 0 && beacon[p + 3] == 40 && beacon[p + 4] == 5);
       }
     }
     assert(sawCsa);
@@ -905,20 +915,39 @@ static void testApCsa(void) {
     csa.active = true; csa.periodsLeft = 5;
     size_t full = apBeaconTimEx(beacon, &keys.ap, 0, (const uint8_t[3]){0}, &tim, &csa);
     assert(full == plainLen + 5);
+    // ProbeResp carries IE 37 only while csa.active is true.
+    uint8_t probe[64] = {0x40}, probeReply[4096];
+    memset(probe + 4, 255, 6); memcpy(probe + 10, own, 6); memset(probe + 16, 255, 6);
+    size_t prLen = apProbeReply(&keys.ap, &csa, probe, 26, probeReply);
+    assert(prLen > 40 + 36);
+    bool prSawCsa = false;
+    for (size_t p = 76; p + 2 <= prLen; p += probeReply[p + 1] + 2) {
+      assert(probeReply[p] != 5);
+      if (probeReply[p] == 37) {
+        prSawCsa = true;
+        assert(probeReply[p + 1] == 3 && probeReply[p + 2] == 0 &&
+               probeReply[p + 3] == 40 && probeReply[p + 4] == 5);
+      }
+    }
+    assert(prSawCsa);
+    csa.active = false;
+    prLen = apProbeReply(&keys.ap, &csa, probe, 26, probeReply);
+    for (size_t p = 76; p + 2 <= prLen; p += probeReply[p + 1] + 2) assert(probeReply[p] != 37);
   }
   struct ApSta *plainSta = apAllocSta(&keys, own, 1000);
   assert(plainSta);
   plainSta->associated = plainSta->authorized = true; plainSta->pairwise = 2; plainSta->pmfActive = false;
   uint8_t buf[4096], wire[4096], dec[4096];
   size_t n = apCsaActionFrame(&keys, plainSta, 40, 5, buf);
-  assert(n == 40 + 29);
+  assert(n == 40 + 31);
   assert(buf[40] == 0xd0 && !(buf[41] & 0x40) && !memcmp(buf + 44, own, 6) &&
          !memcmp(buf + 50, bssid, 6) && !memcmp(buf + 56, bssid, 6));
-  assert(buf[40 + 24] == 0 && buf[40 + 25] == 4 && buf[40 + 26] == 1 &&
-         buf[40 + 27] == 40 && buf[40 + 28] == 5);
+  assert(buf[40 + 24] == 0 && buf[40 + 25] == 4 && buf[40 + 26] == 37 && buf[40 + 27] == 3 &&
+         buf[40 + 28] == 0 && buf[40 + 29] == 40 && buf[40 + 30] == 5);
   n = apCsaBroadcastFrame(&keys, bssid, 40, 5, buf);
-  assert(n == 40 + 29); // No PMF: plaintext group CSA frame, no MMIE.
-  assert(is_multicast_ether_addr(buf + 44) && buf[40 + 24] == 0 && buf[40 + 25] == 4);
+  assert(n == 40 + 31); // No PMF: plaintext group CSA frame, no MMIE.
+  assert(is_multicast_ether_addr(buf + 44) && buf[40 + 24] == 0 && buf[40 + 25] == 4 &&
+         buf[40 + 26] == 37 && buf[40 + 27] == 3 && buf[40 + 28] == 0);
   stopApSession(&keys);
 
   // PMF AP: CSA action frame to a PMF station is CCMP-protected; the group copy is BIP-protected.
@@ -930,22 +959,23 @@ static void testApCsa(void) {
   struct ApSta *sta = pmfJoin(&pkeys, &client, own, pkeys.psk);
   assert(sta->pmfActive && client.pmfActive && client.igtkSet[1]);
   n = apCsaActionFrame(&pkeys, sta, 40, 5, buf);
-  assert(n == 40 + 24 + 16 + 5 && sta->mgmtTxPn == 1);
+  assert(n == 40 + 24 + 16 + 7 && sta->mgmtTxPn == 1);
   size_t mpdu = n - 40;
   memcpy(wire, buf + 40, mpdu);
   WPA_PUT_LE32(wire + mpdu, (uint32_t)crc32(0, wire, (uInt)mpdu));
   size_t dl = ccmpMgmtDecrypt(&client, wire, mpdu + 4, dec);
-  assert(dl == 24 + 5 + 4 && dec[0] == 0xd0 && dec[24] == 0 && dec[25] == 4 &&
-         dec[26] == 1 && dec[27] == 40 && dec[28] == 5);
+  assert(dl == 24 + 7 + 4 && dec[0] == 0xd0 && dec[24] == 0 && dec[25] == 4 &&
+         dec[26] == 37 && dec[27] == 3 && dec[28] == 0 && dec[29] == 40 && dec[30] == 5);
   assert(!ccmpMgmtDecrypt(&client, wire, mpdu + 4, dec)); // Replay rejected.
   n = apCsaBroadcastFrame(&pkeys, bssid, 40, 5, buf);
-  assert(n == 40 + 29 + 18);
+  assert(n == 40 + 31 + 18);
   mpdu = n - 40;
   memcpy(wire, buf + 40, mpdu);
   WPA_PUT_LE32(wire + mpdu, (uint32_t)crc32(0, wire, (uInt)mpdu));
   assert(is_multicast_ether_addr(wire + 4) && (wire[1] & 0xc7) == 0);
-  assert(wire[24] == 0 && wire[25] == 4 && wire[26] == 1 && wire[27] == 40 && wire[28] == 5);
-  assert(wire[29] == 76 && wire[30] == 16 && WPA_GET_LE16(wire + 31) == 5);
+  assert(wire[24] == 0 && wire[25] == 4 && wire[26] == 37 && wire[27] == 3 &&
+         wire[28] == 0 && wire[29] == 40 && wire[30] == 5);
+  assert(wire[31] == 76 && wire[32] == 16 && WPA_GET_LE16(wire + 33) == 5);
   assert(bipVerify(&client, wire, mpdu + 4) && client.igtkIpn[1] == 1);
   assert(!bipVerify(&client, wire, mpdu + 4));
   // A 2.4 GHz group CSA on a PMF AP also carries a valid MMIE (same IGTK/IPN rules).
@@ -1022,6 +1052,20 @@ static void testApMaxFeatures(void) {
   assert(!elems.rsn_ie && elems.ht_capabilities && elems.vht_capabilities && elems.vht_operation);
   assert(WPA_GET_LE16(elems.ht_capabilities) == 0x006eu);
   assert(elems.vht_operation[0] == 1 && elems.vht_operation[1] == 42); // 80 MHz center ch 42.
+  assert(!elems.rsnxe); // Open AP must not emit RSNXE.
+  // Verify HT40+ (ch 36 -> htOp[1]==5) and HT40- (ch 40 -> htOp[1]==7).
+  apCfg = (struct ApConfig){.width = 40, .openMode = true};
+  for (unsigned ci = 0; ci < 2; ci++) {
+    struct Beacon ht40Ap = openAp;
+    ht40Ap.channel = ci ? 40 : 36;
+    ht40Ap.hasHt = true; ht40Ap.hasHtOperation = true; ht40Ap.ht40 = true;
+    ht40Ap.vht = false; ht40Ap.vht80 = false;
+    size_t hlen = apBeacon(beacon, &ht40Ap);
+    struct ieee802_11_elems he;
+    assert(hlen > 36 && ieee802_11_parse_elems(beacon + 36, hlen - 36, &he, 0) != ParseFailed);
+    assert(he.ht_operation && he.ht_operation[1] == (ci ? 7 : 5));
+  }
+  apCfg = (struct ApConfig){.width = 80, .openMode = true};
 
   // Open AP auth + assoc authorizes immediately and supports plaintext data round-trip.
   uint8_t authReq[30] = {0xb0, 0};
@@ -1093,6 +1137,21 @@ static void testApMaxFeatures(void) {
   struct ApSession saeSess = {0};
   assert(!startApSession(&saeSess, &wpa3Ap, pmk));
   assert(saeSess.pmfEnabled && saeSess.hasPassphrase);
+  // WPA3 AP beacon, ProbeResp, and AssocResp must emit RSNXE (IE 244, SAE H2E bit 5 = 0x20).
+  {
+    uint8_t b3[512], pr3[4096], ar3[512], probe3[32] = {0x40};
+    memset(probe3 + 4, 255, 6); memcpy(probe3 + 10, peer, 6); memset(probe3 + 16, 255, 6);
+    size_t b3Len = apBeacon(b3, &saeSess.ap);
+    struct ieee802_11_elems e3;
+    assert(b3Len > 36 && ieee802_11_parse_elems(b3 + 36, b3Len - 36, &e3, 0) != ParseFailed);
+    assert(e3.rsnxe && e3.rsnxe_len == 1 && e3.rsnxe[0] == 0x20);
+    size_t pr3Len = apProbeReply(&saeSess.ap, NULL, probe3, 26, pr3);
+    assert(pr3Len > 40 + 36 && ieee802_11_parse_elems(pr3 + 76, pr3Len - 76, &e3, 0) != ParseFailed);
+    assert(e3.rsnxe && e3.rsnxe_len == 1 && e3.rsnxe[0] == 0x20);
+    size_t ar3Len = apManagementReply(ar3, &saeSess.ap, peer, true, 0, 1);
+    assert(ar3Len > 40 + 30 && ieee802_11_parse_elems(ar3 + 70, ar3Len - 70, &e3, 0) != ParseFailed);
+    assert(e3.rsnxe && e3.rsnxe_len == 1 && e3.rsnxe[0] == 0x20);
+  }
   struct sae_data peerSae = {0};
   assert(!sae_set_group(&peerSae, 19));
   assert(!sae_prepare_commit(peer, bssid, (const u8 *)"sae-secret-passphrase", 21, &peerSae));

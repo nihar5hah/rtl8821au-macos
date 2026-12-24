@@ -58,7 +58,7 @@ struct ApCsaState {
   unsigned periodsLeft;  // Channel Switch Count in the last beacon / CSA action frame
 };
 
-enum { AP_CSA_IE_ID = 37, AP_CSA_MODE = 1, AP_CSA_PERIODS = 10, AP_CSA_PERIOD_MS = 102 };
+enum { AP_CSA_IE_ID = 37, AP_CSA_MODE = 0, AP_CSA_PERIODS = 10, AP_CSA_PERIOD_MS = 102 };
 
 // Channel Switch Announcement IE (ID 37, len 3): mode, new channel, switch count.
 static size_t apCsaIe(uint8_t out[5], unsigned channel, unsigned count) {
@@ -154,8 +154,8 @@ static size_t apAppendHtWmmIes(uint8_t *frame, size_t offset, size_t capacity,
     if (wide40) {
       unsigned center = 0, side = 0;
       if (capturePlanEx(ap->channel, 40, apCfg.secondaryDir, &center, &side)) {
-        // side==1 => secondary above (HT40+, offset=1|4=5); side==2 => secondary below (HT40-, offset=3|4=7)
-        htOp[3] = (side == 1) ? 5 : 7;
+        // side==2 => secondary above (HT40+, offset=1|4=5); side==1 => secondary below (HT40-, offset=3|4=7)
+        htOp[3] = (side == 2) ? 5 : 7;
       }
     }
     memcpy(frame + offset, htOp, sizeof(htOp)); offset += sizeof(htOp);
@@ -169,6 +169,10 @@ static size_t apAppendHtWmmIes(uint8_t *frame, size_t offset, size_t capacity,
     bool ok80 = wide80 && capturePlan(ap->channel, 80, &center80, &sub80);
     uint8_t vhtOp[7] = {192, 5, ok80 ? 1 : 0, ok80 ? (uint8_t)center80 : 0, 0, 0xfc, 0xff};
     memcpy(frame + offset, vhtOp, sizeof(vhtOp)); offset += sizeof(vhtOp);
+  }
+  if (!ap->open && (apCfg.wpa3Mode || apCfg.transitionMode) && offset + 3 <= capacity) {
+    static const uint8_t rsnxe[3] = {244, 1, 0x20}; // WLAN_EID_RSNX, SAE H2E supported.
+    memcpy(frame + offset, rsnxe, sizeof(rsnxe)); offset += sizeof(rsnxe);
   }
   if (ap->hasWmm) {
     memcpy(frame + offset, apWmmParamIe, sizeof(apWmmParamIe)); offset += sizeof(apWmmParamIe);
@@ -550,9 +554,10 @@ static size_t apBipProtect(struct ApSession *s, uint8_t *frame, size_t lenNoFcs,
   const uint8_t *addr[2] = {aad, frame + 24};
   size_t len[2] = {sizeof(aad), (lenNoFcs - 24) + 18};
   uint8_t mac[16];
-  if (omac1_aes_128_vector(s->igtk[slot], 2, addr, len, mac)) return 0;
-  memcpy(mmie + 10, mac, 8);
+  int macErr = omac1_aes_128_vector(s->igtk[slot], 2, addr, len, mac);
+  if (!macErr) memcpy(mmie + 10, mac, 8);
   forced_memzero(mac, sizeof(mac));
+  if (macErr) return 0;
   s->igtkIpn[slot] = ipn;
   return lenNoFcs + 18;
 }
@@ -653,7 +658,8 @@ static enum ApDisconnectResult apClientDisconnect(struct ApSession *s, struct Ap
     if (!protectedFrame) {
       if (saQueryBuf && saQueryLen && sta->pairwise == 2) {
         uint64_t now = monotonicMs();
-        if (!sta->saQueryAtMs || (now >= sta->saQueryAtMs && now - sta->saQueryAtMs >= 1000)) {
+        if (now != UINT64_MAX &&
+            (!sta->saQueryAtMs || (now >= sta->saQueryAtMs && now - sta->saQueryAtMs >= 1000))) {
           sta->saQueryMid++;
           size_t n = apSaQueryRequest(s, sta, sta->saQueryMid, saQueryBuf);
           if (n) { *saQueryLen = n; sta->saQueryAtMs = now; }
@@ -675,26 +681,28 @@ static enum ApDisconnectResult apClientDisconnect(struct ApSession *s, struct Ap
 }
 
 // Channel Switch Announcement action frame (Category 0 Spectrum Management is a robust
-// action category; Action 4), 24B header + 5B body, no FCS: Mode, New Channel, Switch Count.
-static size_t apCsaActionRaw(uint8_t raw[29], const uint8_t peer[6], const uint8_t bssid[6],
+// action category; Action 4), 24B header + 7B body, no FCS: IE 37 (len 3), Mode, New Channel, Count.
+static size_t apCsaActionRaw(uint8_t raw[31], const uint8_t peer[6], const uint8_t bssid[6],
                              unsigned channel, unsigned count) {
-  memset(raw, 0, 29);
+  memset(raw, 0, 31);
   raw[0] = 0xd0;
   memcpy(raw + 4, peer, 6);
   memcpy(raw + 10, bssid, 6);
   memcpy(raw + 16, bssid, 6);
   raw[24] = 0; // WLAN_CATEGORY_SPECTRUM_MGMT
   raw[25] = 4; // WLAN_ACTION_SPCT_CHL_SWITCH
-  raw[26] = AP_CSA_MODE;
-  raw[27] = (uint8_t)channel;
-  raw[28] = (uint8_t)(count > 255 ? 255 : count);
-  return 29;
+  raw[26] = AP_CSA_IE_ID;
+  raw[27] = 3;
+  raw[28] = AP_CSA_MODE;
+  raw[29] = (uint8_t)channel;
+  raw[30] = (uint8_t)(count > 255 ? 255 : count);
+  return 31;
 }
 
 // CSA action frame to one associated station: CCMP-protected when the STA negotiated PMF.
 static size_t apCsaActionFrame(struct ApSession *s, struct ApSta *sta, unsigned channel,
                                unsigned count, uint8_t buffer[4096]) {
-  uint8_t raw[29];
+  uint8_t raw[31];
   size_t rawLen = apCsaActionRaw(raw, sta->mac, s->ap.bssid, channel, count);
   if (sta->pmfActive) return apMgmtProtect(sta, raw, rawLen, buffer, s->ap.channel, 18);
   memset(buffer, 0, 80);
@@ -771,8 +779,12 @@ static int startApSession(struct ApSession *s, const struct Beacon *ap, const ui
                ? MGMT_FRAME_PROTECTION_REQUIRED : MGMT_FRAME_PROTECTION_OPTIONAL;
   } else if (explicitPmf) {
     // --pmf optional|required on a WPA2-PSK AP: MFPC (optional) or MFPC|MFPR (required) + BIP-CMAC-128.
-    mfpOpt = (secCfg.pmfMode == PMF_REQUIRED)
-               ? MGMT_FRAME_PROTECTION_REQUIRED : MGMT_FRAME_PROTECTION_OPTIONAL;
+    if (secCfg.pmfMode == PMF_REQUIRED) {
+      keyMgmt = WPA_KEY_MGMT_PSK | WPA_KEY_MGMT_PSK_SHA256;
+      mfpOpt = MGMT_FRAME_PROTECTION_REQUIRED;
+    } else {
+      mfpOpt = MGMT_FRAME_PROTECTION_OPTIONAL;
+    }
   }
   s->pmfEnabled = mfpOpt != NO_MGMT_FRAME_PROTECTION;
   struct wpa_auth_config config = {
@@ -924,6 +936,8 @@ static int associateApSta(struct ApSession *s, const uint8_t peer[6],
     sta->pmfActive = false;
     sta->mgmtTxPn = 0;
     sta->mgmtRxPn = 0;
+    sta->saQueryAtMs = 0;
+    sta->saQueryMid = 0;
     sta->queuedLength = 0;
     sta->disconnectPending = false;
     sta->sleeping = false;
@@ -947,7 +961,8 @@ static int associateApSta(struct ApSession *s, const uint8_t peer[6],
                                   rsnxe, rsnxeLen, NULL, 0, NULL, 0, NULL, false);
     if (val != WPA_IE_OK || wpa_auth_sta_associated(s->auth, sta->sm) || s->failure) {
       wpa_auth_sta_deinit(sta->sm); sta->sm = NULL;
-      return LIBUSB_ERROR_IO;
+      return val == WPA_MGMT_FRAME_PROTECTION_VIOLATION ? WPA_MGMT_FRAME_PROTECTION_VIOLATION
+                                                        : LIBUSB_ERROR_IO;
     }
     memcpy(sta->rsn, rsn, rsnLen); sta->rsnLength = rsnLen;
     if (rsnxe && rsnxeLen) { memcpy(sta->rsnxe, rsnxe, rsnxeLen); sta->rsnxeLength = rsnxeLen; }
@@ -1927,7 +1942,7 @@ static int apRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
         continue;
       }
       if (localReplySent && !apLocalMode && !apShareMode) continue;
-      size_t probe = apProbeReply(&s.ap, frame, rx.length - 4, txBuffer);
+      size_t probe = apProbeReply(&s.ap, s.csa.active ? &s.csa : NULL, frame, rx.length - 4, txBuffer);
       if (probe) { seen.probes++; result = transmitFrame(usb, 0x09, txBuffer, probe); continue; }
       struct ieee802_11_elems elems;
       int request = apManagementRequest(&s.ap, frame, rx.length - 4, &elems);
@@ -1951,6 +1966,7 @@ static int apRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
           wpa_auth_sta_deinit(sta->sm); sta->sm = NULL;
           sta->authorized = false; sta->pairwise = 0; sta->announced = false;
           sta->pmfActive = false; sta->mgmtTxPn = 0; sta->mgmtRxPn = 0;
+          sta->saQueryAtMs = 0; sta->saQueryMid = 0;
         }
         sta->authenticated = true; sta->authAt = rxTime; sta->lastRxMs = rxTime;
         seen.auths++;
@@ -1968,7 +1984,9 @@ static int apRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
           const uint8_t *rsnxe = elems.rsnxe ? elems.rsnxe - 2 : NULL;
           size_t rsnxeLen = elems.rsnxe ? elems.rsnxe_len + 2 : 0;
           assocError = associateApSta(&s, sta->mac, rsn, rsnLen, rsnxe, rsnxeLen, &elems, &sta);
-          if (assocError) status = 40;
+          if (assocError)
+            status = assocError == WPA_MGMT_FRAME_PROTECTION_VIOLATION
+                       ? WLAN_STATUS_ROBUST_MGMT_FRAME_POLICY_VIOLATION : 40;
         }
         seen.assocs++;
         if (status) {
