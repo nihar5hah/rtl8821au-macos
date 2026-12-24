@@ -9720,6 +9720,8 @@ teardown:;
     fputs(cleanup == LIBUSB_ERROR_NO_DEVICE ? "adapter removed; radio teardown unavailable\n" :
       "adapter teardown failed; unplug/replug before the next hardware test\n", stderr);
     result = afterCleanup(result, cleanup);
+    if (cleanup == LIBUSB_ERROR_NO_DEVICE && result != LIBUSB_ERROR_INTERRUPTED)
+      result = LIBUSB_ERROR_NO_DEVICE; // Physical removal: enter hotplug reopen/wait path.
   } else {
     *poweredDown = true;
     puts("adapter powered down after hardware test");
