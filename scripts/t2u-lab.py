@@ -97,6 +97,39 @@ def _open_log_file(path):
         raise
 
 
+SECRET_ARG_FLAGS = {"--passphrase", "--password", "--dpp-uri"}
+FD_ARG_FLAGS = {"--passphrase-fd", "--wps-pin-fd", "--ap-passphrase-fd"}
+
+
+def redact_argv(argv):
+    """Return a copy safe to log: hide values of secret-bearing options."""
+    out = []
+    hide_next = False
+    for tok in argv:
+        if hide_next:
+            out.append("[redacted]")
+            hide_next = False
+            continue
+        out.append(tok)
+        if tok in SECRET_ARG_FLAGS:
+            hide_next = True
+    return out
+
+
+def inherited_fds(argv):
+    """Collect explicit fd-number arguments that the child must inherit."""
+    fds = []
+    for i, tok in enumerate(argv[:-1]):
+        if tok in FD_ARG_FLAGS:
+            try:
+                fd = int(argv[i + 1])
+            except ValueError:
+                continue
+            if fd >= 3 and fd not in fds:
+                fds.append(fd)
+    return tuple(fds)
+
+
 class SessionLog:
     """Append-only JSONL log: {ts, argv, dry_run, exit_code, duration_ms} per command."""
 
@@ -122,7 +155,7 @@ class SessionLog:
     def record(self, argv, dry_run, exit_code, duration_ms):
         if self.fp is None:
             return
-        rec = {"ts": round(time.time(), 6), "argv": list(argv), "dry_run": bool(dry_run),
+        rec = {"ts": round(time.time(), 6), "argv": redact_argv(list(argv)), "dry_run": bool(dry_run),
                "exit_code": exit_code, "duration_ms": round(duration_ms, 3)}
         try:
             self.fp.write(json.dumps(rec) + "\n")
@@ -265,9 +298,11 @@ def _run_argv_inner(argv, opts, entry, env_extra=None, echo_stream=None):
         env = os.environ.copy()
         env.update({k: v for k, v in env_extra.items() if v is not None})
 
+    pass_fds = inherited_fds(argv)
     try:
         if opts["json"]:
-            proc = subprocess.Popen(argv, stdout=sys.stderr, stderr=sys.stderr, env=env)
+            proc = subprocess.Popen(argv, stdout=sys.stderr, stderr=sys.stderr, env=env,
+                                    pass_fds=pass_fds)
             try:
                 rc = proc.wait()
             except KeyboardInterrupt:
@@ -280,7 +315,7 @@ def _run_argv_inner(argv, opts, entry, env_extra=None, echo_stream=None):
                 rc = 130
             print(json.dumps({"argv": argv, "dry_run": False, "exit_code": rc}), flush=True)
             return rc
-        return subprocess.call(argv, env=env)
+        return subprocess.call(argv, env=env, pass_fds=pass_fds)
     except FileNotFoundError as exc:
         print(f"t2u-lab: cannot execute {argv[0]}: {exc}", file=sys.stderr)
         return 2

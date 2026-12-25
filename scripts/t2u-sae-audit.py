@@ -507,34 +507,36 @@ def parse_sae_commit_body(body):
 
 
 def parse_sae_confirm_body(body):
-    """Parse SAE Confirm payload starting at send-confirm (after status)."""
+    """Parse SAE Confirm payload after the 3 fixed auth fields.
+
+    802.11 defines send-confirm as a 2-byte little-endian counter followed by
+    the confirm scalar (32/48/66 bytes for groups 19/20/21), then optional IEs.
+    """
     res = {
         "kind": "sae_confirm",
         "malformed": False,
         "reason": None,
+        "send_confirm_counter": None,
         "send_confirm_len": 0,
         "send_confirm_hex": None,
     }
-    candidates = []
-    # Optional LE16 length-prefixed send-confirm encoding.
-    if len(body) >= 2 and struct.unpack_from("<H", body, 0)[0] in CONFIRM_LENGTHS:
-        tlen = struct.unpack_from("<H", body, 0)[0]
-        if 2 + tlen <= len(body):
-            candidates.append((2, tlen))
-    for l in CONFIRM_LENGTHS:
-        candidates.append((0, l))
-
-    for off, l in candidates:
-        end = off + l
-        if end > len(body):
+    if len(body) < 2:
+        res["malformed"] = True
+        res["reason"] = "truncated_confirm"
+        return res
+    res["send_confirm_counter"] = struct.unpack_from("<H", body, 0)[0]
+    scalar = body[2:]
+    for length in CONFIRM_LENGTHS:
+        if length > len(scalar):
             continue
-        if end == len(body) or ies_fully_valid(body[end:]):
-            res["send_confirm_len"] = l
-            res["send_confirm_hex"] = body[off:end].hex()
+        tail = scalar[length:]
+        if not tail or ies_fully_valid(tail):
+            res["send_confirm_len"] = length
+            res["send_confirm_hex"] = scalar[:length].hex()
             return res
-
     res["malformed"] = True
-    res["reason"] = "truncated_confirm" if len(body) < 32 else "invalid_confirm_length"
+    res["reason"] = ("truncated_confirm" if len(scalar) < min(CONFIRM_LENGTHS)
+                     else "invalid_confirm_length")
     return res
 
 
@@ -808,18 +810,18 @@ class SaeAuditor:
             if len(s["confirm_times"]) < MAX_LIST_PER_SESSION:
                 s["confirm_times"].append(round(ts, 9))
             # Pair with the most recent earlier commit from the other peer.
-            best = None
+            best_ts = None
             best_sender = None
             for other_sender, lst in s["_unpaired_commits"].items():
                 if other_sender == sender_mac or not lst:
                     continue
                 cand_ts = lst[-1][0]
-                if cand_ts <= ts and (best is None or cand_ts > best[0]):
-                    best = cand_ts
+                if cand_ts <= ts and (best_ts is None or cand_ts > best_ts):
+                    best_ts = cand_ts
                     best_sender = other_sender
-            if best is not None and best_sender is not None:
+            if best_ts is not None and best_sender is not None:
                 s["_unpaired_commits"][best_sender].pop()
-                delta_ms = (ts - best) * 1000.0
+                delta_ms = (ts - best_ts) * 1000.0
                 if delta_ms >= -1e-6:
                     delta_ms = max(0.0, round(delta_ms, 6))
                     if len(s["deltas_ms"]) < MAX_DELTAS_PER_SESSION:

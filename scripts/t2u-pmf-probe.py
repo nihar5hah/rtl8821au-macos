@@ -54,8 +54,8 @@ EID_RSN = 48
 EID_RSNXE = 244
 
 CATEGORY_SA_QUERY = 8
-SA_QUERY_REQUEST = 1
-SA_QUERY_RESPONSE = 2
+SA_QUERY_REQUEST = 0
+SA_QUERY_RESPONSE = 1
 
 # Action categories that require protection on PMF-enabled links (robust mgmt).
 ROBUST_ACTION_CATEGORIES = {0, 1, 2, 3, 5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 18, 19}
@@ -71,7 +71,7 @@ AKM_NAMES = {
     18: "OWE", 24: "SAE-EXT-KEY",
 }
 
-DEFAULT_INJECT_CMD = "./build/t2u inject"
+DEFAULT_INJECT_CMD = "./build/t2u inject ./references/rtw88/firmware/rtw8821a_fw.bin {channel} {file}"
 
 
 class ProbeError(Exception):
@@ -502,7 +502,7 @@ def build_deauth_frame(src, dst, bssid, reason=7, seq=0, protected=False):
 
 
 def build_sa_query_request(src, dst, bssid, transaction_id=0x1001, protected=False, seq=0):
-    """Build SA Query Request action MPDU (Category 8, Action 1, 16-bit TID)."""
+    """Build SA Query Request action MPDU (Category 8, Action 0, 16-bit TID)."""
     fc1 = 0x40 if protected else 0x00
     hdr = bytes([0xD0, fc1]) + b"\x00\x00" + dst + src + bssid + struct.pack("<H", (seq & 0xFFF) << 4)
     return hdr + bytes([CATEGORY_SA_QUERY, SA_QUERY_REQUEST]) + struct.pack("<H", transaction_id & 0xFFFF)

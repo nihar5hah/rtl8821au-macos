@@ -724,13 +724,13 @@ def _parse_pcap_file(path):
 def run_active(args):
     if not args.inject_cmd:
         raise KrackError("--active requires --inject-cmd")
-    if not args.pcap_file:
-        raise KrackError("--active requires --pcap")
+    pcap_path = args.pcap_file or args.pcap
+    if not pcap_path:
+        raise KrackError("--active requires --pcap or a positional PCAP")
     if not args.timeout > 0:
         raise KrackError("--timeout must be > 0")
     if args.post_delay < 0:
         raise KrackError("--post-delay must be >= 0")
-    pcap_path = args.pcap_file
     az_before = _parse_pcap_file(pcap_path)
     sessions = analyze_sessions(az_before)
     chosen = next((s for s in sessions if s["status"] == "tested"), None)

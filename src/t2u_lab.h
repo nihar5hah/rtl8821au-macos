@@ -210,7 +210,7 @@ static size_t labBuildAssocReq(uint8_t *out, size_t cap, const uint8_t bssid[6],
                                const uint8_t src[6], const char *ssid, size_t ssidLen,
                                uint16_t duration, uint16_t capability, uint16_t listenInt,
                                unsigned seq, unsigned frag) {
-  if (!out || cap < 50 || !bssid || !src || ssidLen > 32 || (ssidLen && !ssid)) return 0;
+  if (!out || cap < 72 || !bssid || !src || ssidLen > 32 || (ssidLen && !ssid)) return 0;
   labHeader(out, 0x0000, duration, bssid, src, bssid, seq, frag);
   labPutLe16(out + 24, capability);
   labPutLe16(out + 26, listenInt);

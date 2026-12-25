@@ -194,6 +194,8 @@ def build_driver_argv(args: argparse.Namespace) -> list[str]:
     firmware = (args.firmware or str(DEFAULT_FIRMWARE)).strip()
     if not firmware:
         raise ValueError("--firmware must not be empty")
+    if firmware.startswith("-"):
+        raise ValueError("--firmware must not start with '-'")
     mac = validate_mac(args.mac)
 
     driver = resolve_driver()

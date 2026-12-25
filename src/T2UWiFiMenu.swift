@@ -805,9 +805,12 @@ final class ShareBrokerSession {
                     if waitpid(pid, &status, WNOHANG) == pid { return }
                     usleep(100_000)
                 }
-                kill(pid, SIGTERM)
-                var status: Int32 = 0
-                _ = waitpid(pid, &status, 0)
+                _ = kill(pid, SIGTERM)
+                for _ in 0..<10 {
+                    var status: Int32 = 0
+                    if waitpid(pid, &status, WNOHANG) == pid { return }
+                    usleep(100_000)
+                }
             }
         }
         if let p = sockPath { unlink(p); sockPath = nil }
@@ -2393,6 +2396,10 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         explicitPassphrase: String? = nil,
         interactive: Bool = true
     ) {
+        guard !profile.ssid.hasPrefix("-") else {
+            showAlert(title: "Invalid network name", message: "Network names starting with '-' are not supported by the menu bar app; use the t2u CLI with '--'.")
+            return
+        }
         var passphrase: String? = explicitPassphrase
         let needsSecret = securityRequiresPassphrase(security: profile.security, owe: profile.owe)
         if needsSecret && passphrase == nil {
@@ -2541,6 +2548,10 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         let pw = pwField.stringValue
         if needsSecret && pw.count < 8 {
             showAlert(title: "Invalid passphrase", message: "Hotspot passphrase must be 8 to 63 characters (or choose Open/OWE).")
+            return
+        }
+        guard !ssid.hasPrefix("-") else {
+            showAlert(title: "Invalid network name", message: "Hotspot names starting with '-' are not supported by the menu bar app.")
             return
         }
 

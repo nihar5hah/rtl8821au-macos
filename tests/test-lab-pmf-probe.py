@@ -67,7 +67,7 @@ def make_beacon(bssid, ssid, rsn_body=None, rsnxe=None, extra_ies=b""):
     return hdr + fixed + ies
 
 
-def make_sa_query(src, dst, bssid, action=1, tid=0x2345, protected=False):
+def make_sa_query(src, dst, bssid, action=0, tid=0x2345, protected=False):
     fc1 = 0x40 if protected else 0x00
     hdr = bytes([0xD0, fc1]) + b"\x00\x00" + dst + src + bssid + b"\x00\x00"
     return hdr + bytes([8, action]) + struct.pack("<H", tid)
@@ -123,7 +123,7 @@ class TestRsnAndPmfClassification(unittest.TestCase):
 
 class TestSaQueryAndPassivePmf(unittest.TestCase):
     def test_sa_query_parse(self):
-        req = make_sa_query(STA, AP, AP, action=1, tid=0x1234)
+        req = make_sa_query(STA, AP, AP, action=0, tid=0x1234)
         r = pmf.parse_sa_query(req)
         self.assertIsNotNone(r)
         self.assertEqual(r["kind"], "request")
@@ -131,7 +131,7 @@ class TestSaQueryAndPassivePmf(unittest.TestCase):
         self.assertEqual(r["ap"], pmf.mac_str(AP))
         self.assertEqual(r["sta"], pmf.mac_str(STA))
 
-        resp = make_sa_query(AP, STA, AP, action=2, tid=0x1234, protected=True)
+        resp = make_sa_query(AP, STA, AP, action=1, tid=0x1234, protected=True)
         r2 = pmf.parse_sa_query(resp)
         self.assertEqual(r2["kind"], "response")
         self.assertTrue(r2["protected"])

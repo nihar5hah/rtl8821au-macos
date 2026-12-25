@@ -70,6 +70,7 @@ static bool autoTest; // connect and auto-bench: radioTest picks the access poin
 static bool dfsClientOptIn; // --dfs-client: STA join on DFS 5 GHz after hearing beacons (no-IR join).
 static bool forceDfsTx; // --force-dfs-tx: lab opt-in DFS TX without CAC/radar detection.
 static bool injectAnyAddr; // --inject-any-addr: lab opt-in to skip injection address/BSSID filters.
+static bool injectTestMode; // true only for inject-test, so lab address overrides do not leak into scan/connect.
 static bool roamRssiEnabled; // --roam-rssi DBM: active 11k/11v roaming below threshold.
 static int roamRssiThreshold;
 static bool ftOptIn; // --ft: require IEEE 802.11r FT AKM + MDIE.
@@ -1446,7 +1447,7 @@ struct Beacon {
 
 static bool matchesTarget(const struct Beacon *ap, const char *ssid, unsigned channel,
                           const uint8_t *bssid) {
-  bool skipAddrFilter = injectAnyAddr && !injection.direct;
+  bool skipAddrFilter = injectAnyAddr && injectTestMode;
   return (skipAddrFilter || !ssid || (ap->ssidLength == strlen(ssid) && !memcmp(ap->ssid, ssid, ap->ssidLength))) &&
          (!channel || ap->channel == channel) && (skipAddrFilter || !bssid || !memcmp(ap->bssid, bssid, 6));
 }
@@ -11040,13 +11041,14 @@ static int joinTest(libusb_device_handle *usb, const uint8_t efuse[512], const s
     int result = 0;
     unsigned sent = 0, acknowledged = 0;
     unsigned width = injection.width ? injection.width : 20;
-    bool expectAck = !(injection.frame[4] & 1) && ((injection.frame[0] >> 2) & 3) != 1;
+    bool expectAck = false;
     for (unsigned i = 0; i < injection.count && !result && !interrupted; i++) {
       uint8_t frame[4056];
       memcpy(frame, injection.frame, injection.length);
       struct LabFrameOverrides ov = injectionOverrides;
       if (ov.hasSeq && !ov.seqFixed) ov.seq = (ov.seq + i) & 0xfffu;
       labApplyOverrides(frame, injection.length, &ov);
+      if (i == 0) expectAck = !(frame[4] & 1) && ((frame[0] >> 2) & 3) != 1;
       uint8_t token = expectAck ? (uint8_t)(((i % 63) + 1) << 2) : 0;
       result = injectionExchange(usb, frame, injection.length,
                                  ap->channel, width, injection.rate, token);
@@ -11933,7 +11935,7 @@ static int injectRadio(libusb_device_handle *usb, const uint8_t efuse[512], unsi
   TRY(writeReg(usb, 0x522, 1, 0x6f));
   int result = 0;
   unsigned sent = 0, acknowledged = 0;
-  bool wantAck = injection.ack && !(injection.frame[4] & 1) && ((injection.frame[0] >> 2) & 3) != 1;
+  bool wantAck = injection.ack && !(first[4] & 1) && ((first[0] >> 2) & 3) != 1;
   for (unsigned i = 0; (!injection.count || i < injection.count) && !result && !interrupted; i++) {
     uint8_t token = wantAck ? (uint8_t)(((i % 63) + 1) << 2) : 0;
     uint8_t frame[4056];
@@ -12370,11 +12372,15 @@ static int radioTest(libusb_device_handle *usb, const uint8_t efuse[512], const 
         bool validSel = ppApplyCredentialToSecCfg(&ppActiveStore.creds[ppSel[i].credIndex], ppSel[i].eapType, ppExplicitFlags) &&
                         ppValidateResolvedEapConfig() &&
                         (autoTest || supportedTarget(&probe));
+        int score = INT_MIN;
+        if (validSel && autoTest) score = autoScore(&probe, *autoFailures(probe.bssid));
         secCfg = savedSc;
-        if (!validSel) continue;
-        int score = autoTest ? autoScore(&probe, *autoFailures(probe.bssid)) : 0;
-        if (!autoTest && !supportedTarget(&probe)) continue;
-        if (autoTest ? score > bestScore : (!seen[best].hasSignal || (probe.hasSignal && probe.signalDbm > seen[best].signalDbm))) {
+        if (!validSel || (autoTest && score == INT_MIN)) continue;
+        if (autoTest) {
+          seen[i].ht40 = probe.ht40; seen[i].vht = probe.vht; seen[i].vht80 = probe.vht80;
+          seen[i].htFirmware = probe.htFirmware;
+        }
+        if (autoTest ? score > bestScore : (best < 0 || (probe.hasSignal && (!seen[best].hasSignal || probe.signalDbm > seen[best].signalDbm)))) {
           best = (int)i; bestScore = score;
         }
         continue;
@@ -12416,6 +12422,21 @@ static int radioTest(libusb_device_handle *usb, const uint8_t efuse[512], const 
       if (secCfg.eapMode == EAP_MODE_NONE) {
         fputs("passpoint: --passpoint-allow-fallback requires explicit --eap flags\n", stderr);
         return LIBUSB_ERROR_NOT_SUPPORTED;
+      }
+      if (secCfg.eapMode != EAP_MODE_TLS && !secCfg.eapPassword[0]) {
+        char *rd = NULL;
+        if (passphraseFd >= 3) {
+          if (readPassphraseFromFd(passphraseFd, secCfg.eapPassword, sizeof(secCfg.eapPassword)) == 0)
+            rd = secCfg.eapPassword;
+        } else {
+          rd = readpassphrase("802.1X EAP password (hidden, not saved): ",
+                              secCfg.eapPassword, sizeof(secCfg.eapPassword), RPP_REQUIRE_TTY);
+        }
+        if (!rd || interrupted || !secCfg.eapPassword[0]) {
+          fputs("passpoint: EAP password required from --passphrase-fd or TTY for fallback\n", stderr);
+          forced_memzero(&secCfg, sizeof(secCfg));
+          return LIBUSB_ERROR_ACCESS;
+        }
       }
       for (unsigned i = 0; i < seenCount; i++) {
         if (supportedTarget(&seen[i]) &&
@@ -12865,6 +12886,7 @@ int main(int argc, char **argv) {
     return 0;
   }
   int endFlagsAt = INT_MAX;
+  injectTestMode = argc >= 2 && !strcmp(argv[1], "inject-test");
   bool cloneSelExplicit = false, cloneSelSsid = false, cloneSelBssid = false, cloneSelSecurity = false;
   unsigned cloneChannelOverride = 0;
   bool cloneChannelOverrideSet = false;
@@ -13179,7 +13201,7 @@ int main(int argc, char **argv) {
         if (i + 1 >= argc) return 2;
         const char *address = argv[i + 1];
         if (strlen(address) != 17 || hwaddr_aton(address, selectedBssid) ||
-            (!injectAnyAddr && ((selectedBssid[0] & 1) || !memcmp(selectedBssid, (const uint8_t[6]){0}, 6)))) return 2;
+            (!(injectAnyAddr && injectTestMode) && ((selectedBssid[0] & 1) || !memcmp(selectedBssid, (const uint8_t[6]){0}, 6)))) return 2;
         bssidSelected = true; i += 2;
       } else if (!strcmp(argv[i], "--open")) {
         secCfg.openMode = true; anySecFlag = true; i++;
@@ -13905,7 +13927,12 @@ int main(int argc, char **argv) {
     if (userSecurity) {
       apCfg.cloneUseSecurity = false; // Explicit security flags override cloned RSN/capability IEs.
     } else {
-      switch (responderCloneSecurityFromRsn(apCfg.cloneRsn, apCfg.cloneRsnLen)) {
+      int cloneSec = apCfg.cloneWpaIeLen ? -1 : responderCloneSecurityFromRsn(apCfg.cloneRsn, apCfg.cloneRsnLen);
+      if (cloneSec < 0) {
+        fputs("clone: unsupported or malformed target RSN/WPA security; refusing to fall back to Open/WPA2\n", stderr);
+        return 2;
+      }
+      switch (cloneSec) {
       case RESPONDER_SEC_OPEN: secCfg.openMode = true; break;
       case RESPONDER_SEC_WPA3_SAE: secCfg.wpa3Mode = true; break;
       case RESPONDER_SEC_WPA2_WPA3: apCfg.transitionMode = true; break;
@@ -14013,7 +14040,7 @@ int main(int argc, char **argv) {
   }
   if (labMode && (bssidSelected || anySecFlag || passphraseFd >= 3 || tdlsCfg.enabled || anqpScanOptIn))
     return 2;
-  if ((bssidSelected || (anySecFlag && !injectAnyAddr)) && ((!apTestMode && (directInject || monInject || modesCfg.ibss || meshCfg.active || modesCfg.p2pScan || anqpScanCmd || !calibrate || !ssid)) ||
+  if ((bssidSelected || (anySecFlag && !(injectAnyAddr && injectTestMode))) && ((!apTestMode && (directInject || monInject || modesCfg.ibss || meshCfg.active || modesCfg.p2pScan || anqpScanCmd || !calibrate || !ssid)) ||
       (apTestMode && (bssidSelected || secCfg.eapMode != EAP_MODE_NONE)))) return 2;
   if ((wpsDppCfg.wpsPbc || wpsDppCfg.wpsPinSet || wpsDppCfg.dppUriSet) &&
       (!authenticate || repeaterCfg.active || !ssid ||

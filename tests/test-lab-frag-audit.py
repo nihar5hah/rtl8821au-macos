@@ -124,8 +124,8 @@ class TestBuilders(unittest.TestCase):
         payload = frag.build_amsdu([s1, s2])
         # 14+3 = 17, padded to 20; next header at offset 20.
         self.assertEqual(payload[14:20], b"abc\x00\x00\x00")
-        self.assertEqual(struct.unpack_from("<H", payload, 12)[0], 3)
-        self.assertEqual(struct.unpack_from("<H", payload, 32)[0], 5)
+        self.assertEqual(struct.unpack_from(">H", payload, 12)[0], 3)
+        self.assertEqual(struct.unpack_from(">H", payload, 32)[0], 5)
         self.assertEqual(len(payload), 20 + 14 + 5)  # last subframe has NO trailing pad
         parsed, errs = frag.parse_amsdu_subframes(payload)
         self.assertEqual(errs, [])
@@ -184,7 +184,7 @@ class TestAnalyzer(unittest.TestCase):
         inner_hdr = frag.build_fragment_mpdu(b"", 77, 0, False, A1, A2, A3, qos=False)
         # Build non-QoS frame whose payload begins with a fake DA/SA/Length A-MSDU subframe
         # followed by LLC SNAP at subframe offset 14.
-        inner_sub = A2 + A1 + struct.pack("<H", 14) + frag.SNAP_LLC + b"\x88\x8e" + b"\x00" * 4
+        inner_sub = A2 + A1 + struct.pack(">H", 14) + frag.SNAP_LLC + b"\x88\x8e" + b"\x00" * 4
         non_qos = inner_hdr + inner_sub + amsdu_payload
         aud = frag.FragAuditor()
         aud.feed_frame(5.0, non_qos)

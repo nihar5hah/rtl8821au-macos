@@ -286,6 +286,7 @@ static int apEapStepServer(struct ApSession *s, struct ApSta *sta) {
   } else if (t2uEapServerFailed(es->wrap) && !es->failure) {
     es->failure = true;
     es->success = false;
+    es->trigger4WayPending = false;
     sta->keyRun = false;
     sta->keyAvailable = false;
     t2uEapServerStopPort(es->wrap);
@@ -417,7 +418,11 @@ static int apWpa3EntHandleEapol(struct ApSession *s, struct ApSta *sta,
     if (rc != 0) return -1;
     rc = apEapStepServer(s, sta);
     if (rc < 0) return -1;
-    if (es->success) apEapTrigger4Way(s, sta);
+    if (es->success) {
+      // EAP-Success is queued in sta->queued first; flushAllApEapol sends it and then
+      // triggers the 4-way handshake so M1 cannot overwrite the EAP-Success frame.
+      es->trigger4WayPending = true;
+    }
     return 1;
   }
   return 0;
@@ -456,7 +461,6 @@ static int apWpa3EntTick(struct ApSession *s, uint64_t nowMs) {
     }
     if (es->nextRetransMs && nowMs >= es->nextRetransMs) {
       es->nextRetransMs = nowMs + AP_EAP_RETRANS_MS;
-      es->lastRxMs = nowMs;
       if (t2uEapServerRetransmit(es->wrap) == 0) (void)apEapStepServer(s, sta);
     }
   }

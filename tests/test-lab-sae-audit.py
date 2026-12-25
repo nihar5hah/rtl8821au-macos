@@ -138,12 +138,14 @@ class TestSaeParsing(unittest.TestCase):
         self.assertEqual(p3["token_hex"], bytes(range(20)).hex())
 
     def test_confirm_parsing(self):
-        for length in (32, 48):
-            body = bytes(range(length))
+        for length in (32, 48, 66):
+            scalar = bytes(range(length))
+            body = struct.pack("<H", 7) + scalar
             p = sae.parse_sae_confirm_body(body)
             self.assertFalse(p["malformed"])
+            self.assertEqual(p["send_confirm_counter"], 7)
             self.assertEqual(p["send_confirm_len"], length)
-            self.assertEqual(p["send_confirm_hex"], body.hex())
+            self.assertEqual(p["send_confirm_hex"], scalar.hex())
         bad = sae.parse_sae_confirm_body(b"\x01" * 15)
         self.assertTrue(bad["malformed"])
 
@@ -197,7 +199,7 @@ class TestSaeSessionsAndFormats(unittest.TestCase):
         aud.feed_frame(1.0, make_beacon_rsn(AP, b"TransNet", akms=(2, 8)))
         # STA commits group 19 at t=2.000, AP confirms at t=2.0125 (12.5 ms).
         c1 = make_auth(AP, STA, AP, alg=3, seq=1, status=0, body=commit_body(19, 32, 64))
-        cf1 = make_auth(STA, AP, AP, alg=3, seq=2, status=0, body=bytes(range(32)))
+        cf1 = make_auth(STA, AP, AP, alg=3, seq=2, status=0, body=struct.pack("<H", 1) + bytes(range(32)))
         aud.feed_frame(2.0, c1)
         aud.feed_frame(2.0125, cf1)
         # Retry/duplicate commit (identical scalar resent by STA, then also with retry bit).
@@ -234,8 +236,8 @@ class TestSaeSessionsAndFormats(unittest.TestCase):
         # AP sends Commit to STA (addr1=DA=STA, addr2=SA=AP, addr3=BSSID=AP).
         ap_to_sta_commit = make_auth(STA, AP, AP, alg=3, seq=1, status=0, body=commit_body(19, 32, 64))
         # AP Confirm to STA, STA Confirm to AP -> 2 deltas for the same (BSSID, STA) session.
-        ap_to_sta_confirm = make_auth(STA, AP, AP, alg=3, seq=2, status=0, body=bytes(range(32)))
-        sta_to_ap_confirm = make_auth(AP, STA, AP, alg=3, seq=2, status=0, body=bytes(range(32)))
+        ap_to_sta_confirm = make_auth(STA, AP, AP, alg=3, seq=2, status=0, body=struct.pack("<H", 1) + bytes(range(32)))
+        sta_to_ap_confirm = make_auth(AP, STA, AP, alg=3, seq=2, status=0, body=struct.pack("<H", 1) + bytes(range(32)))
         for t, f in ((10.0, sta_to_ap_commit), (10.02, ap_to_sta_commit),
                      (10.03, ap_to_sta_confirm), (10.05, sta_to_ap_confirm)):
             aud.feed_frame(t, f)
@@ -245,7 +247,7 @@ class TestSaeSessionsAndFormats(unittest.TestCase):
 
     def test_pcap_endian_nano_and_dlt105(self):
         c = make_auth(AP, STA, AP, alg=3, seq=1, status=0, body=commit_body(20, 48, 96))
-        cf = make_auth(STA, AP, AP, alg=3, seq=2, status=0, body=b"\x55" * 48)
+        cf = make_auth(STA, AP, AP, alg=3, seq=2, status=0, body=struct.pack("<H", 1) + b"\x55" * 48)
         rt_c = radiotap() + with_fcs(c)
         rt_cf = radiotap() + with_fcs(cf)
         for endian, nano, use_rt in (
@@ -267,7 +269,7 @@ class TestSaeSessionsAndFormats(unittest.TestCase):
 
     def test_ndjson_input_and_truncated_pcap(self):
         c = make_auth(AP, STA, AP, alg=3, seq=1, status=0, body=commit_body(19, 32, 64))
-        cf = make_auth(STA, AP, AP, alg=3, seq=2, status=0, body=b"\x22" * 32)
+        cf = make_auth(STA, AP, AP, alg=3, seq=2, status=0, body=struct.pack("<H", 1) + b"\x22" * 32)
         lines = "\n".join([
             "not valid json",
             json.dumps({"type": "status", "state": "up"}),
@@ -291,7 +293,7 @@ class TestSaeSessionsAndFormats(unittest.TestCase):
 
     def test_cli_json_csv_and_symlink_refusal(self):
         c = make_auth(AP, STA, AP, alg=3, seq=1, status=0, body=commit_body(19, 32, 64))
-        cf = make_auth(STA, AP, AP, alg=3, seq=2, status=0, body=b"\x33" * 32)
+        cf = make_auth(STA, AP, AP, alg=3, seq=2, status=0, body=struct.pack("<H", 1) + b"\x33" * 32)
         pcap_bytes = make_pcap([
             (radiotap() + with_fcs(make_beacon_rsn(AP, b"WPA3Net", akms=(8,))), 1, 0),
             (radiotap() + with_fcs(c), 2, 0),

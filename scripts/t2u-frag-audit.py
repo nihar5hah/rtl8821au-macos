@@ -274,7 +274,7 @@ def parse_ampdu(buf):
 def build_amsdu(subframes):
     """Build A-MSDU payload bytes from [(da, sa, payload), ...].
 
-    Each subframe has a 14-byte header (DA 6, SA 6, Length LE16) and is padded
+    Each subframe has a 14-byte header (DA 6, SA 6, Length BE16) and is padded
     with 0..3 zero bytes to a 4-byte boundary, except the final subframe.
     """
     subs = list(subframes)
@@ -285,7 +285,7 @@ def build_amsdu(subframes):
         p = bytes(payload)
         if len(p) > 0xFFFF:
             raise ValueError("A-MSDU subframe payload exceeds 65535 bytes")
-        out += da_b + sa_b + struct.pack("<H", len(p)) + p
+        out += da_b + sa_b + struct.pack(">H", len(p)) + p
         if i != len(subs) - 1:
             pad = (-(14 + len(p))) % 4
             out += b"\x00" * pad
@@ -312,7 +312,7 @@ def parse_amsdu_subframes(buf):
                 break
             errors.append("truncated_amsdu_subframe_header")
             break
-        length = struct.unpack_from("<H", buf, pos + 12)[0]
+        length = struct.unpack_from(">H", buf, pos + 12)[0]
         end = pos + 14 + length
         if end > n:
             errors.append("truncated_amsdu_subframe_payload")
@@ -576,7 +576,7 @@ class FragAuditor:
                     self._anomaly("plaintext_amsdu", "info", ts, ta, seq, frag_num,
                                   f"unprotected A-MSDU with {len(subs)} subframes")
             elif not qos and len(payload) >= 22 and payload[14:17] == SNAP_LLC:
-                inner_len = struct.unpack_from("<H", payload, 12)[0]
+                inner_len = struct.unpack_from(">H", payload, 12)[0]
                 if inner_len >= 8 and 14 + inner_len <= len(payload):
                     self.stats["amsdu_in_non_qos"] += 1
                     self._anomaly("amsdu_in_non_qos", "high", ts, ta, seq, frag_num,

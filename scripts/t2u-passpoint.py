@@ -237,8 +237,9 @@ def label_suffix_match(advertised, wanted):
     return a == w or (a.endswith(w) and a[len(a) - len(w) - 1] == ".")
 
 
-def realm_or_domain_match(a, b):
-    return label_suffix_match(a, b) or label_suffix_match(b, a)
+def realm_or_domain_match(advertised, wanted):
+    # One-way: advertised label must equal or be a subdomain of the credential realm.
+    return label_suffix_match(advertised, wanted)
 
 
 def realm_list_matches(realm_list, target):
@@ -325,7 +326,7 @@ def select_credential(anqp_obj, store, want_realm=None, restrict_method=None):
 
     for idx, c in enumerate(creds):
         realm = c.get("realm", "")
-        if want_realm and not realm_or_domain_match(realm, want_realm):
+        if want_realm and not (label_suffix_match(realm, want_realm) or label_suffix_match(want_realm, realm)):
             continue
 
         cred_realm_matched = False
@@ -339,7 +340,7 @@ def select_credential(anqp_obj, store, want_realm=None, restrict_method=None):
             # Specific matching label from semicolon-separated NAI Realm string.
             matched_label = ""
             for lbl in adv_name.split(";"):
-                if realm_or_domain_match(lbl, realm) and (not want_realm or realm_or_domain_match(lbl, want_realm)):
+                if realm_or_domain_match(lbl, realm) and (not want_realm or label_suffix_match(lbl, want_realm)):
                     matched_label = lbl
                     break
             for m, params in methods:

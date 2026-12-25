@@ -534,7 +534,7 @@ struct ApSession {
   void *eapTlsCtx;
   struct ApEapConfig eapServer;
   struct ApEapSta {
-    bool active, success, failure;
+    bool active, success, failure, trigger4WayPending;
     uint64_t startedAtMs, lastRxMs, nextRetransMs;
     void *wrap;
   } eapStas[AP_MAX_STAS];
@@ -2779,6 +2779,16 @@ static int associateApStaEx(struct ApSession *s, const uint8_t peer[6], uint8_t 
   sta->ftInitial = false;
   sta->ftAkm = 0;
   sta->wpsActive = false;
+  sta->associated = false; sta->authorized = false; sta->pairwise = 0;
+  sta->queuedLength = 0; sta->queuedEncrypted = false;
+  if (s->wpa3EntMode) {
+    struct ApEapSta *es = apEapStaFor(s, sta);
+    if (es) {
+      if (es->wrap) t2uEapServerDestroy(es->wrap);
+      forced_memzero(es, sizeof(*es));
+    }
+    forced_memzero(sta->eapMsk, sizeof(sta->eapMsk)); sta->eapMskLen = 0;
+  }
   if (sta->sm) {
     wpa_auth_sta_deinit(sta->sm);
     sta->sm = NULL;
@@ -3183,7 +3193,9 @@ static int receiveApEapol(struct ApSession *s, const uint8_t *frame, size_t leng
   if (!s || s->failure) return s ? s->failure : 0;
   if (!frame || length < 36) return 0;
   struct ApSta *sta = apFindSta(s, frame + 10);
-  if (!sta) return 0;
+  if (!sta || !sta->associated) return 0;
+  if (frame[1] & 0x40) return 0; // Protected EAPOL is handled after pairwise decryption.
+  if (sta->authorized || sta->pairwise == 2) return 0; // Reject plaintext EAPOL once the port/keys are active.
   if (s->wpa3EntMode) {
     const uint8_t *payload;
     size_t size = directionalEapol(frame, length, apStaBssid(s, sta), sta->mac, true, &payload);
@@ -3765,9 +3777,14 @@ static int flushAllApEapol(libusb_device_handle *usb, struct ApSession *s, uint8
     while (sta->queuedLength || (s->wpa3EntMode && s->eapStas[i].wrap)) {
       if (!sta->queuedLength) {
         struct ApEapSta *es = &s->eapStas[i];
+        if (s->wpa3EntMode && es->trigger4WayPending) {
+          es->trigger4WayPending = false;
+          apEapTrigger4Way(s, sta);
+          if (sta->queuedLength) continue;
+        }
         uint8_t eapBuf[2048];
         size_t eapLen = 0;
-        int pr = t2uEapServerPopTx(es->wrap, eapBuf, sizeof(eapBuf), &eapLen);
+        int pr = es->wrap ? t2uEapServerPopTx(es->wrap, eapBuf, sizeof(eapBuf), &eapLen) : 0;
         if (pr <= 0) break;
         size_t el = apEapBuildEapol(sta->queued, sizeof(sta->queued), IEEE802_1X_TYPE_EAP_PACKET, eapBuf, eapLen);
         if (!el) return LIBUSB_ERROR_IO;
@@ -3775,7 +3792,17 @@ static int flushAllApEapol(libusb_device_handle *usb, struct ApSession *s, uint8
         sta->queuedEncrypted = false;
       }
       size_t length = apStaEapolFrame(s, sta, txBuffer);
-      if (!length) return LIBUSB_ERROR_IO;
+      if (!length) {
+        // Never abort the AP loop if a stale EAP session lost its state machine.
+        forced_memzero(sta->queued, sizeof(sta->queued));
+        sta->queuedLength = 0; sta->queuedEncrypted = false;
+        if (s->wpa3EntMode) {
+          struct ApEapSta *es = &s->eapStas[i];
+          if (es->wrap) { t2uEapServerDestroy(es->wrap); es->wrap = NULL; }
+          es->active = false;
+        }
+        break;
+      }
       int r = transmitFrame(usb, 0x08, txBuffer, length);
       forced_memzero(sta->queued, sizeof(sta->queued));
       sta->queuedLength = 0;
@@ -4318,6 +4345,17 @@ static int apRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
           size_t rej = apManagementReplyEx(txBuffer, &reqAp, reqBssid, frame + 10, false, 17, 0, NULL);
           if (rej) result = transmitFrame(usb, 0x09, txBuffer, rej);
           seen.rejected++; continue;
+        }
+        sta->associated = false; sta->authorized = false; sta->pairwise = 0;
+        sta->queuedLength = 0; sta->queuedEncrypted = false;
+        sta->keyRun = false; sta->keyAvailable = false;
+        if (s.wpa3EntMode) {
+          struct ApEapSta *es = apEapStaFor(&s, sta);
+          if (es) {
+            if (es->wrap) t2uEapServerDestroy(es->wrap);
+            forced_memzero(es, sizeof(*es));
+          }
+          forced_memzero(sta->eapMsk, sizeof(sta->eapMsk)); sta->eapMskLen = 0;
         }
         if (sta->sm) {
           if (apShareMode && sta->shareAdded) { (void)apShareControlClient('D', sta->mac); sta->shareAdded = false; }

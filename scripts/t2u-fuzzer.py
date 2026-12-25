@@ -46,7 +46,7 @@ import time
 MIN_FRAME_BYTES = 10
 MAX_FRAME_BYTES = 4056
 DEFAULT_SEED = 0x8821
-DEFAULT_INJECT_CMD = "./build/t2u inject"
+DEFAULT_INJECT_CMD = "./build/t2u inject ./references/rtw88/firmware/rtw8821a_fw.bin {channel} {file}"
 
 OUI_WFA_RSN = b"\x00\x0f\xac"
 LLC_EAPOL = b"\xaa\xaa\x03\x00\x00\x00\x88\x8e"
@@ -166,7 +166,8 @@ def build_auth(sta=STA_A, bssid=BSSID_LAB, alg=3, seq=1, status=0, extra=b""):
     if alg == 3 and seq == 1:
         fixed += struct.pack("<H", 19) + bytes(range(1, 33)) + bytes(range(1, 65))
     elif alg == 3 and seq == 2:
-        fixed += bytes(range(1, 33))
+        # SAE Confirm: LE16 send-confirm counter followed by the confirm scalar.
+        fixed += struct.pack("<H", 1) + bytes(range(1, 33))
     return hdr + fixed + extra
 
 
@@ -194,14 +195,14 @@ def build_deauth_or_disassoc(subtype=12, src=BSSID_LAB, dst=STA_A, bssid=BSSID_L
 def build_action(kind="sa_query_req"):
     hdr = mgmt_header(0xD0, STA_A, BSSID_LAB, BSSID_LAB)
     if kind == "sa_query_req":
-        return hdr + bytes([8, 1]) + struct.pack("<H", 0x4242)
+        return hdr + bytes([8, 0]) + struct.pack("<H", 0x4242)
     if kind == "sa_query_resp":
-        return hdr + bytes([8, 2]) + struct.pack("<H", 0x4242)
+        return hdr + bytes([8, 1]) + struct.pack("<H", 0x4242)
     if kind == "btm_req":
         # Category 10 (WNM), Action 7 (BTM Request), Dialog Token, Mode, Disassociation Timer (2), Validity Interval
-        bssid_info = BSSID_LAB + bytes([36, 0x05, 0x01]) + struct.pack("<H", 100) + bytes([0])
-        candidate = ie(48, make_rsn_ie(akms=(8,), caps=0x00C0)[2:])
-        return hdr + bytes([10, 7, 1, 0x11]) + struct.pack("<H", 200) + bytes([10]) + bssid_info + candidate
+        neighbor = BSSID_LAB + struct.pack("<I", 0x00010103) + bytes([36, 36, 7])
+        candidate = ie(52, neighbor)
+        return hdr + bytes([10, 7, 1, 0x11]) + struct.pack("<H", 200) + bytes([10]) + candidate
     if kind == "wnm_notif":
         return hdr + bytes([10, 4, 0x00, 0x01]) + ie(0, b"WNM")
     return hdr + bytes([8, 1, 0, 0])
@@ -212,15 +213,15 @@ def build_qos_eapol(msg="m1", bssid=BSSID_LAB, sta=STA_A):
     hdr = mgmt_header(0x88, sta, bssid, bssid, fc1=0x02) + b"\x00\x00"
     key_info = 0x008A if msg == "m1" else (0x010A if msg == "m2" else 0x13CA)
     key_len = 16 if msg != "m2" else 16
-    eapol = (
-        bytes([2, 3]) + struct.pack(">H", 95)
-        + bytes([2]) + struct.pack(">H", key_info) + bytes([key_len])
-        + b"\x00" * 16 + struct.pack(">Q", 1) + b"\x00" * 32
-        + bytes([16]) + b"\xdd" * 16
+    # EAPOL-Key fixed body: descriptor type(1), key info(2), key length(2),
+    # replay(8), nonce(32), IV(16), RSC(8), ID(8), MIC(16), key data len(2).
+    body = (
+        bytes([2]) + struct.pack(">H", key_info) + struct.pack(">H", key_len)
+        + struct.pack(">Q", 1) + b"\x00" * 32 + b"\x00" * 16
+        + b"\x00" * 8 + b"\x00" * 8 + b"\x00" * 16 + struct.pack(">H", 0)
     )
-    # Pad eapol key body to declared 95-byte length
-    while len(eapol) < 4 + 95:
-        eapol += b"\x00"
+    assert len(body) == 95
+    eapol = bytes([2, 3]) + struct.pack(">H", 95) + body
     return hdr + LLC_EAPOL + eapol
 
 
@@ -286,7 +287,7 @@ def find_ie_offsets(frame):
     if len(frame) < 24:
         return []
     subtype = (frame[0] >> 4) & 0xF
-    fixed_len = {8: 12, 5: 12, 0: 4, 1: 6, 2: 10, 3: 6, 4: 4, 11: 6}.get(subtype, 0)
+    fixed_len = {8: 12, 5: 12, 0: 4, 1: 6, 2: 10, 3: 6, 4: 0, 11: 6}.get(subtype, 0)
     pos = 24 + fixed_len
     out = []
     while pos + 2 <= len(frame):
@@ -900,7 +901,7 @@ def signal_name(sig_num):
 
 
 def run_corpus(manifest, out_dir, inject_cmd, channel=6, timeout=2.0, dry_run=True, report_path=None,
-               monitor_cmd=None, feedback_seconds=0.5, feedback_timeout=10.0, feedback_pcap_dir=None):
+               monitor_cmd=None, feedback_seconds=1.0, feedback_timeout=10.0, feedback_pcap_dir=None):
     if timeout <= 0:
         raise FuzzerError("timeout must be > 0")
     if channel < 1 or channel > 233:
@@ -1159,8 +1160,8 @@ def build_parser():
                         "must contain {out}); enables per-case feedback capture")
     p.add_argument("--monitor-script", metavar="PATH",
                    help="convenience feedback monitor: python3 PATH CHANNEL SECONDS OUT")
-    p.add_argument("--feedback-seconds", type=float, default=0.5,
-                   help="capture window passed to {seconds} (0.2..10, default 0.5; use whole seconds for t2u monitor)")
+    p.add_argument("--feedback-seconds", type=float, default=1.0,
+                   help="capture window passed to {seconds} (0.2..10, default 1.0; t2u monitor requires whole seconds)")
     p.add_argument("--feedback-timeout", type=float, default=10.0,
                    help="per-monitor-command timeout seconds (default 10)")
     p.add_argument("--feedback-pcap-dir", metavar="DIR",

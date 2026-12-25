@@ -722,16 +722,20 @@ static int responderLoadClonePcap(const char *path, struct ResponderCloneInfo *o
 static int responderCloneSecurityFromRsn(const uint8_t *rsn, uint16_t rsnLen) {
   if (!rsn || !rsnLen) return RESPONDER_SEC_OPEN;
   struct wpa_ie_data sec;
-  if (wpa_parse_wpa_ie_rsn(rsn, rsnLen, &sec)) return RESPONDER_SEC_OPEN;
+  if (wpa_parse_wpa_ie_rsn(rsn, rsnLen, &sec)) return -1; // Fail closed on malformed RSN.
+  const uint32_t supported = WPA_KEY_MGMT_SAE | WPA_KEY_MGMT_PSK | WPA_KEY_MGMT_OWE;
+  if (!sec.key_mgmt || (sec.key_mgmt & ~supported)) return -1; // Unknown/enterprise/FT-only AKM.
   if (sec.key_mgmt & WPA_KEY_MGMT_SAE)
     return (sec.key_mgmt & WPA_KEY_MGMT_PSK) ? RESPONDER_SEC_WPA2_WPA3 : RESPONDER_SEC_WPA3_SAE;
   if (sec.key_mgmt & WPA_KEY_MGMT_PSK) return RESPONDER_SEC_WPA2_PSK;
   if (sec.key_mgmt & WPA_KEY_MGMT_OWE) return RESPONDER_SEC_OWE;
-  return RESPONDER_SEC_WPA2_PSK;
+  return -1;
 }
 
 static int responderCloneSecurity(const struct ResponderCloneInfo *info) {
-  return info ? responderCloneSecurityFromRsn(info->rsn, info->rsnLen) : RESPONDER_SEC_OPEN;
+  if (!info) return -1;
+  if (info->wpaIeLen) return -1; // Legacy WPA1 IE is not cloneable by the WPA2/3/OWE AP modes.
+  return responderCloneSecurityFromRsn(info->rsn, info->rsnLen);
 }
 
 static const char *responderCloneSecurityName(int security) {
@@ -741,7 +745,7 @@ static const char *responderCloneSecurityName(int security) {
   case RESPONDER_SEC_WPA3_SAE: return "WPA3-SAE";
   case RESPONDER_SEC_WPA2_WPA3: return "WPA2/WPA3";
   case RESPONDER_SEC_OWE: return "OWE";
-  default: return "WPA2-PSK";
+  default: return "Unsupported";
   }
 }
 
@@ -763,15 +767,33 @@ static void responderApplyCloneInfo(struct ApConfig *cfg, const struct Responder
   cfg->cloneWpaIeLen = info->wpaIeLen;
   if (info->wpaIeLen) memcpy(cfg->cloneWpaIe, info->wpaIe, info->wpaIeLen);
   cfg->cloneHtCapLen = info->htCapLen;
-  if (info->htCapLen) memcpy(cfg->cloneHtCap, info->htCap, info->htCapLen);
+  if (info->htCapLen) {
+    memcpy(cfg->cloneHtCap, info->htCap, info->htCapLen);
+    if (info->htCapLen == sizeof(cfg->cloneHtCap)) {
+      // Keep only capability bits the RTL8821A AP path can honor (no RX LDPC/TX STBC).
+      cfg->cloneHtCap[2] &= 0x6e;
+      cfg->cloneHtCap[3] = 0;
+    }
+  }
   cfg->cloneHtOpLen = info->htOpLen;
   if (info->htOpLen) memcpy(cfg->cloneHtOp, info->htOp, info->htOpLen);
   cfg->cloneVhtCapLen = info->vhtCapLen;
-  if (info->vhtCapLen) memcpy(cfg->cloneVhtCap, info->vhtCap, info->vhtCapLen);
+  if (info->vhtCapLen) {
+    memcpy(cfg->cloneVhtCap, info->vhtCap, info->vhtCapLen);
+    if (info->vhtCapLen == sizeof(cfg->cloneVhtCap)) {
+      // Mask cloned VHT capabilities to RTL8821A's 1SS subset: SGI80 + max A-MPDU only,
+      // and force the 1SS RX/TX MCS maps (no RX LDPC, TX STBC, beamforming or 160 MHz).
+      uint32_t vcap = WPA_GET_LE32(cfg->cloneVhtCap + 2) & 0x01800020u;
+      WPA_PUT_LE32(cfg->cloneVhtCap + 2, vcap);
+      static const uint8_t oneSsmcs[8] = {0xfe, 0xff, 0xb1, 0x01, 0xfe, 0xff, 0xb1, 0x01};
+      memcpy(cfg->cloneVhtCap + 6, oneSsmcs, sizeof(oneSsmcs));
+    }
+  }
   cfg->cloneVhtOpLen = info->vhtOpLen;
   if (info->vhtOpLen) memcpy(cfg->cloneVhtOp, info->vhtOp, info->vhtOpLen);
   if (useSecurity) {
     int security = responderCloneSecurity(info);
+    if (security < 0) { cfg->cloneUseSecurity = false; return; }
     if (security == RESPONDER_SEC_OPEN) {
       cfg->clonePrivacy = false;
       cfg->cloneCapability &= (uint16_t)~0x0010u;

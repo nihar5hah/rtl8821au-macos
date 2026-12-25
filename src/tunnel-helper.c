@@ -811,13 +811,13 @@ static int tunnelSession(int peer, const struct Request *request, const struct T
           "-interface", name, "-ifscope", name, NULL};
         if (command(r6add, 2000, true)) { (void)send(peer, "E", 1, 0); break; }
         route6Added = true;
-        if (policy->defaultRoute && global6Added) {
-          char *low6[8], *high6[8];
-          splitDefaultArgs(low6, "add", true, false, name);
-          splitDefaultArgs(high6, "add", true, true, name);
-          if (!command(low6, 2000, true)) split6Low = true;
-          if (split6Low && !command(high6, 2000, true)) split6High = true;
-        }
+      }
+      if (policy->defaultRoute && global6Added && (!split6Low || !split6High)) {
+        char *low6[8], *high6[8];
+        splitDefaultArgs(low6, "add", true, false, name);
+        splitDefaultArgs(high6, "add", true, true, name);
+        if (!split6Low && !command(low6, 2000, true)) split6Low = true;
+        if (split6Low && !split6High && !command(high6, 2000, true)) split6High = true;
       }
       if (policy->dnsAuto && !dns.active && (r6.flags & (4 | 8))) {
         char servers[2][INET6_ADDRSTRLEN]; unsigned n = 0;

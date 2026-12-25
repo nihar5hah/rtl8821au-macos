@@ -616,15 +616,15 @@ class EapolAnalyzer:
             return
         self.stats["msg_counts"][kind] += 1
         self.all_messages.append(msg)
-        key = (ap, sta_s, replay)
+        key = (ap, sta_s)
         sess = self.sessions.get(key)
         if sess is None:
             sess = {"ap": ap, "sta": sta_s, "replay": replay, "messages": [],
-                    "first_ts": ts, "last_ts": ts}
+                    "first_ts": ts, "last_ts": ts, "replays": []}
             self.sessions[key] = sess
             self.session_order.append(key)
-        elif len(sess["messages"]) < 64:
-            pass
+        if replay not in sess.setdefault("replays", []):
+            sess["replays"].append(replay)
         if len(sess["messages"]) < 64:
             sess["messages"].append(msg)
         sess["first_ts"] = min(sess["first_ts"], ts)

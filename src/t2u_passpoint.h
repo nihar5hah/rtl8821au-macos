@@ -152,9 +152,10 @@ static bool ppAuthParamsCompatible(const struct AnqpEapMethod *em) {
   return true;
 }
 
-// Either direction label-suffix match: cred realm "corp.example" vs advertised "wifi.corp.example".
+// One-way label-suffix match: advertised "wifi.corp.example" matches cred realm "corp.example",
+// but a shorter/rogue advertised label like "com" must never match "corp.example".
 static bool ppRealmOrDomainMatch(const char *advertised, const char *wanted) {
-  return ppDomainSuffixMatch(advertised, wanted) || ppDomainSuffixMatch(wanted, advertised);
+  return ppDomainSuffixMatch(advertised, wanted);
 }
 
 // Pure provider/credential selection. wantRealm (optional) restricts to --passpoint-realm.
@@ -191,8 +192,7 @@ static struct PpSelection ppSelectCredential(const struct AnqpResult *anqp,
     for (unsigned ri = 0; ri < anqp->realmCount; ri++) {
       const struct AnqpRealm *ar = &anqp->realms[ri];
       if (ar->truncated || !ar->name[0]) continue;
-      if (!anqpRealmListMatches(ar->name, c->realm) &&
-          !anqpRealmListMatches(c->realm, ar->name))
+      if (!anqpRealmListMatches(ar->name, c->realm))
         continue;
       // Explicit --passpoint-realm must also match this provider label (not just the cred realm).
       if (wantRealm && *wantRealm && !anqpRealmListMatches(ar->name, wantRealm))
