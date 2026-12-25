@@ -13,6 +13,16 @@ with `t2u inject` (which enforces 10..4056 raw MPDU bytes).
 Execution is dry-run by default. Hardware injection only happens when
 --inject-cmd is explicitly supplied AND --dry-run is not passed. Commands are
 shlex-split and run with shell=False under a per-case --timeout.
+
+Optional feedback mode (--monitor-cmd CMD or --monitor-script PATH) runs a
+bounded monitor capture after each injection, parses the resulting PCAP (DLT
+127 radiotap or 105 raw 802.11) with a stdlib parser, and stores response
+counts (probe response, auth, assoc response, deauth/disassoc, action, ACK/CTS,
+data), beacon counts, malformed-length counts and anomalies (beacon flood,
+malformed lengths) under each case's "feedback". --feedback-pcap-dir keeps the
+per-case captures (0600); otherwise they go to a private temp dir and are
+removed after parsing. --dry-run (or no --inject-cmd) prints both the inject
+and monitor plans without running either.
 """
 
 import argparse
@@ -25,10 +35,12 @@ import os
 import random
 import shlex
 import signal
+import shutil
 import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 MIN_FRAME_BYTES = 10
@@ -593,6 +605,281 @@ def make_inject_argv(template, file_path, channel):
     return argv
 
 
+# ---------------------------------------------------------------------------
+# Feedback monitor (optional): bounded capture + stdlib 802.11 response parser
+# ---------------------------------------------------------------------------
+
+DLT_IEEE802_11_RADIO = 127
+DLT_IEEE802_11 = 105
+PCAP_MAGICS = {
+    b"\xd4\xc3\xb2\xa1": ("<", False),
+    b"\xa1\xb2\xc3\xd4": (">", False),
+    b"\x4d\x3c\xb2\xa1": ("<", True),
+    b"\xa1\xb2\x3c\x4d": (">", True),
+}
+FEEDBACK_MIN_SECONDS = 0.2
+FEEDBACK_MAX_SECONDS = 10.0
+BEACON_FLOOD_MIN = 20
+BEACON_FLOOD_RATE = 20.0  # beacons per second
+FEEDBACK_MAX_RECORD = 4 * 1024 * 1024
+RADIOTAP_FIELDS = {
+    0: (8, 8), 1: (1, 1), 2: (1, 1), 3: (2, 4), 4: (2, 2), 5: (1, 1), 6: (1, 1),
+    7: (2, 2), 8: (2, 2), 9: (2, 2), 10: (1, 1), 11: (1, 1), 12: (1, 1), 13: (1, 1),
+    14: (2, 2), 15: (2, 2), 16: (1, 1), 17: (1, 1), 18: (4, 8), 19: (1, 3),
+    20: (4, 8), 21: (2, 12), 22: (8, 12),
+}
+FLAG_F_FCS = 0x10
+FLAG_F_BADFCS = 0x40
+FEEDBACK_COUNTERS = (
+    "probe_response", "probe_request", "auth", "assoc_response", "assoc_request",
+    "reassoc_response", "reassoc_request", "deauth", "disassoc", "action",
+    "ack", "cts", "rts", "data", "beacon", "management_other", "control_other",
+)
+RESPONSE_COUNTERS = ("probe_response", "auth", "assoc_response", "reassoc_response",
+                     "deauth", "disassoc", "action", "ack", "cts", "data")
+
+
+def format_feedback_seconds(seconds):
+    return f"{seconds:g}"
+
+
+def make_monitor_argv(template, out_path, seconds, channel):
+    tokens = shlex.split(template)
+    if not tokens:
+        raise FuzzerError("empty --monitor-cmd template")
+    if not any("{out}" in t for t in tokens):
+        raise FuzzerError("--monitor-cmd template must contain {out}")
+    sec_text = format_feedback_seconds(seconds)
+    argv = []
+    for token in tokens:
+        argv.append(token.replace("{out}", str(out_path)).replace("{seconds}", sec_text)
+                       .replace("{channel}", str(channel)))
+    return argv
+
+
+def parse_radiotap_header(data):
+    """Return (rt_len, flags) for a valid radiotap header, else None."""
+    if len(data) < 8 or data[0] != 0:
+        return None
+    rt_len = struct.unpack_from("<H", data, 2)[0]
+    if rt_len < 8 or rt_len > len(data):
+        return None
+    words = []
+    off = 4
+    while True:
+        if off + 4 > rt_len:
+            return None
+        w = struct.unpack_from("<I", data, off)[0]
+        words.append(w)
+        off += 4
+        if not (w & 0x80000000):
+            break
+        if len(words) > 16:
+            return None
+    if words[0] & ((1 << 29) | (1 << 30)):
+        return None
+    present = []
+    for w_idx, w in enumerate(words):
+        for b in range(32):
+            if not (w & (1 << b)) or b == 31:
+                continue
+            g = w_idx * 32 + b
+            if g in (29, 30):
+                return None
+            if g not in RADIOTAP_FIELDS:
+                if g >= 32:
+                    continue
+                return None
+            present.append(g)
+    present.sort()
+    pos = off
+    flags = 0
+    for g in present:
+        align, size = RADIOTAP_FIELDS[g]
+        pos = (pos + align - 1) & ~(align - 1)
+        if pos + size > rt_len:
+            return None
+        if g == 1:
+            flags = data[pos]
+        pos += size
+    return rt_len, flags
+
+
+def _check_ies(mpdu, offset, state):
+    pos, n = offset, len(mpdu)
+    while pos + 2 <= n:
+        length = mpdu[pos + 1]
+        pos += 2
+        if pos + length > n:
+            state["malformed"] += 1
+            state["ie_truncated"] += 1
+            return
+        pos += length
+
+
+def _classify_mpdu(mpdu, counts, state):
+    if len(mpdu) < 2:
+        state["malformed"] += 1
+        return
+    ftype = (mpdu[0] >> 2) & 0x3
+    subtype = (mpdu[0] >> 4) & 0xF
+    if ftype == 0:
+        state["mgmt_frames"] += 1
+        if len(mpdu) < 24:
+            state["malformed"] += 1
+            return
+        fixed_end = {8: 36, 5: 36, 11: 30, 1: 30, 3: 30, 12: 26, 10: 26, 13: 26, 14: 26,
+                     4: 24, 0: 28, 2: 34}.get(subtype, 24)
+        if len(mpdu) < fixed_end:
+            state["malformed"] += 1
+            return
+        if subtype in (8, 5, 4, 0, 2, 1, 3):
+            _check_ies(mpdu, fixed_end, state)
+        if subtype == 8:
+            counts["beacon"] += 1
+            state["beacons"] += 1
+        elif subtype == 5:
+            counts["probe_response"] += 1
+        elif subtype == 4:
+            counts["probe_request"] += 1
+        elif subtype == 11:
+            counts["auth"] += 1
+        elif subtype == 0:
+            counts["assoc_request"] += 1
+        elif subtype == 1:
+            counts["assoc_response"] += 1
+        elif subtype == 2:
+            counts["reassoc_request"] += 1
+        elif subtype == 3:
+            counts["reassoc_response"] += 1
+        elif subtype == 12:
+            counts["deauth"] += 1
+        elif subtype == 10:
+            counts["disassoc"] += 1
+        elif subtype in (13, 14):
+            counts["action"] += 1
+        else:
+            counts["management_other"] += 1
+    elif ftype == 1:
+        state["ctrl_frames"] += 1
+        if len(mpdu) < 10:
+            state["malformed"] += 1
+            return
+        if subtype == 12:
+            counts["cts"] += 1
+        elif subtype == 13:
+            counts["ack"] += 1
+        elif subtype == 11:
+            if len(mpdu) < 16:
+                state["malformed"] += 1
+                return
+            counts["rts"] += 1
+        else:
+            counts["control_other"] += 1
+    elif ftype == 2:
+        if len(mpdu) < 24:
+            state["malformed"] += 1
+            return
+        counts["data"] += 1
+    else:
+        counts["management_other"] += 1
+
+
+def parse_feedback_pcap(path, window_seconds=None):
+    """Parse a DLT 127/105 classic PCAP into response counts and anomalies."""
+    counts = {k: 0 for k in FEEDBACK_COUNTERS}
+    state = {"malformed": 0, "beacons": 0, "bad_fcs": 0, "truncated_records": 0,
+             "ie_truncated": 0, "mgmt_frames": 0, "ctrl_frames": 0}
+    result = {
+        "capture": str(path), "linktype": None, "records": 0, "parsed_frames": 0,
+        "counts": counts, "response_frames": 0, "beacons": 0, "malformed": 0,
+        "bad_fcs": 0, "truncated_records": 0, "window_seconds": None,
+        "anomalies": [], "parse_error": None,
+    }
+    timestamps = []
+    try:
+        fh = open(path, "rb")
+    except OSError as exc:
+        result["parse_error"] = f"capture unreadable: {exc.strerror or exc}"
+        result["anomalies"].append("capture_unreadable")
+        return result
+    with fh:
+        gh = fh.read(24)
+        if len(gh) < 24:
+            result["parse_error"] = "truncated or empty pcap global header"
+            result["anomalies"].append("pcap_unreadable")
+            return result
+        magic = gh[:4]
+        if magic not in PCAP_MAGICS:
+            result["parse_error"] = f"unrecognized pcap magic: {magic.hex()}"
+            result["anomalies"].append("pcap_unreadable")
+            return result
+        endian, is_ns = PCAP_MAGICS[magic]
+        _, _, _, _, _, network = struct.unpack(endian + "HHIIII", gh[4:24])
+        result["linktype"] = network
+        if network not in (DLT_IEEE802_11_RADIO, DLT_IEEE802_11):
+            result["parse_error"] = f"unsupported pcap linktype {network} (need 127 or 105)"
+            result["anomalies"].append("pcap_unsupported_linktype")
+            return result
+        scale = 1e-9 if is_ns else 1e-6
+        while True:
+            hdr = fh.read(16)
+            if not hdr:
+                break
+            if len(hdr) < 16:
+                state["truncated_records"] += 1
+                break
+            ts_sec, ts_frac, incl_len, _orig = struct.unpack(endian + "IIII", hdr)
+            if incl_len > FEEDBACK_MAX_RECORD:
+                state["truncated_records"] += 1
+                break
+            body = fh.read(incl_len)
+            if len(body) < incl_len:
+                state["truncated_records"] += 1
+                break
+            result["records"] += 1
+            timestamps.append(ts_sec + ts_frac * scale)
+            if network == DLT_IEEE802_11_RADIO:
+                rt = parse_radiotap_header(body)
+                if rt is None:
+                    state["malformed"] += 1
+                    continue
+                rt_len, flags = rt
+                if flags & FLAG_F_BADFCS:
+                    state["bad_fcs"] += 1
+                    continue
+                mpdu = body[rt_len:]
+                if flags & FLAG_F_FCS:
+                    if len(mpdu) < 4:
+                        state["malformed"] += 1
+                        continue
+                    mpdu = mpdu[:-4]
+            else:
+                mpdu = body
+            _classify_mpdu(mpdu, counts, state)
+            result["parsed_frames"] += 1
+    result["beacons"] = state["beacons"]
+    result["malformed"] = state["malformed"]
+    result["bad_fcs"] = state["bad_fcs"]
+    result["truncated_records"] = state["truncated_records"]
+    result["response_frames"] = sum(counts[k] for k in RESPONSE_COUNTERS)
+    span = (max(timestamps) - min(timestamps)) if len(timestamps) >= 2 else 0.0
+    window = span if span > 0 else (window_seconds if window_seconds and window_seconds > 0 else None)
+    result["window_seconds"] = round(window, 6) if window else None
+    anomalies = result["anomalies"]
+    if state["beacons"] >= BEACON_FLOOD_MIN and window:
+        rate = state["beacons"] / window
+        if rate >= BEACON_FLOOD_RATE:
+            anomalies.append(f"beacon_flood: {state['beacons']} beacons in {window:.2f}s ({rate:.1f}/s)")
+    if state["malformed"]:
+        anomalies.append(f"malformed_lengths: {state['malformed']} frame(s) with truncated header/IE length")
+    if state["truncated_records"]:
+        anomalies.append(f"truncated_capture_records: {state['truncated_records']}")
+    if state["bad_fcs"]:
+        anomalies.append(f"bad_fcs: {state['bad_fcs']} frame(s)")
+    return result
+
+
 def classify_result(returncode, timed_out):
     if timed_out:
         return "timeout"
@@ -612,94 +899,215 @@ def signal_name(sig_num):
         return f"SIG{sig_num}"
 
 
-def run_corpus(manifest, out_dir, inject_cmd, channel=6, timeout=2.0, dry_run=True, report_path=None):
+def run_corpus(manifest, out_dir, inject_cmd, channel=6, timeout=2.0, dry_run=True, report_path=None,
+               monitor_cmd=None, feedback_seconds=0.5, feedback_timeout=10.0, feedback_pcap_dir=None):
     if timeout <= 0:
         raise FuzzerError("timeout must be > 0")
     if channel < 1 or channel > 233:
         raise FuzzerError("channel out of range (1..233)")
+    feedback_enabled = monitor_cmd is not None
+    if feedback_enabled:
+        if not (FEEDBACK_MIN_SECONDS <= feedback_seconds <= FEEDBACK_MAX_SECONDS):
+            raise FuzzerError("feedback-seconds must be between 0.2 and 10")
+        if feedback_timeout <= 0:
+            raise FuzzerError("feedback-timeout must be > 0")
+        # Validate template/placeholders before running any case.
+        make_monitor_argv(monitor_cmd, "capture.pcap", feedback_seconds, channel)
+
+    kept_dir = None
+    tmp_dir = None
+    if feedback_enabled and not dry_run:
+        if feedback_pcap_dir:
+            try:
+                os.makedirs(feedback_pcap_dir, mode=0o700, exist_ok=True)
+                st = os.stat(feedback_pcap_dir)
+                if not stat.S_ISDIR(st.st_mode):
+                    raise FuzzerError(f"--feedback-pcap-dir is not a directory: {feedback_pcap_dir}")
+                os.chmod(feedback_pcap_dir, 0o700)
+            except OSError as exc:
+                raise FuzzerError(f"cannot create feedback pcap dir: {exc}") from None
+            kept_dir = feedback_pcap_dir
+        else:
+            tmp_dir = tempfile.mkdtemp(prefix="t2u-fuzz-feedback-")
+    planned_dir = feedback_pcap_dir or os.path.join(tempfile.gettempdir(), "t2u-fuzz-feedback")
 
     results = []
     counts = Counter()
-    for case in manifest["cases"]:
-        bin_path = os.path.join(out_dir, case["file"])
-        # Defend against tampered manifest paths.
-        real_case = os.path.realpath(bin_path)
-        if os.path.dirname(real_case) != os.path.realpath(out_dir):
-            raise FuzzerError(f"manifest case escapes out_dir: {case['file']}")
-        argv = make_inject_argv(inject_cmd or DEFAULT_INJECT_CMD, bin_path, channel)
-        entry = {
-            "index": case["index"],
-            "file": case["file"],
-            "frame_type": case["frame_type"],
-            "mutator": case["mutator"],
-            "seed": case["seed"],
-            "command": argv,
-            "dry_run": dry_run,
-        }
-        if dry_run:
-            entry.update({
-                "classification": "dry_run",
-                "returncode": None,
-                "signal": None,
-                "signal_name": None,
-                "stdout_sha256": None,
-                "stderr_sha256": None,
-                "duration_s": 0.0,
-            })
-        else:
-            t0 = time.monotonic()
-            try:
-                proc = subprocess.run(argv, shell=False, capture_output=True, timeout=timeout)
-                dur = time.monotonic() - t0
-                rc = proc.returncode
-                sig = -rc if rc < 0 else None
+    try:
+        for case in manifest["cases"]:
+            bin_path = os.path.join(out_dir, case["file"])
+            # Defend against tampered manifest paths.
+            real_case = os.path.realpath(bin_path)
+            if os.path.dirname(real_case) != os.path.realpath(out_dir):
+                raise FuzzerError(f"manifest case escapes out_dir: {case['file']}")
+            argv = make_inject_argv(inject_cmd or DEFAULT_INJECT_CMD, bin_path, channel)
+            entry = {
+                "index": case["index"],
+                "file": case["file"],
+                "frame_type": case["frame_type"],
+                "mutator": case["mutator"],
+                "seed": case["seed"],
+                "command": argv,
+                "dry_run": dry_run,
+            }
+            if dry_run:
                 entry.update({
-                    "classification": classify_result(rc, False),
-                    "returncode": rc,
-                    "signal": sig,
-                    "signal_name": signal_name(sig) if sig is not None else None,
-                    "stdout_sha256": hashlib.sha256(proc.stdout).hexdigest(),
-                    "stderr_sha256": hashlib.sha256(proc.stderr).hexdigest(),
-                    "stdout_len": len(proc.stdout),
-                    "stderr_len": len(proc.stderr),
-                    "stderr_tail": proc.stderr[-256:].decode("utf-8", errors="replace"),
-                    "duration_s": round(dur, 6),
-                    "timed_out": False,
-                })
-            except subprocess.TimeoutExpired as exc:
-                dur = time.monotonic() - t0
-                out_b = exc.stdout or b""
-                err_b = exc.stderr or b""
-                entry.update({
-                    "classification": "timeout",
+                    "classification": "dry_run",
                     "returncode": None,
                     "signal": None,
                     "signal_name": None,
-                    "stdout_sha256": hashlib.sha256(out_b).hexdigest(),
-                    "stderr_sha256": hashlib.sha256(err_b).hexdigest(),
-                    "stdout_len": len(out_b),
-                    "stderr_len": len(err_b),
-                    "stderr_tail": err_b[-256:].decode("utf-8", errors="replace"),
-                    "duration_s": round(dur, 6),
-                    "timed_out": True,
-                    "timeout_limit_s": timeout,
+                    "stdout_sha256": None,
+                    "stderr_sha256": None,
+                    "duration_s": 0.0,
                 })
-            except OSError as exc:
-                dur = time.monotonic() - t0
-                entry.update({
-                    "classification": "spawn_error",
-                    "returncode": None,
-                    "signal": None,
-                    "signal_name": None,
-                    "stdout_sha256": hashlib.sha256(b"").hexdigest(),
-                    "stderr_sha256": hashlib.sha256(str(exc).encode()).hexdigest(),
-                    "stderr_tail": str(exc)[:256],
-                    "duration_s": round(dur, 6),
-                    "timed_out": False,
-                    "error": str(exc),
-                })
-        counts[entry["classification"]] += 1
-        results.append(entry)
+            else:
+                t0 = time.monotonic()
+                try:
+                    proc = subprocess.run(argv, shell=False, capture_output=True, timeout=timeout)
+                    dur = time.monotonic() - t0
+                    rc = proc.returncode
+                    sig = -rc if rc < 0 else None
+                    entry.update({
+                        "classification": classify_result(rc, False),
+                        "returncode": rc,
+                        "signal": sig,
+                        "signal_name": signal_name(sig) if sig is not None else None,
+                        "stdout_sha256": hashlib.sha256(proc.stdout).hexdigest(),
+                        "stderr_sha256": hashlib.sha256(proc.stderr).hexdigest(),
+                        "stdout_len": len(proc.stdout),
+                        "stderr_len": len(proc.stderr),
+                        "stderr_tail": proc.stderr[-256:].decode("utf-8", errors="replace"),
+                        "duration_s": round(dur, 6),
+                        "timed_out": False,
+                    })
+                except subprocess.TimeoutExpired as exc:
+                    dur = time.monotonic() - t0
+                    out_b = exc.stdout or b""
+                    err_b = exc.stderr or b""
+                    entry.update({
+                        "classification": "timeout",
+                        "returncode": None,
+                        "signal": None,
+                        "signal_name": None,
+                        "stdout_sha256": hashlib.sha256(out_b).hexdigest(),
+                        "stderr_sha256": hashlib.sha256(err_b).hexdigest(),
+                        "stdout_len": len(out_b),
+                        "stderr_len": len(err_b),
+                        "stderr_tail": err_b[-256:].decode("utf-8", errors="replace"),
+                        "duration_s": round(dur, 6),
+                        "timed_out": True,
+                        "timeout_limit_s": timeout,
+                    })
+                except OSError as exc:
+                    dur = time.monotonic() - t0
+                    entry.update({
+                        "classification": "spawn_error",
+                        "returncode": None,
+                        "signal": None,
+                        "signal_name": None,
+                        "stdout_sha256": hashlib.sha256(b"").hexdigest(),
+                        "stderr_sha256": hashlib.sha256(str(exc).encode()).hexdigest(),
+                        "stderr_tail": str(exc)[:256],
+                        "duration_s": round(dur, 6),
+                        "timed_out": False,
+                        "error": str(exc),
+                    })
+
+            if feedback_enabled:
+                index = case["index"]
+                if kept_dir:
+                    out_path = os.path.join(kept_dir, f"case-{index:05d}.pcap")
+                elif tmp_dir:
+                    out_path = os.path.join(tmp_dir, f"case-{index:05d}.pcap")
+                else:
+                    out_path = os.path.join(planned_dir, f"case-{index:05d}.pcap")
+                mon_argv = make_monitor_argv(monitor_cmd, out_path, feedback_seconds, channel)
+                fb = {"monitor_command": mon_argv, "pcap_out": out_path if kept_dir else None}
+                if dry_run:
+                    fb["dry_run"] = True
+                    entry["feedback"] = fb
+                else:
+                    fb["dry_run"] = False
+                    path_error = None
+                    try:
+                        lst = os.lstat(out_path)
+                        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+                            path_error = f"refusing non-regular feedback capture path: {out_path}"
+                        else:
+                            os.unlink(out_path)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as exc:
+                        path_error = f"cannot prepare feedback capture path: {exc.strerror or exc}"
+                    if path_error is not None:
+                        fb.update({
+                            "monitor_returncode": None, "monitor_timed_out": False,
+                            "monitor_error": path_error, "capture": out_path,
+                            "linktype": None, "records": 0, "parsed_frames": 0,
+                            "counts": {k: 0 for k in FEEDBACK_COUNTERS},
+                            "response_frames": 0, "beacons": 0, "malformed": 0,
+                            "bad_fcs": 0, "truncated_records": 0, "window_seconds": None,
+                            "anomalies": ["capture_path_refused"], "parse_error": path_error,
+                        })
+                    else:
+                        t_m0 = time.monotonic()
+                        mrc = None
+                        m_timed_out = False
+                        m_stderr = b""
+                        m_error = None
+                        try:
+                            mproc = subprocess.run(mon_argv, shell=False, capture_output=True,
+                                                   timeout=feedback_timeout)
+                            mrc = mproc.returncode
+                            m_stderr = mproc.stderr or b""
+                        except subprocess.TimeoutExpired as exc:
+                            m_timed_out = True
+                            m_stderr = exc.stderr or b""
+                        except OSError as exc:
+                            m_error = str(exc)
+                        m_dur = time.monotonic() - t_m0
+                        fb.update({
+                            "monitor_returncode": mrc,
+                            "monitor_timed_out": m_timed_out,
+                            "monitor_duration_s": round(m_dur, 6),
+                            "monitor_stderr_tail": m_stderr[-256:].decode("utf-8", errors="replace"),
+                        })
+                        if m_error is not None:
+                            fb["monitor_error"] = m_error
+                        capture_error = None
+                        try:
+                            lst = os.lstat(out_path)
+                            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+                                capture_error = f"capture is not a regular file: {out_path}"
+                            else:
+                                os.chmod(out_path, 0o600)
+                        except FileNotFoundError:
+                            capture_error = "monitor command produced no capture file"
+                        except OSError as exc:
+                            capture_error = f"cannot stat capture: {exc.strerror or exc}"
+                        if capture_error is None:
+                            fb.update(parse_feedback_pcap(out_path, window_seconds=feedback_seconds))
+                        else:
+                            fb.update({
+                                "capture": out_path, "linktype": None, "records": 0,
+                                "parsed_frames": 0, "counts": {k: 0 for k in FEEDBACK_COUNTERS},
+                                "response_frames": 0, "beacons": 0, "malformed": 0,
+                                "bad_fcs": 0, "truncated_records": 0, "window_seconds": None,
+                                "anomalies": ["capture_missing"], "parse_error": capture_error,
+                            })
+                            fb["capture_error"] = capture_error
+                        if not kept_dir:
+                            try:
+                                os.unlink(out_path)
+                            except OSError:
+                                pass
+                            fb["pcap_out"] = None
+                    entry["feedback"] = fb
+            counts[entry["classification"]] += 1
+            results.append(entry)
+    finally:
+        if tmp_dir:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
     jsonl_path = None
     if report_path:
@@ -708,11 +1116,19 @@ def run_corpus(manifest, out_dir, inject_cmd, channel=6, timeout=2.0, dry_run=Tr
             for r in results:
                 jf.write(json.dumps(r, sort_keys=True) + "\n")
 
+    anomaly_cases = sum(1 for r in results
+                        if r.get("feedback", {}).get("anomalies"))
     report = {
         "dry_run": dry_run,
         "inject_cmd": inject_cmd or DEFAULT_INJECT_CMD,
         "channel": channel,
         "timeout_s": timeout,
+        "feedback_enabled": feedback_enabled,
+        "monitor_cmd": monitor_cmd,
+        "feedback_seconds": feedback_seconds if feedback_enabled else None,
+        "feedback_timeout": feedback_timeout if feedback_enabled else None,
+        "feedback_pcap_dir": feedback_pcap_dir if feedback_enabled else None,
+        "feedback_anomaly_cases": anomaly_cases,
         "total_cases": len(results),
         "classification_counts": dict(sorted(counts.items())),
         "jsonl_path": jsonl_path,
@@ -738,6 +1154,17 @@ def build_parser():
     p.add_argument("--report", metavar="PATH", help="write JSON summary report to PATH and per-case JSONL to PATH.jsonl")
     p.add_argument("--dry-run", action="store_true", help="generate corpus and print plan without executing anything")
     p.add_argument("--allow-dfs-or-non-tx-channel", action="store_true", help="allow non-standard channels in dry-run planning")
+    p.add_argument("--monitor-cmd", metavar="CMD",
+                   help="feedback monitor template with {out}/{seconds}/{channel} (shlex-split, shell=False; "
+                        "must contain {out}); enables per-case feedback capture")
+    p.add_argument("--monitor-script", metavar="PATH",
+                   help="convenience feedback monitor: python3 PATH CHANNEL SECONDS OUT")
+    p.add_argument("--feedback-seconds", type=float, default=0.5,
+                   help="capture window passed to {seconds} (0.2..10, default 0.5; use whole seconds for t2u monitor)")
+    p.add_argument("--feedback-timeout", type=float, default=10.0,
+                   help="per-monitor-command timeout seconds (default 10)")
+    p.add_argument("--feedback-pcap-dir", metavar="DIR",
+                   help="keep per-case feedback captures as case-NNNNN.pcap (0600) in DIR")
     return p
 
 
@@ -755,23 +1182,46 @@ def main(argv=None):
         if args.inject_cmd and not args.dry_run:
             p.error("--channel is not a TX-allowed channel (1-13, 36-48, 149-165)")
 
+    if args.monitor_cmd and args.monitor_script:
+        p.error("give at most one of --monitor-cmd and --monitor-script")
+    if not (FEEDBACK_MIN_SECONDS <= args.feedback_seconds <= FEEDBACK_MAX_SECONDS):
+        p.error("--feedback-seconds must be between 0.2 and 10")
+    if args.feedback_timeout <= 0:
+        p.error("--feedback-timeout must be > 0")
+    monitor_cmd = args.monitor_cmd
+    if args.monitor_script:
+        monitor_cmd = shlex.join([sys.executable, args.monitor_script, "{channel}", "{seconds}", "{out}"])
+    if args.feedback_pcap_dir and monitor_cmd is None:
+        p.error("--feedback-pcap-dir requires --monitor-cmd or --monitor-script")
+    if monitor_cmd is not None:
+        try:
+            make_monitor_argv(monitor_cmd, "capture.pcap", args.feedback_seconds, args.channel)
+        except FuzzerError as exc:
+            p.error(str(exc))
+
     dry_run = bool(args.dry_run or not args.inject_cmd)
     try:
         manifest = generate_corpus(args.out, iterations=args.iterations, seed=args.seed)
         report = run_corpus(
             manifest, args.out, inject_cmd=args.inject_cmd, channel=args.channel,
             timeout=args.timeout, dry_run=dry_run, report_path=args.report,
+            monitor_cmd=monitor_cmd, feedback_seconds=args.feedback_seconds,
+            feedback_timeout=args.feedback_timeout, feedback_pcap_dir=args.feedback_pcap_dir,
         )
         print(
             f"corpus: {manifest['case_count']} cases in {args.out} "
             f"(seed={args.seed}, mutators={len(MUTATORS)})"
         )
         print(f"runner: dry_run={dry_run} counts={report['classification_counts']}")
+        if report["feedback_enabled"]:
+            print(f"feedback: seconds={args.feedback_seconds:g} anomaly_cases={report['feedback_anomaly_cases']}")
         if report["jsonl_path"]:
             print(f"reports: {args.report} and {report['jsonl_path']}")
         if dry_run:
             for r in report["results"][:10]:
                 print("  plan: " + shlex.join(r["command"]))
+                if r.get("feedback"):
+                    print("  monitor: " + shlex.join(r["feedback"]["monitor_command"]))
             if len(report["results"]) > 10:
                 print(f"  ... {len(report['results']) - 10} more planned commands (not executed)")
         return 0

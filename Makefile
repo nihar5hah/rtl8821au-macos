@@ -140,6 +140,7 @@ check: test build/t2u-sanitized build/t2u-tunnel build/t2u-tunnel-sanitized buil
 	python3 tests/test-swift-parse.py
 	python3 tests/test-lab-netsim.py
 	python3 tests/test-lab-console.py
+	python3 tests/test-lab-lure.py
 	./build/t2u-sanitized selftest
 	./build/t2u-tunnel selftest
 	./build/t2u-tunnel-sanitized selftest

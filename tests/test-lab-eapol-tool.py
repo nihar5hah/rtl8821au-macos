@@ -476,6 +476,203 @@ def test_cli():
         assert r.returncode == 0 and len(r.stdout.splitlines()) == 3
 
 
+def _read_classic_pcap(data):
+    magic = data[:4]
+    fmts = {b"\xd4\xc3\xb2\xa1": ("<", 1e6, 6), b"\xa1\xb2\xc3\xd4": (">", 1e6, 6),
+            b"\x4d\x3c\xb2\xa1": ("<", 1e9, 9), b"\xa1\xb2\x3c\x4d": (">", 1e9, 9)}
+    endian, scale, digits = fmts[magic]
+    gh = struct.unpack(endian + "IHHIIII", data[:24])
+    pos = 24
+    recs = []
+    while pos < len(data):
+        sec, frac, incl, orig = struct.unpack(endian + "IIII", data[pos:pos + 16])
+        pos += 16
+        body = data[pos:pos + incl]
+        assert len(body) == incl
+        pos += incl
+        recs.append((sec, frac, orig, body))
+    assert pos == len(data)
+    return magic, endian, scale, digits, gh, recs
+
+
+def test_filtered_pcap_export_pcap_input():
+    hs = fx.build_4way(pmkid=PMKID)
+    hs_recs = fx.handshake_records(hs)  # beacon + M1..M4 (radiotap)
+    # Non-EAPOL frames that must not be exported: management, plain IP data, protected data.
+    probe = fx.radiotap() + fx.mgmt_frame(4, b"\xff" * 6, STA, b"\xff" * 6,
+                                          bytes([0, 7]) + b"ProbeMe")
+    ip_hdr = (bytes([0x08, 0x01]) + b"\x00\x00" + AP + STA + AP + b"\x00\x00"
+              + b"\xaa\xaa\x03\x00\x00\x00\x08\x00" + b"IPDATA")
+    plain_ip = fx.radiotap() + ip_hdr
+    protected = fx.radiotap() + fx.data_frame(AP, STA, "ap", hs["m1"], protected=True)
+    # EAPOL-Logoff is an EAPOL frame (discovered, counted as eapol_logoff): keep it.
+    logoff = fx.radiotap() + fx.data_frame(AP, STA, "sta", fx.eapol_logoff())
+    # Expected exported bodies in capture order: M1..M4 + logoff.
+    interleaved = [hs_recs[0][1], probe, hs_recs[1][1], plain_ip, hs_recs[2][1], protected,
+                   hs_recs[3][1], hs_recs[4][1], logoff]
+    # Give each record a distinct timestamp (fractional) to verify exact preservation.
+    timed = []
+    for i, body in enumerate(interleaved):
+        timed.append((1000 + i + 0.125 * (i % 4), body))
+    pcap = fx.pcap_bytes([(ts, b) for ts, b in timed])
+    az, stats = mod.analyze_bytes(pcap, ESSID)
+    assert stats["records"] == len(timed)
+    s = {body for _ts, body in hs_recs[1:]}
+    s.add(logoff)
+    expected = [body for _ts, body in timed if body in s]
+    assert len(expected) == 5, len(expected)
+    assert [r["body"] for r in az.eapol_records] == expected
+    data, linktype = mod.filtered_pcap_bytes(az)
+    magic, endian, scale, digits, gh, out_recs = _read_classic_pcap(data)
+    assert magic == b"\xd4\xc3\xb2\xa1" and linktype == 127
+    assert gh == (0xA1B2C3D4, 2, 4, 0, 0, 65535, 127), gh
+    assert [r[3] for r in out_recs] == expected
+    # Exact original timestamps (seconds + microseconds) preserved.
+    src_by_body = {}
+    for ts, body in timed:
+        sec = int(ts)
+        src_by_body.setdefault(body, []).append((sec, int(round((ts - sec) * 1e6))))
+    assert [(r[0], r[1]) for r in out_recs] == [src_by_body[b][0] for b in expected]
+    # Round-trip: the filtered capture has all four messages + logoff, and yields the same hashes.
+    az2, stats2 = mod.analyze_bytes(data, ESSID)
+    assert stats2["records"] == 5 and stats2["msg_counts"] == {"M1": 1, "M2": 1, "M3": 1, "M4": 1}
+    assert stats2["eapol_logoff"] == 1 and stats2["protected_data"] == 0
+    assert mod.extract_hashes(az2)[0] == mod.extract_hashes(az)[0]
+    # Header-only export when no EAPOL frame is present (beacon only).
+    az_empty, _ = mod.analyze_bytes(fx.pcap_bytes([hs_recs[0]]))
+    empty_pcap, lt = mod.filtered_pcap_bytes(az_empty)
+    assert lt == 127 and len(empty_pcap) == 24
+    assert _read_classic_pcap(empty_pcap)[5] == []
+    # Big-endian nanosecond input: header and raw timestamps are preserved.
+    ns = fx.pcap_bytes([(ts, b) for ts, b in timed], endian=">", nano=True)
+    az_ns, st_ns = mod.analyze_bytes(ns, ESSID)
+    assert st_ns["endian"] == ">" and st_ns["timestamps"] == "ns"
+    data_ns, lt_ns = mod.filtered_pcap_bytes(az_ns)
+    magic_ns, endian_ns, scale_ns, _d, gh_ns, recs_ns = _read_classic_pcap(data_ns)
+    assert magic_ns == b"\xa1\xb2\x3c\x4d" and endian_ns == ">" and scale_ns == 1e9 and lt_ns == 127
+    assert gh_ns == (0xA1B23C4D, 2, 4, 0, 0, 65535, 127)
+    assert [r[3] for r in recs_ns] == expected
+    src_ns = {}
+    for ts, body in timed:
+        sec = int(ts)
+        src_ns.setdefault(body, []).append((sec, int(round((ts - sec) * 1e9))))
+    assert [(r[0], r[1]) for r in recs_ns] == [src_ns[b][0] for b in expected]
+    # Raw 802.11 (DLT 105): radiotap is stripped by the input, linktype 105 is kept.
+    raw_recs = [(ts, body[len(fx.radiotap()):]) for ts, body in timed
+                if body in s or body in {probe, plain_ip, protected}]
+    az_raw, st_raw = mod.analyze_bytes(fx.pcap_bytes(raw_recs, linktype=105), ESSID)
+    assert st_raw["linktype"] == 105 and st_raw["msg_counts"]["M2"] == 1
+    data_raw, lt_raw = mod.filtered_pcap_bytes(az_raw)
+    _, _, _, _, gh_raw, recs_raw = _read_classic_pcap(data_raw)
+    assert lt_raw == 105 and gh_raw[6] == 105
+    raw_expected = [body[len(fx.radiotap()):] for ts, body in timed if body in s]
+    assert [r[3] for r in recs_raw] == raw_expected
+
+
+def test_filtered_pcap_export_ndjson():
+    hs = fx.build_4way(pmkid=PMKID)
+    recs = fx.handshake_records(hs, with_beacon=True)
+    lines = [json.dumps({"type": "beacon", "bssid": mod.mac_str(AP),
+                         "ssid": ESSID.decode(), "channel": 6})]
+    for i, (ts, body) in enumerate(recs[1:]):
+        lines.append(json.dumps({"type": "frame", "ts": 50 + i * 0.25, "hex": body.hex()}))
+    # A non-EAPOL raw management frame in the same NDJSON must not be exported.
+    lines.append(json.dumps({"type": "frame", "ts": 60.0,
+                             "hex": (fx.radiotap() + fx.beacon_frame(AP, b"Other")).hex()}))
+    az, stats = mod.analyze_bytes(("\n".join(lines) + "\n").encode(), ESSID)
+    assert stats["linktype"] == "ndjson"
+    data, linktype = mod.filtered_pcap_bytes(az)
+    magic, endian, _scale, _d, gh, out_recs = _read_classic_pcap(data)
+    assert magic == b"\xd4\xc3\xb2\xa1" and endian == "<" and linktype == 127
+    assert gh == (0xA1B2C3D4, 2, 4, 0, 0, 65535, 127)
+    assert [r[3] for r in out_recs] == [body for _ts, body in recs[1:]]
+    assert [r[0] for r in out_recs] == [50, 50, 50, 50] and [r[1] for r in out_recs] == [0, 250000, 500000, 750000]
+    # Raw MPDU hex input (no radiotap): DLT 105 with the raw frames copied verbatim.
+    raw_line = json.dumps({"type": "frame", "hex": fx.data_frame(AP, STA, "sta", hs["m2"]).hex()})
+    az_r, _ = mod.analyze_bytes((raw_line + "\n").encode(), ESSID)
+    data_r, lt_r = mod.filtered_pcap_bytes(az_r)
+    _, _, _, _, gh_r, recs_r = _read_classic_pcap(data_r)
+    assert lt_r == 105 and gh_r[6] == 105 and len(recs_r) == 1
+    assert recs_r[0][3] == fx.data_frame(AP, STA, "sta", hs["m2"])
+    # Mixed radiotap + raw MPDU NDJSON cannot be represented by one DLT: clear error.
+    mixed = "\n".join([
+        json.dumps({"type": "frame", "hex": recs[1][1].hex()}),
+        raw_line,
+    ]) + "\n"
+    az_m, _ = mod.analyze_bytes(mixed.encode(), ESSID)
+    try:
+        mod.filtered_pcap_bytes(az_m)
+        raise AssertionError("mixed NDJSON linktypes were accepted")
+    except mod.EapolError as exc:
+        assert "mix linktypes" in str(exc), str(exc)
+    # No EAPOL frames in NDJSON: header-only DLT 127 capture.
+    only_beacon = json.dumps({"type": "frame", "hex": (fx.radiotap() + fx.beacon_frame(AP, b"X")).hex()})
+    az_b, _ = mod.analyze_bytes((only_beacon + "\n").encode())
+    data_b, lt_b = mod.filtered_pcap_bytes(az_b)
+    assert lt_b == 127 and len(data_b) == 24 and _read_classic_pcap(data_b)[5] == []
+
+
+def test_pcap_out_cli():
+    hs = fx.build_4way(pmkid=PMKID)
+    pcap = fx.pcap_bytes(fx.handshake_records(hs))
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        pcap_path = td / "cap.pcap"
+        pcap_path.write_bytes(pcap)
+        out_pcap = td / "eapol.pcap"
+        hashes = td / "hashes.22000"
+        r = subprocess.run([sys.executable, str(TOOL), "extract", str(pcap_path),
+                            "--out", str(hashes), "--pcap-out", str(out_pcap)],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        assert stat.S_IMODE(os.stat(out_pcap).st_mode) == 0o600
+        assert "pcap_out=4" in r.stderr and "sessions=1" in r.stderr
+        magic, _e, _s, _d, gh, recs = _read_classic_pcap(out_pcap.read_bytes())
+        assert magic == b"\xd4\xc3\xb2\xa1" and gh[6] == 127 and len(recs) == 4
+        assert len(hashes.read_text().splitlines()) == 3
+        # Existing 0644 output is tightened to 0600 on overwrite.
+        out_pcap.chmod(0o644)
+        r = subprocess.run([sys.executable, str(TOOL), "extract", str(pcap_path),
+                            "--pcap-out", str(out_pcap), "--format", "json", "--quiet"],
+                           capture_output=True, text=True)
+        assert r.returncode == 0 and r.stderr == "", r.stderr
+        assert stat.S_IMODE(os.stat(out_pcap).st_mode) == 0o600
+        report = json.loads(r.stdout)
+        assert report["pcap_out"] == {"path": str(out_pcap), "frames": 4, "linktype": 127}
+        assert report["pcap_out"]["frames"] == len(report["sessions"][0]["messages"])
+        # Symlink output is refused and the target is untouched.
+        victim = td / "victim.pcap"
+        victim.write_bytes(b"keep")
+        link = td / "link.pcap"
+        link.symlink_to(victim)
+        r = subprocess.run([sys.executable, str(TOOL), "extract", str(pcap_path),
+                            "--pcap-out", str(link)], capture_output=True, text=True)
+        assert r.returncode == 2 and "symlink" in r.stderr, r.stderr
+        assert victim.read_bytes() == b"keep"
+        # '-' is refused for --pcap-out (and no hashes are printed).
+        r = subprocess.run([sys.executable, str(TOOL), "extract", str(pcap_path),
+                            "--pcap-out", "-"], capture_output=True, text=True)
+        assert r.returncode == 2 and "--pcap-out" in r.stderr and r.stdout == ""
+        # NDJSON input via stdin: export works; mixed linktypes exit 2 with a clear error.
+        lines = [json.dumps({"type": "frame", "ts": 1.0 + i * 0.1, "hex": body.hex()})
+                 for i, (_ts, body) in enumerate(fx.handshake_records(hs, with_beacon=False))]
+        ndjson_path = td / "cap.ndjson"
+        ndjson_path.write_text("\n".join(lines) + "\n")
+        out_ndjson = td / "from-ndjson.pcap"
+        r = subprocess.run([sys.executable, str(TOOL), "extract", str(ndjson_path),
+                            "--essid", "LabNet", "--pcap-out", str(out_ndjson), "--quiet"],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        _, _, _, _, gh_n, recs_n = _read_classic_pcap(out_ndjson.read_bytes())
+        assert gh_n[6] == 127 and len(recs_n) == 4
+        mixed_path = td / "mixed.ndjson"
+        mixed_path.write_text("\n".join(lines + [json.dumps(
+            {"type": "frame", "hex": fx.data_frame(AP, STA, "sta", hs["m2"]).hex()})]) + "\n")
+        r = subprocess.run([sys.executable, str(TOOL), "extract", str(mixed_path),
+                            "--pcap-out", str(td / "mixed.pcap")], capture_output=True, text=True)
+        assert r.returncode == 2 and "mix linktypes" in r.stderr, r.stderr
+
+
 def main():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for fn in tests:
