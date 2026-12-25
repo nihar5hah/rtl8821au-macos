@@ -712,6 +712,57 @@ class CommandArgs(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, (binary, args))
                 self.assertNotIn(b"interface_claimed", result.stdout)
 
+    def test_repeater_and_wds_arguments(self):
+        root = Path(__file__).resolve().parents[1]
+        for binary in ("t2u", "t2u-sanitized"):
+            # Valid commands stop before USB at passphrase prompt (no TTY) or fd validation.
+            for args in (
+                ["repeater", "unused", "UpNet", "LocalNet", "36"],
+                ["repeater", "unused", "UpNet", "LocalNet", "--open"],
+                ["repeater", "unused", "UpNet", "LocalNet", "36", "--wds"],
+                ["wpa-test", "unused", "MyNet", "36", "--wds"],
+            ):
+                res = subprocess.run([root / "build" / binary, *args],
+                    stdin=subprocess.DEVNULL, capture_output=True, start_new_session=True, timeout=3)
+                self.assertEqual(res.returncode, 1, (binary, args, res.stderr))
+                self.assertNotIn(b"interface_claimed", res.stdout)
+            with tempfile.NamedTemporaryFile() as reg:
+                reg.write(b"secretpass\n")
+                reg.flush()
+                fd = reg.fileno()
+                # Remap to fd >= 3 via pass_fds (usually already >= 3).
+                if fd >= 3:
+                    res = subprocess.run(
+                        [root / "build" / binary, "repeater", "unused", "UpNet", "LocalNet",
+                         "36", "--open", "--ap-passphrase-fd", str(fd)],
+                        stdin=subprocess.DEVNULL, pass_fds=(fd,), capture_output=True, timeout=3)
+                    self.assertEqual(res.returncode, 1, (binary, res.stderr))
+                    self.assertNotIn(b"interface_claimed", res.stdout)
+            # Invalid repeater / DFS / WDS combinations must fail with exit code 2.
+            for args in (
+                ["repeater", "unused", "UpNet", "LocalNet", "52"],
+                ["repeater", "unused", "UpNet", "LocalNet", "100"],
+                ["repeater", "unused", "UpNet", "LocalNet", "144"],
+                ["repeater", "unused", "UpNet", "LocalNet", "14"],
+                ["repeater", "unused", "", "LocalNet", "36"],
+                ["repeater", "unused", "UpNet", "", "36"],
+                ["repeater", "unused", "UpNet", "LocalNet", "36", "--dfs-client"],
+                ["repeater", "unused", "UpNet", "LocalNet", "36", "--ap-open", "--ap-passphrase-fd", "3"],
+                ["repeater", "unused", "UpNet", "LocalNet", "36", "--passphrase-fd", "3", "--ap-passphrase-fd", "3"],
+                ["repeater", "unused", "UpNet", "LocalNet", "36", "--wpa2-wpa3"],
+                ["repeater", "unused", "UpNet", "LocalNet", "36", "--csa", "5:44"],
+                ["repeater", "unused", "UpNet"],
+                ["wpa-test", "unused", "MyNet", "36", "--ap-open"],
+                ["wpa-test", "unused", "MyNet", "36", "--ap-passphrase-fd", "3"],
+                ["monitor", "unused", "36", "1", "out.pcap", "--wds"],
+                ["ap-local", "unused", "MyAp", "36", "--wds"],
+                ["survey", "unused", "36", "1", "--wds"],
+            ):
+                res = subprocess.run([root / "build" / binary, *args],
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=3)
+                self.assertEqual(res.returncode, 2, (binary, args))
+                self.assertNotIn(b"interface_claimed", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
