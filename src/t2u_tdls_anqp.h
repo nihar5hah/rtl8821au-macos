@@ -532,8 +532,71 @@ static void anqpPrintSanitized(const char *s) {
     putchar((*p >= 0x20 && *p < 0x7f) ? *p : '?');
 }
 
+static unsigned char anqpToLower(unsigned char c) {
+  return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + ('a' - 'A')) : c;
+}
+
+static bool anqpValidRealmArg(const char *s) {
+  if (!s || !*s) return false;
+  size_t len = strlen(s);
+  if (len > 127 || s[0] == '.' || s[len - 1] == '.') return false;
+  for (size_t i = 0; i < len; i++) {
+    unsigned char c = (unsigned char)s[i];
+    if (c <= 0x20 || c >= 0x7f || c == ';') return false;
+  }
+  return true;
+}
+
+// Case-insensitive exact or subdomain match against a single domain/realm label string.
+static bool anqpSingleRealmMatches(const char *cand, size_t candLen, const char *target) {
+  size_t tLen = strlen(target);
+  if (!candLen || !tLen || candLen < tLen) return false;
+  if (candLen > tLen && cand[candLen - tLen - 1] != '.') return false;
+  size_t off = candLen - tLen;
+  for (size_t i = 0; i < tLen; i++)
+    if (anqpToLower((unsigned char)cand[off + i]) != anqpToLower((unsigned char)target[i]))
+      return false;
+  return true;
+}
+
+// Supports semicolon-delimited NAI Realm lists (RFC 7542 / Hotspot 2.0).
+static bool anqpRealmListMatches(const char *list, const char *target) {
+  if (!list || !*list || !target || !*target) return false;
+  const char *p = list;
+  while (*p) {
+    const char *sep = strchr(p, ';');
+    size_t len = sep ? (size_t)(sep - p) : strlen(p);
+    if (anqpSingleRealmMatches(p, len, target)) return true;
+    if (!sep) break;
+    p = sep + 1;
+  }
+  return false;
+}
+
+struct AnqpPasspointMatch {
+  bool realmMatch;
+  bool roamingOiPresent;
+  bool matched;
+};
+
+static struct AnqpPasspointMatch anqpMatchPasspoint(const struct AnqpBeaconInfo *bi,
+                                                    const struct AnqpResult *r,
+                                                    const char *realm) {
+  struct AnqpPasspointMatch m = {0};
+  m.roamingOiPresent = (r && r->oiCount > 0) || (bi && bi->rcOiCount > 0);
+  if (!realm || !*realm || !r) return m;
+  for (unsigned i = 0; i < r->domainCount && !m.realmMatch; i++)
+    if (anqpSingleRealmMatches(r->domains[i], strlen(r->domains[i]), realm))
+      m.realmMatch = true;
+  for (unsigned i = 0; i < r->realmCount && !m.realmMatch; i++)
+    if (anqpRealmListMatches(r->realms[i].name, realm))
+      m.realmMatch = true;
+  m.matched = m.realmMatch;
+  return m;
+}
+
 static void anqpPrintSummary(const uint8_t bssid[6], const struct AnqpBeaconInfo *bi,
-                             const struct AnqpResult *r) {
+                             const struct AnqpResult *r, const char *passpointRealm) {
   printf("anqp bssid=%02x:%02x:%02x:%02x:%02x:%02x", bssid[0], bssid[1], bssid[2],
          bssid[3], bssid[4], bssid[5]);
   if (bi && bi->hasInterworking) {
@@ -552,6 +615,11 @@ static void anqpPrintSummary(const uint8_t bssid[6], const struct AnqpBeaconInfo
       putchar(i ? ',' : '=');
       anqpPrintOiHex(bi->rcOi[i], bi->rcOiLen[i]);
     }
+  }
+  if (passpointRealm && *passpointRealm) {
+    struct AnqpPasspointMatch pm = anqpMatchPasspoint(bi, r, passpointRealm);
+    printf(" passpoint_match=%s roaming_oi=%s", pm.matched ? "true" : "false",
+           pm.roamingOiPresent ? "yes" : "no");
   }
   putchar('\n');
   if (!r) return;
@@ -612,7 +680,7 @@ static void anqpPrintSummary(const uint8_t bssid[6], const struct AnqpBeaconInfo
 }
 
 static void anqpPrintJson(const uint8_t bssid[6], const struct AnqpBeaconInfo *bi,
-                          const struct AnqpResult *r) {
+                          const struct AnqpResult *r, const char *passpointRealm) {
   printf("{\"type\":\"anqp\",\"bssid\":\"%02x:%02x:%02x:%02x:%02x:%02x\"",
          bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5]);
   printf(",\"interworking\":%s,\"anqp_advertised\":%s",
@@ -665,7 +733,13 @@ static void anqpPrintJson(const uint8_t bssid[6], const struct AnqpBeaconInfo *b
     if (i) putchar(',');
     jsonPrintEscaped((const uint8_t *)r->domains[i], strlen(r->domains[i]));
   }
-  fputs("]}\n", stdout);
+  putchar(']');
+  if (passpointRealm && *passpointRealm) {
+    struct AnqpPasspointMatch pm = anqpMatchPasspoint(bi, r, passpointRealm);
+    printf(",\"passpoint_match\":%s,\"roaming_oi_present\":%s",
+           pm.matched ? "true" : "false", pm.roamingOiPresent ? "true" : "false");
+  }
+  fputs("}\n", stdout);
 }
 
 // ---------------- 802.11z TDLS (Tunneled Direct Link Setup) ----------------
@@ -859,11 +933,19 @@ static size_t tdlsBuildDiscoveryReq(const uint8_t bssid[6], const uint8_t initSt
 }
 
 // Direct Public Action TDLS Discovery Response (ToDS=0/FromDS=0, Cat 4 Action 14, no FCS).
-static size_t tdlsBuildDiscoveryResp(const uint8_t bssid[6], const uint8_t initSta[6],
-                                     const uint8_t respSta[6], uint8_t dialogToken,
-                                     uint8_t *out, size_t cap) {
-  const size_t total = 24u + 3u + 2u + 20u;
-  if (!bssid || !initSta || !respSta || !out || cap < total) return 0;
+// Includes optional RSN IE (48), Timeout Interval IE (56, TPK Key Lifetime), and Link ID IE (101).
+static size_t tdlsBuildDiscoveryRespEx(const uint8_t bssid[6], const uint8_t initSta[6],
+                                       const uint8_t respSta[6], uint8_t dialogToken,
+                                       const uint8_t *rsnIe, size_t rsnLen, uint32_t lifetimeSec,
+                                       uint8_t *out, size_t cap) {
+  if (!bssid || !initSta || !respSta || !out) return 0;
+  if (rsnIe || rsnLen) {
+    if (!rsnIe || rsnLen < 22 || rsnLen > TDLS_MAX_IE_LEN ||
+        rsnIe[0] != WLAN_EID_RSN || rsnIe[1] != rsnLen - 2)
+      return 0;
+  }
+  const size_t total = 24u + 3u + 2u + rsnLen + 7u + 20u;
+  if (cap < total) return 0;
   memset(out, 0, total);
   out[0] = 0xd0;
   memcpy(out + 4, initSta, 6);
@@ -873,8 +955,147 @@ static size_t tdlsBuildDiscoveryResp(const uint8_t bssid[6], const uint8_t initS
   out[25] = WLAN_TDLS_DISCOVERY_RESPONSE;
   out[26] = dialogToken;
   WPA_PUT_LE16(out + 27, 0x0431); // Capability (ESS | Privacy | ShortSlot)
-  tdlsBuildLinkIdIe(bssid, initSta, respSta, out + 29);
-  return total;
+  size_t off = 29;
+  if (rsnLen) { memcpy(out + off, rsnIe, rsnLen); off += rsnLen; }
+  off += tdlsBuildTimeoutIe(lifetimeSec, out + off);
+  off += tdlsBuildLinkIdIe(bssid, initSta, respSta, out + off);
+  return off;
+}
+
+static size_t tdlsBuildDiscoveryResp(const uint8_t bssid[6], const uint8_t initSta[6],
+                                     const uint8_t respSta[6], uint8_t dialogToken,
+                                     uint8_t *out, size_t cap) {
+  return tdlsBuildDiscoveryRespEx(bssid, initSta, respSta, dialogToken,
+                                  NULL, 0, TDLS_DEFAULT_LIFETIME_SEC, out, cap);
+}
+
+// TDLS Channel Switch Request (Cat 12 Action 5) / Response (Cat 12 Action 6) per IEEE 802.11z.
+// Regulatory invariant: target channel MUST be a non-DFS apChannel().
+struct TdlsChanSwitch {
+  uint8_t action;
+  uint8_t targetChannel;
+  uint8_t regClass;
+  uint16_t statusCode;
+  bool hasSecChanOffset;
+  uint8_t secChanOffset; // 0=none, 1=above, 3=below
+  bool hasTiming;
+  uint16_t switchTimeUs;
+  uint16_t switchTimeoutUs;
+  const uint8_t *linkIdIe;
+  size_t linkIdLen;
+};
+
+static uint8_t tdlsRegClassForChannel(unsigned ch) {
+  if (!apChannel(ch)) return 0;
+  if (band24(ch)) return 81;
+  if (ch >= 36 && ch <= 48) return 115;
+  if (ch >= 149 && ch <= 165) return 125;
+  return 0;
+}
+
+static size_t tdlsBuildChanSwitchReq(const struct TdlsPeer *p, unsigned targetChannel,
+                                     uint8_t secChanOffset, uint16_t switchTimeUs,
+                                     uint16_t switchTimeoutUs, uint8_t *out, size_t cap) {
+  uint8_t regClass = tdlsRegClassForChannel(targetChannel);
+  if (!p || !out || !regClass || secChanOffset > 3 || secChanOffset == 2 ||
+      !switchTimeUs || switchTimeoutUs < switchTimeUs)
+    return 0;
+  const size_t total = 8u + 3u + 2u + 20u + (secChanOffset ? 3u : 0u) + 6u;
+  if (cap < total) return 0;
+  const uint8_t *initSta = p->initiator ? p->ownMac : p->peerMac;
+  const uint8_t *respSta = p->initiator ? p->peerMac : p->ownMac;
+  size_t off = 0;
+  memcpy(out + off, tdlsSnapHdr, 8); off += 8;
+  out[off++] = TDLS_RFTYPE;
+  out[off++] = TDLS_CAT_ACTION;
+  out[off++] = WLAN_TDLS_CHANNEL_SWITCH_REQUEST;
+  out[off++] = (uint8_t)targetChannel;
+  out[off++] = regClass;
+  off += tdlsBuildLinkIdIe(p->bssid, initSta, respSta, out + off);
+  if (secChanOffset) {
+    out[off++] = WLAN_EID_SECONDARY_CHANNEL_OFFSET;
+    out[off++] = 1;
+    out[off++] = secChanOffset;
+  }
+  out[off++] = WLAN_EID_CHANNEL_SWITCH_TIMING;
+  out[off++] = 4;
+  WPA_PUT_LE16(out + off, switchTimeUs); off += 2;
+  WPA_PUT_LE16(out + off, switchTimeoutUs); off += 2;
+  return off;
+}
+
+static size_t tdlsBuildChanSwitchResp(const struct TdlsPeer *p, uint16_t statusCode,
+                                      uint16_t switchTimeUs, uint16_t switchTimeoutUs,
+                                      uint8_t *out, size_t cap) {
+  if (!p || !out) return 0;
+  bool includeTiming = (statusCode == 0) || switchTimeUs || switchTimeoutUs;
+  if (includeTiming && (!switchTimeUs || switchTimeoutUs < switchTimeUs)) return 0;
+  const size_t total = 8u + 3u + 2u + 20u + (includeTiming ? 6u : 0u);
+  if (cap < total) return 0;
+  const uint8_t *initSta = p->initiator ? p->ownMac : p->peerMac;
+  const uint8_t *respSta = p->initiator ? p->peerMac : p->ownMac;
+  size_t off = 0;
+  memcpy(out + off, tdlsSnapHdr, 8); off += 8;
+  out[off++] = TDLS_RFTYPE;
+  out[off++] = TDLS_CAT_ACTION;
+  out[off++] = WLAN_TDLS_CHANNEL_SWITCH_RESPONSE;
+  WPA_PUT_LE16(out + off, statusCode); off += 2;
+  off += tdlsBuildLinkIdIe(p->bssid, initSta, respSta, out + off);
+  if (includeTiming) {
+    out[off++] = WLAN_EID_CHANNEL_SWITCH_TIMING;
+    out[off++] = 4;
+    WPA_PUT_LE16(out + off, switchTimeUs); off += 2;
+    WPA_PUT_LE16(out + off, switchTimeoutUs); off += 2;
+  }
+  return off;
+}
+
+static int tdlsParseChanSwitch(const uint8_t *payload, size_t len, struct TdlsChanSwitch *out) {
+  if (!payload || !out || len < 13) return -1;
+  if (memcmp(payload, tdlsSnapHdr, 8) || payload[8] != TDLS_RFTYPE || payload[9] != TDLS_CAT_ACTION)
+    return -1;
+  memset(out, 0, sizeof(*out));
+  out->action = payload[10];
+  size_t off = 11;
+  if (out->action == WLAN_TDLS_CHANNEL_SWITCH_REQUEST) {
+    out->targetChannel = payload[off++];
+    out->regClass = payload[off++];
+    if (!apChannel(out->targetChannel)) return -1;
+  } else if (out->action == WLAN_TDLS_CHANNEL_SWITCH_RESPONSE) {
+    out->statusCode = WPA_GET_LE16(payload + off); off += 2;
+  } else {
+    return -1;
+  }
+  for (; off < len;) {
+    if (len - off < 2) return -1;
+    uint8_t id = payload[off], elen = payload[off + 1];
+    if (elen > len - off - 2) return -1;
+    const uint8_t *val = payload + off + 2;
+    if (id == WLAN_EID_LINK_ID) {
+      if (elen != 18) return -1;
+      out->linkIdIe = payload + off;
+      out->linkIdLen = 2u + elen;
+    } else if (id == WLAN_EID_SECONDARY_CHANNEL_OFFSET) {
+      if (elen != 1 || val[0] > 3 || val[0] == 2) return -1;
+      out->hasSecChanOffset = true;
+      out->secChanOffset = val[0];
+    } else if (id == WLAN_EID_CHANNEL_SWITCH_TIMING) {
+      if (elen != 4) return -1;
+      out->hasTiming = true;
+      out->switchTimeUs = WPA_GET_LE16(val);
+      out->switchTimeoutUs = WPA_GET_LE16(val + 2);
+    }
+    off += 2u + elen;
+  }
+  if (!out->linkIdIe || out->linkIdLen != 20) return -1;
+  if (out->action == WLAN_TDLS_CHANNEL_SWITCH_REQUEST) {
+    if (!out->hasTiming || !out->switchTimeUs || out->switchTimeoutUs < out->switchTimeUs)
+      return -1;
+  } else if (out->statusCode == 0) {
+    if (!out->hasTiming || !out->switchTimeUs || out->switchTimeoutUs < out->switchTimeUs)
+      return -1;
+  }
+  return 0;
 }
 
 static size_t tdlsBuildSetupReq(struct TdlsPeer *p, uint8_t *out, size_t cap) {
@@ -1101,8 +1322,12 @@ static int tdlsProcessEncapFrame(struct TdlsPeer *p, const uint8_t *srcMac,
     return 0;
   if (f.action == WLAN_TDLS_DISCOVERY_REQUEST) {
     if (!tdlsLinkIdMatches(f.linkIdIe, f.linkIdLen, p->bssid, p->peerMac, p->ownMac)) return 0;
-    size_t n = tdlsBuildDiscoveryResp(p->bssid, p->peerMac, p->ownMac, f.dialogToken,
-                                      p->pendingTx, sizeof(p->pendingTx));
+    uint8_t defaultRsn[22];
+    const uint8_t *rsn = p->ownRsnLen ? p->ownRsn : defaultRsn;
+    size_t rsnLen = p->ownRsnLen ? p->ownRsnLen : tdlsBuildRsnIe(defaultRsn);
+    size_t n = tdlsBuildDiscoveryRespEx(p->bssid, p->peerMac, p->ownMac, f.dialogToken,
+                                        rsn, rsnLen, p->lifetimeSec,
+                                        p->pendingTx, sizeof(p->pendingTx));
     if (!n) return 0;
     p->pendingTxLen = n;
     p->pendingTxDirect = true;
@@ -1481,7 +1706,19 @@ static int tdlsAnqpSelftest(void) {
   memcpy(discResp, respP.pendingTx, dresLen);
   WPA_PUT_LE32(discResp + dresLen, (uint32_t)crc32(0, discResp, (uInt)dresLen));
   struct TdlsParsedFrame dpf;
-  if (tdlsParseDiscoveryResp(discResp, dresLen + 4, own, bssid, true, &dpf) || dpf.dialogToken != 3)
+  if (tdlsParseDiscoveryResp(discResp, dresLen + 4, own, bssid, true, &dpf) || dpf.dialogToken != 3 ||
+      !dpf.rsnIe || dpf.rsnLen != 22 || !tdlsValidRsnIe(dpf.rsnIe, dpf.rsnLen) ||
+      !dpf.timeoutIe || dpf.timeoutLen != 7 || dpf.timeoutIe[2] != 2 ||
+      WPA_GET_LE32(dpf.timeoutIe + 3) != 3600)
+    return 1;
+  // Also verify tdlsBuildDiscoveryResp() omits RSN when unconfigured but keeps Timeout + Link ID.
+  uint8_t discRespNoRsn[128];
+  size_t nrLen = tdlsBuildDiscoveryResp(bssid, own, peerMac, 4, discRespNoRsn, sizeof(discRespNoRsn));
+  if (!nrLen) return 1;
+  WPA_PUT_LE32(discRespNoRsn + nrLen, (uint32_t)crc32(0, discRespNoRsn, (uInt)nrLen));
+  if (tdlsParseDiscoveryResp(discRespNoRsn, nrLen + 4, own, bssid, true, &dpf) ||
+      dpf.rsnIe != NULL || !dpf.timeoutIe || dpf.timeoutLen != 7 ||
+      WPA_GET_LE32(dpf.timeoutIe + 3) != TDLS_DEFAULT_LIFETIME_SEC)
     return 1;
   respP.pendingTxLen = 0;
 
@@ -1652,6 +1889,69 @@ static int tdlsAnqpSelftest(void) {
   tdlsClearPeer(&initP);
   tdlsClearPeer(&respP);
 
+  // 5b. TDLS Channel Switch Request (Action 5) / Response (Action 6) & non-DFS enforcement.
+  {
+    struct TdlsPeer csInit = {.initiator = true}, csResp = {.initiator = false};
+    memcpy(csInit.bssid, bssid, 6); memcpy(csInit.ownMac, own, 6); memcpy(csInit.peerMac, peerMac, 6);
+    memcpy(csResp.bssid, bssid, 6); memcpy(csResp.ownMac, peerMac, 6); memcpy(csResp.peerMac, own, 6);
+    uint8_t csBuf[128];
+    struct TdlsChanSwitch cs;
+    // Refuse DFS and invalid target channels.
+    if (tdlsBuildChanSwitchReq(&csInit, 52, 0, 1000, 4000, csBuf, sizeof(csBuf)) ||
+        tdlsBuildChanSwitchReq(&csInit, 64, 0, 1000, 4000, csBuf, sizeof(csBuf)) ||
+        tdlsBuildChanSwitchReq(&csInit, 100, 0, 1000, 4000, csBuf, sizeof(csBuf)) ||
+        tdlsBuildChanSwitchReq(&csInit, 144, 0, 1000, 4000, csBuf, sizeof(csBuf)) ||
+        tdlsBuildChanSwitchReq(&csInit, 14, 0, 1000, 4000, csBuf, sizeof(csBuf)) ||
+        tdlsBuildChanSwitchReq(&csInit, 36, 2, 1000, 4000, csBuf, sizeof(csBuf)) ||
+        tdlsBuildChanSwitchReq(&csInit, 36, 0, 5000, 4000, csBuf, sizeof(csBuf)))
+      return 1;
+    size_t csReqLen = tdlsBuildChanSwitchReq(&csInit, 149, 1, 1200, 4800, csBuf, sizeof(csBuf));
+    if (!csReqLen || csBuf[10] != WLAN_TDLS_CHANNEL_SWITCH_REQUEST ||
+        tdlsParseChanSwitch(csBuf, csReqLen, &cs) ||
+        cs.targetChannel != 149 || cs.regClass != 125 || !cs.hasSecChanOffset ||
+        cs.secChanOffset != 1 || !cs.hasTiming || cs.switchTimeUs != 1200 ||
+        cs.switchTimeoutUs != 4800 || !tdlsLinkIdMatches(cs.linkIdIe, cs.linkIdLen, bssid, own, peerMac))
+      return 1;
+    // Parser must also reject DFS target channel on wire and truncated IE.
+    csBuf[11] = 52;
+    if (!tdlsParseChanSwitch(csBuf, csReqLen, &cs)) return 1;
+    csBuf[11] = 149;
+    if (!tdlsParseChanSwitch(csBuf, csReqLen - 1, &cs)) return 1;
+    size_t csRespLen = tdlsBuildChanSwitchResp(&csResp, 0, 1500, 5000, csBuf, sizeof(csBuf));
+    if (!csRespLen || csBuf[10] != WLAN_TDLS_CHANNEL_SWITCH_RESPONSE ||
+        tdlsParseChanSwitch(csBuf, csRespLen, &cs) ||
+        cs.statusCode != 0 || !cs.hasTiming || cs.switchTimeUs != 1500 ||
+        cs.switchTimeoutUs != 5000 || !tdlsLinkIdMatches(cs.linkIdIe, cs.linkIdLen, bssid, own, peerMac))
+      return 1;
+    size_t csDeclLen = tdlsBuildChanSwitchResp(&csResp, 37, 0, 0, csBuf, sizeof(csBuf));
+    if (!csDeclLen || tdlsParseChanSwitch(csBuf, csDeclLen, &cs) ||
+        cs.statusCode != 37 || cs.hasTiming)
+      return 1;
+  }
+
+  // 5c. Passpoint / 802.11u realm + roaming OI matching.
+  {
+    if (!anqpValidRealmArg("corp.example") || anqpValidRealmArg("") ||
+        anqpValidRealmArg(".corp.example") || anqpValidRealmArg("corp.example.") ||
+        anqpValidRealmArg("a b.example") || anqpValidRealmArg("a;b.example"))
+      return 1;
+    struct AnqpPasspointMatch pm = anqpMatchPasspoint(&bi, &ar, "CORP.EXAMPLE");
+    if (!pm.matched || !pm.realmMatch || !pm.roamingOiPresent) return 1;
+    pm = anqpMatchPasspoint(&bi, &ar, "example");
+    if (!pm.matched || !pm.realmMatch) return 1;
+    pm = anqpMatchPasspoint(&bi, &ar, "orp.example");
+    if (pm.matched || pm.realmMatch || !pm.roamingOiPresent) return 1;
+    pm = anqpMatchPasspoint(&bi, &ar, "other.net");
+    if (pm.matched || pm.realmMatch || !pm.roamingOiPresent) return 1;
+    struct AnqpResult naiOnly = {0};
+    naiOnly.realmCount = 1;
+    snprintf(naiOnly.realms[0].name, sizeof(naiOnly.realms[0].name), "guest.net;Sub.Partner.ORG");
+    pm = anqpMatchPasspoint(NULL, &naiOnly, "partner.org");
+    if (!pm.matched || !pm.realmMatch || pm.roamingOiPresent) return 1;
+    pm = anqpMatchPasspoint(NULL, &naiOnly, "missing.org");
+    if (pm.matched || pm.realmMatch) return 1;
+  }
+
   // 6. Expanded 802.1X EAP methods registered (GTC, MD5, PWD).
   ensureEapProvidersRegistered();
   if (!eap_peer_get_eap_method(EAP_VENDOR_IETF, EAP_TYPE_GTC) ||
@@ -1669,6 +1969,7 @@ static int tdlsAnqpSelftest(void) {
 #ifdef T2U_TDLS_ANQP_RADIO
 
 static bool anqpScanOptIn;
+static char passpointRealm[129];
 
 static int anqpSendAction(libusb_device_handle *usb, unsigned channel, const uint8_t *mpdu, size_t len) {
   uint8_t tx[1024];
@@ -1683,8 +1984,8 @@ static int anqpQueryAp(libusb_device_handle *usb, const uint8_t efuse[512],
                        const struct Beacon *ap, bool strict) {
   if (!ap || !efuse) return LIBUSB_ERROR_INVALID_PARAM;
   if (!ap->anqp.hasAnqp) {
-    anqpPrintSummary(ap->bssid, &ap->anqp, NULL);
-    if (jsonOutput) anqpPrintJson(ap->bssid, &ap->anqp, NULL);
+    anqpPrintSummary(ap->bssid, &ap->anqp, NULL, passpointRealm);
+    if (jsonOutput) anqpPrintJson(ap->bssid, &ap->anqp, NULL, passpointRealm);
     if (strict) {
       fputs("target AP does not advertise ANQP (IE 108 protocol 0)\n", stderr);
       return LIBUSB_ERROR_NOT_SUPPORTED;
@@ -1789,8 +2090,8 @@ static int anqpQueryAp(libusb_device_handle *usb, const uint8_t efuse[512],
     res = LIBUSB_ERROR_IO;
     goto out;
   }
-  anqpPrintSummary(ap->bssid, &ap->anqp, &ar);
-  if (jsonOutput) anqpPrintJson(ap->bssid, &ap->anqp, &ar);
+  anqpPrintSummary(ap->bssid, &ap->anqp, &ar, passpointRealm);
+  if (jsonOutput) anqpPrintJson(ap->bssid, &ap->anqp, &ar, passpointRealm);
   res = 0;
 out:
   (void)writeReg(usb, 0x522, 1, 0xff);

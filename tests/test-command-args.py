@@ -943,6 +943,39 @@ class CommandArgs(unittest.TestCase):
                     os.close(wfd)
                 os.close(rfd)
 
+    def test_passpoint_realm_arguments(self):
+        root = Path(__file__).resolve().parents[1]
+        for binary in ("t2u", "t2u-sanitized"):
+            bad_cases = (
+                ["scan", "unused", "--passpoint-realm", "corp.example"],  # missing --anqp
+                ["scan", "unused", "--anqp", "--passpoint-realm"],
+                ["scan", "unused", "--anqp", "--passpoint-realm", ""],
+                ["scan", "unused", "--anqp", "--passpoint-realm", ".corp.example"],
+                ["scan", "unused", "--anqp", "--passpoint-realm", "corp.example."],
+                ["scan", "unused", "--anqp", "--passpoint-realm", "bad realm"],
+                ["scan", "unused", "--anqp", "--passpoint-realm", "a;b.example"],
+                ["scan", "unused", "--anqp", "--passpoint-realm", "a.example", "--passpoint-realm", "b.example"],
+                ["wpa-test", "unused", "Net", "36", "--passpoint-realm", "corp.example"],
+                ["probe", "--passpoint-realm", "corp.example"],
+                ["anqp-scan", "unused", "52", "02:11:22:33:44:55", "--passpoint-realm", "corp.example"],
+                ["anqp-scan", "unused", "36", "02:11:22:33:44:55", "--passpoint-realm", ""],
+            )
+            for args in bad_cases:
+                with self.subTest(binary=binary, args=args):
+                    res = subprocess.run([root / "build" / binary, *args],
+                        stdin=subprocess.DEVNULL, capture_output=True, timeout=3)
+                    self.assertEqual(res.returncode, 2, (binary, args, res.stderr))
+                    self.assertNotIn(b"interface_claimed", res.stdout)
+            for args in (
+                ["scan", "unused", "--anqp", "--passpoint-realm", "corp.example"],
+                ["anqp-scan", "unused", "36", "02:11:22:33:44:55", "--passpoint-realm", "CORP.EXAMPLE"],
+            ):
+                with self.subTest(binary=binary, args=args):
+                    res = subprocess.run([root / "build" / binary, *args],
+                        stdin=subprocess.DEVNULL, capture_output=True, timeout=3)
+                    self.assertEqual(res.returncode, 1, (binary, args, res.stderr))
+                    self.assertNotIn(b"interface_claimed", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

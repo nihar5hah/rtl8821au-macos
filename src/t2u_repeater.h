@@ -58,6 +58,78 @@ static uint32_t repeaterRxRcr(bool vht) {
   return 0x9000380fu | (vht ? (1u << 26) : 0u);
 }
 
+// Dual-port MAC registers verified against upstream Linux rtw88 (commit 1abb6017c484):
+//   mac80211.c:123-137 (rtw_vif_port[0/1]), main.h:116-119 (RTW_NET_*),
+//   reg.h:497-501 (REG_BCN_CTRL / REG_BCN_CTRL_CLINT0), reg.h:525-558 (REG_RCR),
+//   main.c:2413-2463 (rtw_core_port_switch: AP must occupy Port 0 because
+//   rtw_core_enable_beacon at main.c:2485-2498 only drives REG_BCN_CTRL 0x550),
+//   and rtlwifi/rtl8821ae/reg.h:249 (REG_DUAL_TSF_RST 0x553).
+enum {
+  REPEATER_REG_PORT0_MACID = 0x0610,
+  REPEATER_REG_PORT0_BSSID = 0x0618,
+  REPEATER_REG_PORT1_MACID = 0x0700,
+  REPEATER_REG_PORT1_BSSID = 0x0708,
+  REPEATER_REG_NET_TYPE    = 0x0102, // REG_CR+2: bits [1:0]=port0, bits [3:2]=port1
+  REPEATER_REG_BCN_CTRL0   = 0x0550,
+  REPEATER_REG_BCN_CTRL1   = 0x0551,
+  REPEATER_REG_DUAL_TSF_RST = 0x0553,
+  REPEATER_REG_RCR         = 0x0608,
+  REPEATER_NET_NO_LINK     = 0,
+  REPEATER_NET_AD_HOC      = 1,
+  REPEATER_NET_MGD_LINKED  = 2,
+  REPEATER_NET_AP_MODE     = 3,
+  REPEATER_BCN_DIS_TSF_UDT = 0x10,
+  REPEATER_BCN_EN_FUNC     = 0x08,
+};
+
+struct RepeaterRegOp {
+  uint16_t reg;
+  uint8_t len;    // 1, 2, or 4
+  uint32_t mask;  // 0 = direct writeReg, non-zero = updateReg(reg, len, mask, val)
+  uint32_t val;
+};
+
+// Build dual-port MAC register writes (Port 0 = AP beacon port, Port 1 = upstream STA).
+// Leaves REG_BCN_CTRL0 (0x550) untouched so beaconUpload()/beaconStart() can drive Port 0.
+static size_t repeaterBuildDualPortOps(const uint8_t apMac[6], const uint8_t staMac[6],
+                                       const uint8_t upstreamBssid[6], bool vht,
+                                       struct RepeaterRegOp ops[16]) {
+  if (!apMac || !staMac || !upstreamBssid || !ops ||
+      !unicastMac(apMac) || !unicastMac(staMac) || !unicastMac(upstreamBssid))
+    return 0;
+  size_t n = 0;
+  ops[n++] = (struct RepeaterRegOp){REPEATER_REG_PORT0_MACID, 4, 0, WPA_GET_LE32(apMac)};
+  ops[n++] = (struct RepeaterRegOp){REPEATER_REG_PORT0_MACID + 4, 2, 0, WPA_GET_LE16(apMac + 4)};
+  ops[n++] = (struct RepeaterRegOp){REPEATER_REG_PORT0_BSSID, 4, 0, WPA_GET_LE32(apMac)};
+  ops[n++] = (struct RepeaterRegOp){REPEATER_REG_PORT0_BSSID + 4, 2, 0, WPA_GET_LE16(apMac + 4)};
+  ops[n++] = (struct RepeaterRegOp){REPEATER_REG_PORT1_MACID, 4, 0, WPA_GET_LE32(staMac)};
+  ops[n++] = (struct RepeaterRegOp){REPEATER_REG_PORT1_MACID + 4, 2, 0, WPA_GET_LE16(staMac + 4)};
+  ops[n++] = (struct RepeaterRegOp){REPEATER_REG_PORT1_BSSID, 4, 0, WPA_GET_LE32(upstreamBssid)};
+  ops[n++] = (struct RepeaterRegOp){REPEATER_REG_PORT1_BSSID + 4, 2, 0, WPA_GET_LE16(upstreamBssid + 4)};
+  ops[n++] = (struct RepeaterRegOp){REPEATER_REG_RCR, 4, 0, repeaterRxRcr(vht)};
+  ops[n++] = (struct RepeaterRegOp){0x06a0, 2, 0, REPEATER_RX_MGMT_MASK};
+  ops[n++] = (struct RepeaterRegOp){0x06a2, 2, 0, REPEATER_RX_CTRL_MASK};
+  ops[n++] = (struct RepeaterRegOp){0x06a4, 2, 0, REPEATER_RX_DATA_MASK};
+  ops[n++] = (struct RepeaterRegOp){REPEATER_REG_NET_TYPE, 1, 0x0f,
+                                    (REPEATER_NET_MGD_LINKED << 2) | REPEATER_NET_AP_MODE};
+  ops[n++] = (struct RepeaterRegOp){REPEATER_REG_DUAL_TSF_RST, 1, 0, 0x02}; // Reset Port 1 TSF only.
+  ops[n++] = (struct RepeaterRegOp){REPEATER_REG_BCN_CTRL1, 1, 0xff, REPEATER_BCN_EN_FUNC};
+  return n;
+}
+
+// Clear Port 1 state cleanly on repeater stop (mirrors rtw_ops_remove_interface).
+static size_t repeaterBuildDualPortTeardownOps(struct RepeaterRegOp ops[6]) {
+  if (!ops) return 0;
+  size_t n = 0;
+  ops[n++] = (struct RepeaterRegOp){REPEATER_REG_PORT1_MACID, 4, 0, 0};
+  ops[n++] = (struct RepeaterRegOp){REPEATER_REG_PORT1_MACID + 4, 2, 0, 0};
+  ops[n++] = (struct RepeaterRegOp){REPEATER_REG_PORT1_BSSID, 4, 0, 0};
+  ops[n++] = (struct RepeaterRegOp){REPEATER_REG_PORT1_BSSID + 4, 2, 0, 0};
+  ops[n++] = (struct RepeaterRegOp){REPEATER_REG_NET_TYPE, 1, 0x0c, REPEATER_NET_NO_LINK};
+  ops[n++] = (struct RepeaterRegOp){REPEATER_REG_BCN_CTRL1, 1, 0xff, REPEATER_BCN_DIS_TSF_UDT};
+  return n;
+}
+
 struct RepeaterVifCfg {
   uint8_t staMac[6];
   uint8_t apMac[6];
@@ -667,6 +739,33 @@ static int repeaterSelftest(void) {
   if ((rcr20 & 0xc0u) || !(rcr20 & 0x01u) || (rcr20 & 0x20u) || (rcr20 & (1u << 26)) ||
       !(rcr80 & (1u << 26)) || REPEATER_RX_MGMT_MASK != 0x3d17u ||
       REPEATER_RX_CTRL_MASK != 0x0500u || REPEATER_RX_DATA_MASK != 0xffffu) return 1;
+  // 1b) Dual-port MAC register sequence (Port 0 = AP beacon port, Port 1 = upstream STA).
+  struct RepeaterRegOp dpOps[16], tdOps[6];
+  if (repeaterBuildDualPortOps(badMcast, staMac, upBssid, false, dpOps) != 0) return 1;
+  size_t dpCount = repeaterBuildDualPortOps(apMac, staMac, upBssid, true, dpOps);
+  if (dpCount != 15) return 1;
+  if (dpOps[0].reg != 0x0610 || dpOps[0].val != WPA_GET_LE32(apMac) ||
+      dpOps[1].reg != 0x0614 || dpOps[1].val != WPA_GET_LE16(apMac + 4) ||
+      dpOps[2].reg != 0x0618 || dpOps[2].val != WPA_GET_LE32(apMac) ||
+      dpOps[3].reg != 0x061c || dpOps[3].val != WPA_GET_LE16(apMac + 4) ||
+      dpOps[4].reg != 0x0700 || dpOps[4].val != WPA_GET_LE32(staMac) ||
+      dpOps[5].reg != 0x0704 || dpOps[5].val != WPA_GET_LE16(staMac + 4) ||
+      dpOps[6].reg != 0x0708 || dpOps[6].val != WPA_GET_LE32(upBssid) ||
+      dpOps[7].reg != 0x070c || dpOps[7].val != WPA_GET_LE16(upBssid + 4) ||
+      dpOps[8].reg != 0x0608 || dpOps[8].val != rcr80 ||
+      dpOps[9].reg != 0x06a0 || dpOps[9].val != REPEATER_RX_MGMT_MASK ||
+      dpOps[10].reg != 0x06a2 || dpOps[10].val != REPEATER_RX_CTRL_MASK ||
+      dpOps[11].reg != 0x06a4 || dpOps[11].val != REPEATER_RX_DATA_MASK ||
+      dpOps[12].reg != 0x0102 || dpOps[12].mask != 0x0f || dpOps[12].val != 0x0b ||
+      dpOps[13].reg != 0x0553 || dpOps[13].val != 0x02 ||
+      dpOps[14].reg != 0x0551 || dpOps[14].mask != 0xff || dpOps[14].val != 0x08)
+    return 1;
+  size_t tdCount = repeaterBuildDualPortTeardownOps(tdOps);
+  if (tdCount != 6 || tdOps[0].reg != 0x0700 || tdOps[0].val != 0 ||
+      tdOps[2].reg != 0x0708 || tdOps[2].val != 0 ||
+      tdOps[4].reg != 0x0102 || tdOps[4].mask != 0x0c || tdOps[4].val != 0 ||
+      tdOps[5].reg != 0x0551 || tdOps[5].mask != 0xff || tdOps[5].val != 0x10)
+    return 1;
 
   // 2) DFS refusal for repeater AP TX.
   static const unsigned okCh[] = {1, 6, 11, 13, 36, 40, 44, 48, 149, 153, 157, 161, 165};
@@ -963,6 +1062,15 @@ static int repeaterSelftest(void) {
 #if defined(T2U_REPEATER_RADIO) && !defined(T2U_REPEATER_RADIO_H)
 #define T2U_REPEATER_RADIO_H
 
+static int repeaterApplyRegOps(libusb_device_handle *usb, const struct RepeaterRegOp *ops, size_t n) {
+  for (size_t i = 0; i < n; i++) {
+    int r = ops[i].mask ? updateReg(usb, ops[i].reg, ops[i].len, ops[i].mask, ops[i].val)
+                        : writeReg(usb, ops[i].reg, ops[i].len, ops[i].val);
+    if (r) return r;
+  }
+  return 0;
+}
+
 static int repeaterStartApLocal(struct ApSession *s, const uint8_t apMac[6],
                                 const char *localSsid, unsigned channel, unsigned width,
                                 bool apOpen, const uint8_t *apPmk) {
@@ -1114,19 +1222,15 @@ static int repeaterRadioTest(libusb_device_handle *usb, const uint8_t efuse[512]
   if (!result) result = repeaterStartApLocal(&ap, apMac, localSsid, upAp.channel, width,
                                              repeaterCfg.apOpen, apPmk);
   if (!result && os_get_random((uint8_t *)&dhcpXid, sizeof(dhcpXid))) result = LIBUSB_ERROR_OTHER;
-  // Note: port 0 MAC (0x610..0x615) holds apMac so hardware beacon TX works;
-  // RCR_AAP (0x608 bit 0) keeps frames addressed to staMac arriving for software VIF dispatch.
+  // Switch AP onto Port 0 (required by hardware beacon TX / beaconStart()) and
+  // STA onto Port 1 (0x700 MACID1, 0x708 BSSID1, 0x102[3:2]=2, 0x551=0x08), matching
+  // upstream Linux rtw88 rtw_core_port_switch(). RCR_AAP stays set for software dispatch.
+  struct RepeaterRegOp dpOps[16];
+  size_t dpCount = repeaterBuildDualPortOps(apMac, staMac, upAp.bssid, upAp.vht, dpOps);
+  if (!result && !dpCount) result = LIBUSB_ERROR_INVALID_PARAM;
   if (!result) result = writeReg(usb, 0x522, 1, 0xff);
   if (!result) result = apProgramRates(usb, efuse, &ap.ap, upAp.channel, width);
-  if (!result) result = writeReg(usb, 0x610, 4, WPA_GET_LE32(apMac));
-  if (!result) result = writeReg(usb, 0x614, 2, WPA_GET_LE16(apMac + 4));
-  if (!result) result = writeReg(usb, 0x618, 4, WPA_GET_LE32(apMac));
-  if (!result) result = writeReg(usb, 0x61c, 2, WPA_GET_LE16(apMac + 4));
-  if (!result) result = writeReg(usb, 0x608, 4, repeaterRxRcr(upAp.vht));
-  if (!result) result = writeReg(usb, 0x6a0, 2, REPEATER_RX_MGMT_MASK);
-  if (!result) result = writeReg(usb, 0x6a2, 2, REPEATER_RX_CTRL_MASK);
-  if (!result) result = writeReg(usb, 0x6a4, 2, REPEATER_RX_DATA_MASK);
-  if (!result) result = updateReg(usb, 0x102, 1, 3, 3);
+  if (!result) result = repeaterApplyRegOps(usb, dpOps, dpCount);
   if (!result) result = beaconUpload(usb, &ap.ap);
   if (!result) result = beaconStart(usb, &ap.ap);
   if (!result) result = rxStart(usb);
@@ -1393,6 +1497,10 @@ static int repeaterRadioTest(libusb_device_handle *usb, const uint8_t efuse[512]
 done:
   result = afterCleanup(result, rxStop());
   result = afterCleanup(result, beaconStop(usb));
+  {
+    struct RepeaterRegOp tdOps[6];
+    result = afterCleanup(result, repeaterApplyRegOps(usb, tdOps, repeaterBuildDualPortTeardownOps(tdOps)));
+  }
   stopApSession(&ap);
   stopWpa(&w);
   eloop_destroy();

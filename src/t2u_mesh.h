@@ -13,6 +13,9 @@
 #define MESH_PATH_LIFETIME_MS 30000u
 #define MESH_PREQ_LIFETIME_TU 5000u
 #define MESH_DEFAULT_LINK_METRIC 100u
+#define MESH_MAX_PENDING_TX 8u
+#define MESH_PENDING_TIMEOUT_MS 5000u
+#define MESH_PREQ_RATE_LIMIT_MS 1000u
 
 #define MESH_EID_CONFIG 113u
 #define MESH_EID_ID 114u
@@ -200,6 +203,30 @@ enum MeshDataAction {
   MESH_DATA_LOCAL_AND_RELAY
 };
 
+struct MeshPendingTx {
+  bool inUse;
+  uint8_t dst[6];
+  uint8_t sa[6];
+  uint8_t ttl;
+  uint32_t meshSeq;
+  uint64_t queuedAtMs;
+  size_t payloadLen;
+  uint8_t payload[1600];
+};
+
+struct MeshPreqRate {
+  bool inUse;
+  uint8_t dst[6];
+  uint64_t lastSentMs;
+};
+
+enum MeshSendResult {
+  MESH_SEND_FAIL = 0,
+  MESH_SEND_DATA = 1,
+  MESH_SEND_PREQ = 2,
+  MESH_SEND_QUEUED = 3
+};
+
 struct MeshNode {
   uint8_t ownMac[6];
   uint8_t meshId[32];
@@ -215,6 +242,8 @@ struct MeshNode {
   struct MeshPath paths[MESH_MAX_PATHS];
   struct MeshDedupEntry dedup[MESH_DEDUP_SIZE];
   unsigned dedupPos;
+  struct MeshPendingTx pending[MESH_MAX_PENDING_TX];
+  struct MeshPreqRate preqRate[MESH_MAX_PENDING_TX];
   bool emitJson;
 };
 
@@ -1279,6 +1308,111 @@ static bool meshLocalReply(const struct MeshNode *n, const uint8_t *pay, size_t 
   return true;
 }
 
+static unsigned meshPendingExpire(struct MeshNode *n, uint64_t nowMs) {
+  unsigned expired = 0;
+  for (unsigned i = 0; i < MESH_MAX_PENDING_TX; i++) {
+    struct MeshPendingTx *e = &n->pending[i];
+    if (!e->inUse) continue;
+    if (nowMs < e->queuedAtMs || nowMs - e->queuedAtMs >= MESH_PENDING_TIMEOUT_MS) {
+      e->inUse = false;
+      expired++;
+    }
+  }
+  return expired;
+}
+
+static bool meshPreqAllowed(struct MeshNode *n, const uint8_t dst[6], uint64_t nowMs) {
+  struct MeshPreqRate *slot = NULL;
+  struct MeshPreqRate *oldest = &n->preqRate[0];
+  for (unsigned i = 0; i < MESH_MAX_PENDING_TX; i++) {
+    struct MeshPreqRate *r = &n->preqRate[i];
+    if (r->inUse && !memcmp(r->dst, dst, 6)) {
+      if (nowMs >= r->lastSentMs && nowMs - r->lastSentMs < MESH_PREQ_RATE_LIMIT_MS)
+        return false;
+      slot = r;
+      break;
+    }
+    if (!r->inUse && !slot) slot = r;
+    if (r->inUse && (!oldest->inUse || r->lastSentMs < oldest->lastSentMs)) oldest = r;
+  }
+  if (!slot) slot = oldest;
+  slot->inUse = true;
+  memcpy(slot->dst, dst, 6);
+  slot->lastSentMs = nowMs;
+  return true;
+}
+
+// Send a mesh data frame immediately if an active path exists; otherwise queue it
+// in the bounded pending-TX queue and originate a rate-limited broadcast HWMP PREQ.
+static enum MeshSendResult meshSendOrDiscover(struct MeshNode *n, const uint8_t dst[6],
+                                              const uint8_t sa[6], const uint8_t *payload,
+                                              size_t payloadLen, uint64_t nowMs,
+                                              uint8_t frameOut[4096], size_t *frameLenOut,
+                                              uint8_t raOut[6]) {
+  if (!n || !dst || !sa || !payload || !payloadLen || payloadLen > 1600 ||
+      !unicastMac(dst) || !memcmp(dst, n->ownMac, 6) || !frameOut || !frameLenOut || !raOut)
+    return MESH_SEND_FAIL;
+  *frameLenOut = 0;
+  meshPendingExpire(n, nowMs);
+  struct MeshPath *path = meshPathFind(n, dst, nowMs);
+  if (path) {
+    memcpy(raOut, path->nextHop, 6);
+    *frameLenOut = meshBuildDataFrame(frameOut, path->nextHop, n->ownMac, dst, sa,
+                                      meshNextSeqCtrl(n), MESH_DEFAULT_TTL,
+                                      n->meshDataSeq++, 0, NULL, NULL, payload, payloadLen);
+    return *frameLenOut ? MESH_SEND_DATA : MESH_SEND_FAIL;
+  }
+  struct MeshPendingTx *slot = NULL;
+  struct MeshPendingTx *oldest = &n->pending[0];
+  for (unsigned i = 0; i < MESH_MAX_PENDING_TX; i++) {
+    if (!n->pending[i].inUse) { slot = &n->pending[i]; break; }
+    if (n->pending[i].queuedAtMs < oldest->queuedAtMs) oldest = &n->pending[i];
+  }
+  if (!slot) slot = oldest;
+  slot->inUse = true;
+  memcpy(slot->dst, dst, 6);
+  memcpy(slot->sa, sa, 6);
+  slot->ttl = MESH_DEFAULT_TTL;
+  slot->meshSeq = n->meshDataSeq++;
+  slot->queuedAtMs = nowMs;
+  slot->payloadLen = payloadLen;
+  memcpy(slot->payload, payload, payloadLen);
+  if (meshPreqAllowed(n, dst, nowMs)) {
+    *frameLenOut = meshInitiatePreq(n, dst, frameOut, raOut);
+    if (*frameLenOut) return MESH_SEND_PREQ;
+  }
+  return MESH_SEND_QUEUED;
+}
+
+// Pop the oldest pending-TX frame whose destination (optionally restricted to dst)
+// now has an active mesh path, returning a ready 4-addr QoS Mesh Data frame.
+static bool meshPendingPopReady(struct MeshNode *n, const uint8_t dst[6], uint64_t nowMs,
+                                uint8_t frameOut[4096], size_t *frameLenOut, uint8_t raOut[6]) {
+  if (!n || !frameOut || !frameLenOut || !raOut) return false;
+  *frameLenOut = 0;
+  meshPendingExpire(n, nowMs);
+  struct MeshPendingTx *pick = NULL;
+  struct MeshPath *pickPath = NULL;
+  for (unsigned i = 0; i < MESH_MAX_PENDING_TX; i++) {
+    struct MeshPendingTx *e = &n->pending[i];
+    if (!e->inUse) continue;
+    if (dst && memcmp(e->dst, dst, 6)) continue;
+    struct MeshPath *path = meshPathFind(n, e->dst, nowMs);
+    if (!path) continue;
+    if (!pick || e->queuedAtMs < pick->queuedAtMs) {
+      pick = e;
+      pickPath = path;
+    }
+  }
+  if (!pick || !pickPath) return false;
+  memcpy(raOut, pickPath->nextHop, 6);
+  *frameLenOut = meshBuildDataFrame(frameOut, pickPath->nextHop, n->ownMac, pick->dst, pick->sa,
+                                    meshNextSeqCtrl(n), pick->ttl, pick->meshSeq,
+                                    0, NULL, NULL, pick->payload, pick->payloadLen);
+  pick->inUse = false;
+  return *frameLenOut != 0;
+}
+
 static int meshSelftest(void) {
 #define MS_CHECK(c) do { if (!(c)) { fprintf(stderr, "meshSelftest failed: %s\n", #c); return 1; } } while (0)
   const uint8_t macA[6] = {0x02,0x11,0x22,0x33,0x44,0x0a};
@@ -1471,6 +1605,81 @@ static int meshSelftest(void) {
   MS_CHECK(meshParseMpm(tx1, tx1Len, &mpm) && mpm.action == MESH_ACTION_MPM_CLOSE);
   MS_CHECK(meshPeerHandleMpm(&c, &mpm, t + 320, rx1, &rx1Len, rx2, &rx2Len, &perr) == 1);
   MS_CHECK(meshPeerFind(&c, macB)->state == MESH_PEER_HOLDING);
+
+  // 7. End-to-end 3-node cold-start self-initiated PREQ -> PREP -> pending-frame flush.
+  {
+    struct MeshNode a2, b2, c2;
+    MS_CHECK(meshNodeInit(&a2, macA, "TestMesh", 36, 0, false));
+    MS_CHECK(meshNodeInit(&b2, macB, "TestMesh", 36, 0, false));
+    MS_CHECK(meshNodeInit(&c2, macC, "TestMesh", 36, 0, false));
+    // Establish MPM peering A2 <-> B2 <-> C2 with empty path tables.
+    uint64_t t2 = 5000;
+    MS_CHECK(meshPeerOpen(&a2, macB, t2, tx1, &tx1Len));
+    MS_CHECK(meshParseMpm(tx1, tx1Len, &mpm));
+    MS_CHECK(meshPeerHandleMpm(&b2, &mpm, t2 + 1, rx1, &rx1Len, rx2, &rx2Len, &perr) == 2);
+    MS_CHECK(meshParseMpm(rx1, rx1Len, &mpm));
+    MS_CHECK(meshPeerHandleMpm(&a2, &mpm, t2 + 2, tx1, &tx1Len, tx2, &tx2Len, &perr) == 1);
+    MS_CHECK(meshParseMpm(rx2, rx2Len, &mpm));
+    MS_CHECK(meshPeerHandleMpm(&a2, &mpm, t2 + 3, tx2, &tx2Len, rx2, &rx2Len, &perr) == 0);
+    MS_CHECK(meshParseMpm(tx1, tx1Len, &mpm));
+    MS_CHECK(meshPeerHandleMpm(&b2, &mpm, t2 + 4, rx1, &rx1Len, rx2, &rx2Len, &perr) == 0);
+    MS_CHECK(meshPeerOpen(&b2, macC, t2 + 5, tx1, &tx1Len));
+    MS_CHECK(meshParseMpm(tx1, tx1Len, &mpm));
+    MS_CHECK(meshPeerHandleMpm(&c2, &mpm, t2 + 6, rx1, &rx1Len, rx2, &rx2Len, &perr) == 2);
+    MS_CHECK(meshParseMpm(rx1, rx1Len, &mpm));
+    MS_CHECK(meshPeerHandleMpm(&b2, &mpm, t2 + 7, tx1, &tx1Len, tx2, &tx2Len, &perr) == 1);
+    MS_CHECK(meshParseMpm(rx2, rx2Len, &mpm));
+    MS_CHECK(meshPeerHandleMpm(&b2, &mpm, t2 + 8, tx2, &tx2Len, rx2, &rx2Len, &perr) == 0);
+    MS_CHECK(meshParseMpm(tx1, tx1Len, &mpm));
+    MS_CHECK(meshPeerHandleMpm(&c2, &mpm, t2 + 9, rx1, &rx1Len, rx2, &rx2Len, &perr) == 0);
+    MS_CHECK(!meshPathFind(&a2, macC, t2 + 10));
+
+    // First send buffers frame and emits broadcast HWMP PREQ.
+    uint8_t qOut[4096], qRa[6], preqBuf[4096];
+    size_t qLen = 0, preqLen = 0;
+    const uint8_t msg1[12] = {0xaa,0xaa,3,0,0,0,8,0,'M','S','G','1'};
+    const uint8_t msg2[12] = {0xaa,0xaa,3,0,0,0,8,0,'M','S','G','2'};
+    MS_CHECK(meshSendOrDiscover(&a2, macC, macA, msg1, sizeof(msg1), t2 + 10,
+                                preqBuf, &preqLen, qRa) == MESH_SEND_PREQ);
+    MS_CHECK(preqLen > 30 && is_multicast_ether_addr(qRa));
+    // Second send within rate-limit window queues without re-sending PREQ.
+    MS_CHECK(meshSendOrDiscover(&a2, macC, macA, msg2, sizeof(msg2), t2 + 20,
+                                qOut, &qLen, qRa) == MESH_SEND_QUEUED && qLen == 0);
+    // Nothing flushes before PREP arrives.
+    MS_CHECK(!meshPendingPopReady(&a2, NULL, t2 + 25, qOut, &qLen, qRa));
+    // B2 forwards PREQ -> C2 replies PREP -> B2 forwards PREP -> A2 learns path to C2.
+    MS_CHECK(meshHandleHwmp(&b2, preqBuf, preqLen, t2 + 30, rx1, &rx1Len, ra) == 1);
+    MS_CHECK(is_multicast_ether_addr(ra));
+    MS_CHECK(meshHandleHwmp(&c2, rx1, rx1Len, t2 + 40, tx2, &tx2Len, ra) == 1);
+    MS_CHECK(!memcmp(ra, macB, 6));
+    MS_CHECK(meshHandleHwmp(&b2, tx2, tx2Len, t2 + 50, rx2, &rx2Len, ra) == 1);
+    MS_CHECK(!memcmp(ra, macA, 6));
+    MS_CHECK(meshHandleHwmp(&a2, rx2, rx2Len, t2 + 60, tx1, &tx1Len, ra) == 0);
+    MS_CHECK(meshPathFind(&a2, macC, t2 + 60) && !memcmp(meshPathFind(&a2, macC, t2 + 60)->nextHop, macB, 6));
+    // Both queued frames flush in FIFO order via B2 and relay cleanly to C2.
+    MS_CHECK(meshPendingPopReady(&a2, macC, t2 + 60, qOut, &qLen, qRa) && !memcmp(qRa, macB, 6));
+    MS_CHECK(meshProcessDataRx(&b2, qOut, qLen, t2 + 61, &dh, relayBuf, &relayLen, ra) == MESH_DATA_RELAY);
+    MS_CHECK(meshProcessDataRx(&c2, relayBuf, relayLen, t2 + 62, &dh, dataBuf, &dLen, ra) == MESH_DATA_LOCAL);
+    MS_CHECK(dh.payloadLen == sizeof(msg1) && !memcmp(dh.payload, msg1, sizeof(msg1)));
+    MS_CHECK(meshPendingPopReady(&a2, NULL, t2 + 63, qOut, &qLen, qRa) && !memcmp(qRa, macB, 6));
+    MS_CHECK(meshProcessDataRx(&b2, qOut, qLen, t2 + 64, &dh, relayBuf, &relayLen, ra) == MESH_DATA_RELAY);
+    MS_CHECK(meshProcessDataRx(&c2, relayBuf, relayLen, t2 + 65, &dh, dataBuf, &dLen, ra) == MESH_DATA_LOCAL);
+    MS_CHECK(dh.payloadLen == sizeof(msg2) && !memcmp(dh.payload, msg2, sizeof(msg2)));
+    MS_CHECK(!meshPendingPopReady(&a2, NULL, t2 + 66, qOut, &qLen, qRa));
+    // Bounded 8-entry pending queue eviction + stale pending expiry check.
+    const uint8_t macD[6] = {0x02,0x11,0x22,0x33,0x44,0x0d};
+    for (unsigned i = 0; i < MESH_MAX_PENDING_TX + 2u; i++) {
+      uint8_t m[4] = {'P','0',0,(uint8_t)i};
+      enum MeshSendResult sr = meshSendOrDiscover(&a2, macD, macA, m, sizeof(m),
+                                                  t2 + 100 + i, qOut, &qLen, qRa);
+      MS_CHECK(sr == (i == 0 ? MESH_SEND_PREQ : MESH_SEND_QUEUED));
+    }
+    unsigned used = 0;
+    for (unsigned i = 0; i < MESH_MAX_PENDING_TX; i++) if (a2.pending[i].inUse) used++;
+    MS_CHECK(used == MESH_MAX_PENDING_TX);
+    MS_CHECK(meshPendingExpire(&a2, t2 + 100 + MESH_PENDING_TIMEOUT_MS + 10u) == MESH_MAX_PENDING_TX);
+    MS_CHECK(!meshPendingPopReady(&a2, macD, t2 + 100 + MESH_PENDING_TIMEOUT_MS + 10u, qOut, &qLen, qRa));
+  }
 #undef MS_CHECK
   puts("PASS: IEEE 802.11s mesh beacons/MPM/HWMP/4-addr data/DFS checks");
   return 0;
@@ -1562,6 +1771,7 @@ static int meshRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
     if (meshPeerExpire(&node, now, &expPerr))
       meshBroadcastPerr(usb, &node, &expPerr, channel);
     meshPathExpire(&node, now);
+    meshPendingExpire(&node, now);
     uint8_t *buf = NULL; int recvd = 0;
     int r = rxRead(usb, &buf, &recvd, -1, -1, 100);
     if (r == LIBUSB_ERROR_TIMEOUT) continue;
@@ -1608,8 +1818,14 @@ static int meshRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
         } else if (rx.frame[24] == MESH_CAT_HWMP) {
           hwmpRx++;
           uint8_t rep[512], ra[6]; size_t repLen = 0;
-          if (meshHandleHwmp(&node, rx.frame, mpduLen, now, rep, &repLen, ra) == 1 && repLen)
+          int hrc = meshHandleHwmp(&node, rx.frame, mpduLen, now, rep, &repLen, ra);
+          if (hrc == 1 && repLen)
             (void)meshTransmit(usb, rep, repLen, channel, 18, is_multicast_ether_addr(ra));
+          if (hrc >= 0) {
+            uint8_t qtx[4096], qra[6]; size_t qtxLen = 0;
+            while (meshPendingPopReady(&node, NULL, now, qtx, &qtxLen, qra))
+              if (!meshTransmit(usb, qtx, qtxLen, channel, 0, false)) replies++;
+          }
         }
         continue;
       }
@@ -1624,12 +1840,20 @@ static int meshRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
           uint8_t lrep[1600]; size_t lrepLen = 0;
           if (meshLocalReply(&node, dh.payload, dh.payloadLen, dh.sa, lrep, &lrepLen)) {
             struct MeshPath *path = meshPathFind(&node, dh.sa, now);
-            const uint8_t *nextHop = path ? path->nextHop : dh.ta;
-            uint8_t tx[4096];
-            size_t txLen = meshBuildDataFrame(tx, nextHop, node.ownMac, dh.sa, node.ownMac,
-                                              meshNextSeqCtrl(&node), MESH_DEFAULT_TTL,
-                                              node.meshDataSeq++, 0, NULL, NULL, lrep, lrepLen);
-            if (txLen && !meshTransmit(usb, tx, txLen, channel, 0, false)) replies++;
+            uint8_t tx[4096], txRa[6]; size_t txLen = 0;
+            if (!path && !memcmp(dh.sa, dh.ta, 6)) {
+              txLen = meshBuildDataFrame(tx, dh.ta, node.ownMac, dh.sa, node.ownMac,
+                                         meshNextSeqCtrl(&node), MESH_DEFAULT_TTL,
+                                         node.meshDataSeq++, 0, NULL, NULL, lrep, lrepLen);
+              if (txLen && !meshTransmit(usb, tx, txLen, channel, 0, false)) replies++;
+            } else {
+              enum MeshSendResult sr = meshSendOrDiscover(&node, dh.sa, node.ownMac,
+                                                          lrep, lrepLen, now, tx, &txLen, txRa);
+              if (sr == MESH_SEND_DATA && txLen && !meshTransmit(usb, tx, txLen, channel, 0, false))
+                replies++;
+              else if (sr == MESH_SEND_PREQ && txLen)
+                (void)meshTransmit(usb, tx, txLen, channel, 18, true);
+            }
           }
         }
         if (act == MESH_DATA_RELAY && relayLen) {
