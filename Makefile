@@ -118,6 +118,7 @@ check: test build/t2u-sanitized build/t2u-tunnel build/t2u-tunnel-sanitized buil
 	python3 tests/test-monitor-sweep.py
 	python3 tests/test-extcap.py
 	python3 tests/test-command-args.py
+	python3 tests/test-phy-limits.py
 	python3 tests/test-pcap-analyze.py
 	python3 tests/test-pcap-tools.py
 	python3 tests/test-wave3-tools.py
