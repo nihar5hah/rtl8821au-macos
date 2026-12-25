@@ -9,6 +9,19 @@
 
 #include "common/sae.h"
 #include "crypto/crypto.h"
+#include "t2u_eap_server.h"
+#include "crypto/tls.h"
+
+enum { AP_EAP_MAX_PATH = 256 };
+
+struct ApEapConfig {
+  bool enabled;
+  bool noVerify;                  // --eap-server-no-verify: skip client cert chain verification (proof of key still required)
+  char certPath[AP_EAP_MAX_PATH]; // --eap-server-cert (PEM server cert incl. chain)
+  char keyPath[AP_EAP_MAX_PATH];  // --eap-server-key (PEM private key)
+  char caPath[AP_EAP_MAX_PATH];   // --eap-server-ca (optional trusted client CA)
+  char identity[129];             // --eap-server-identity (optional exact identity allowlist)
+};
 
 static size_t oweBuildDhIe(const uint8_t pub[32], uint8_t *out, size_t cap);
 static int oweDeriveKeys(struct crypto_ecdh *ecdh, const uint8_t ownPub[32],
@@ -108,6 +121,8 @@ struct ApConfig {
   bool wpa3Mode;
   bool transitionMode; // WPA2-PSK + WPA3-SAE transition
   bool oweMode;        // RFC 8110 Enhanced Open AP
+  bool wpa3EntMode;    // --wpa3-ent (WPA3-Enterprise 802.1X-SHA256 + PMF required)
+  struct ApEapConfig eapServer;
   bool ftMode;         // --ft (IEEE 802.11r AP Fast BSS Transition)
   bool wpsRegistrar;   // --wps-registrar (AP WPS PBC or --wps-pin-fd)
   bool acsMode;        // --acs or channel "auto"
@@ -463,6 +478,9 @@ struct ApSta {
   bool ftInitial;
   int ftAkm;
   bool wpsActive;
+  bool keyRun, keyAvailable, eapPendingStart; // 802.1X EAPOL authenticator variables
+  uint8_t eapMsk[64];
+  size_t eapMskLen;
   uint8_t wpsEapId;
   uint64_t wpsAtMs;
   uint8_t bssIndex; // 0 = primary BSS, 1 = extra virtual BSS or hidden OWE BSS
@@ -498,6 +516,7 @@ struct ApSta {
 };
 
 struct ApSession;
+static size_t apStaEapolFrame(struct ApSession *s, struct ApSta *sta, uint8_t buffer[4096]);
 struct ApAuthCtx {
   struct ApSession *s;
   uint8_t bssIndex;
@@ -511,6 +530,14 @@ struct ApSession {
   uint8_t psk[32], gtk[16], igtk[2][16];
   uint8_t extraGtk[16], extraIgtk[2][16];
   char passphrase[64];
+  bool wpa3EntMode;
+  void *eapTlsCtx;
+  struct ApEapConfig eapServer;
+  struct ApEapSta {
+    bool active, success, failure;
+    uint64_t startedAtMs, lastRxMs, nextRetransMs;
+    void *wrap;
+  } eapStas[AP_MAX_STAS];
   bool hasPassphrase, open, oweMode, wdsMode, pmfEnabled, extraPmfEnabled, hwCryptoActive, gtkCamDirty;
   uint8_t oweTransBssid[6], oweTransSsid[32], oweTransSsidLen;
   uint8_t oweTransRsn[257];
@@ -886,6 +913,11 @@ static void apResetSta(struct ApSession *s, struct ApSta *sta) {
   if (!sta) return;
   if (s && s->wpsPeerActive && !memcmp(sta->mac, s->wpsPeer.peerMac, 6)) apWpsStop(s);
   if (s) apFtClearSta(s, sta->mac);
+  if (s && s->wpa3EntMode && sta->aid >= 1 && sta->aid <= AP_MAX_STAS) {
+    struct ApEapSta *es = &s->eapStas[sta->aid - 1];
+    if (es->wrap) t2uEapServerDestroy(es->wrap);
+    forced_memzero(es, sizeof(*es));
+  }
   if (sta->sm) wpa_auth_sta_deinit(sta->sm);
   sae_clear_data(&sta->sae);
   forced_memzero(sta, sizeof(*sta));
@@ -1101,7 +1133,7 @@ static const uint8_t *apSessionPsk(void *ctx, const uint8_t *address,
   if (vlan) *vlan = 0;
   if (previous || !address) return NULL;
   struct ApSta *sta = apFindSta(s, address);
-  if (!sta || sta->bssIndex != c->bssIndex) return NULL;
+  if (!sta || sta->bssIndex != c->bssIndex || s->wpa3EntMode) return NULL;
   if (apBssIsOwe(s, c->bssIndex)) return sta->oweDerived ? sta->owePmk : NULL;
   return s->psk;
 }
@@ -1126,6 +1158,12 @@ static void apSessionEapol(void *ctx, const uint8_t *address,
   struct ApSta *sta = apFindSta(s, address);
   if (!sta) return;
   if (variable == WPA_EAPOL_authorized) sta->authorized = value != 0 && !s->failure;
+  if (s->wpa3EntMode) {
+    if (variable == WPA_EAPOL_portValid) sta->authorized = value != 0 && !s->failure;
+    if (variable == WPA_EAPOL_keyRun) sta->keyRun = value != 0;
+    if (variable == WPA_EAPOL_keyAvailable) sta->keyAvailable = value != 0;
+    if (sta->authorized) sta->keyAvailable = false;
+  }
 }
 
 static int apSessionForEachSta(void *ctx, int (*cb)(struct wpa_state_machine *sm, void *cb_ctx),
@@ -2265,19 +2303,24 @@ static void stopApSession(struct ApSession *s) {
   if (!s) return;
   apWpsStop(s);
   for (unsigned i = 0; i < AP_MAX_STAS; i++) {
+    if (s->eapStas[i].wrap) t2uEapServerDestroy(s->eapStas[i].wrap);
     if (s->stas[i].sm) wpa_auth_sta_deinit(s->stas[i].sm);
     sae_clear_data(&s->stas[i].sae);
   }
+  if (s->eapTlsCtx) { tls_deinit(s->eapTlsCtx); s->eapTlsCtx = NULL; }
   if (s->extraAuth) wpa_deinit(s->extraAuth);
   if (s->auth) wpa_deinit(s->auth);
   forced_memzero(s, sizeof(*s));
 }
 
+#include "t2u_ap_eap.h"
+
 static int startApSession(struct ApSession *s, const struct Beacon *ap, const uint8_t pmk[32]) {
-  if (!s || !ap || (!ap->open && !apCfg.oweMode && !pmk) || s->auth) return LIBUSB_ERROR_INVALID_PARAM;
-  if (apCfg.openMode && (apCfg.wpa3Mode || apCfg.transitionMode || apCfg.oweMode))
+  if (!s || !ap || (!ap->open && !apCfg.oweMode && !apCfg.wpa3EntMode && !pmk) || s->auth)
     return LIBUSB_ERROR_INVALID_PARAM;
-  if (apCfg.oweMode && (apCfg.wpa3Mode || apCfg.transitionMode))
+  if (apCfg.openMode && (apCfg.wpa3Mode || apCfg.transitionMode || apCfg.oweMode || apCfg.wpa3EntMode))
+    return LIBUSB_ERROR_INVALID_PARAM;
+  if (apCfg.oweMode && (apCfg.wpa3Mode || apCfg.transitionMode || apCfg.wpa3EntMode))
     return LIBUSB_ERROR_INVALID_PARAM;
   if (apCfg.extraSsid[0] && (hwCryptoCfg.enabled || apCfg.oweTransitionSsid[0]))
     return LIBUSB_ERROR_INVALID_PARAM;
@@ -2355,6 +2398,18 @@ static int startApSession(struct ApSession *s, const struct Beacon *ap, const ui
     .get_seqnum = apSessionGetSeqnum,
     .disconnect = apSessionDisconnect
   };
+  static const struct wpa_auth_callbacks entCallbacks = {
+    .set_key = apSessionKey,
+    .get_psk = apSessionPsk,
+    .send_eapol = apSessionQueue,
+    .set_eapol = apSessionEapol,
+    .get_eapol = apEapGetEapol,
+    .get_msk = apEapGetMsk,
+    .for_each_sta = apSessionForEachSta,
+    .get_seqnum = apSessionGetSeqnum,
+    .disconnect = apSessionDisconnect
+  };
+  const struct wpa_auth_callbacks *activeCallbacks = apCfg.wpa3EntMode ? &entCallbacks : &callbacks;
   s->authCtx[0] = (struct ApAuthCtx){.s = s, .bssIndex = 0};
   s->authCtx[1] = (struct ApAuthCtx){.s = s, .bssIndex = 1};
   struct ApBeaconOpts bopts;
@@ -2375,7 +2430,7 @@ static int startApSession(struct ApSession *s, const struct Beacon *ap, const ui
         .wpa_pairwise_update_count = 4
       };
       s->extraPmfEnabled = true;
-      s->extraAuth = wpa_init(s->oweTransBssid, &oweCfg, &callbacks, &s->authCtx[1]);
+      s->extraAuth = wpa_init(s->oweTransBssid, &oweCfg, activeCallbacks, &s->authCtx[1]);
       if (!s->extraAuth) { stopApSession(s); return LIBUSB_ERROR_NO_MEM; }
       size_t oweIeLen = 0;
       const uint8_t *oweIe = wpa_auth_get_wpa_ie(s->extraAuth, &oweIeLen);
@@ -2398,7 +2453,16 @@ static int startApSession(struct ApSession *s, const struct Beacon *ap, const ui
   int keyMgmt = WPA_KEY_MGMT_PSK;
   enum mfp_options mfpOpt = NO_MGMT_FRAME_PROTECTION;
   bool explicitPmf = secCfg.pmfExplicit && secCfg.pmfMode != PMF_OFF;
-  if (apCfg.oweMode) {
+  if (apCfg.wpa3EntMode) {
+    if (ap->open || apCfg.openMode || apCfg.oweMode || apCfg.wpa3Mode || apCfg.transitionMode ||
+        apCfg.ftMode || apCfg.wpsRegistrar || apCfg.extraSsid[0] || apCfg.oweTransitionSsid[0] ||
+        secCfg.wpa1Mode || secCfg.wepMode || secCfg.eapMode != EAP_MODE_NONE ||
+        (secCfg.pmfExplicit && secCfg.pmfMode != PMF_REQUIRED)) {
+      stopApSession(s); return LIBUSB_ERROR_INVALID_PARAM;
+    }
+    keyMgmt = WPA_KEY_MGMT_IEEE8021X_SHA256;
+    mfpOpt = MGMT_FRAME_PROTECTION_REQUIRED;
+  } else if (apCfg.oweMode) {
     keyMgmt = WPA_KEY_MGMT_OWE;
     mfpOpt = MGMT_FRAME_PROTECTION_REQUIRED;
   } else if (apCfg.wpa3Mode) {
@@ -2450,14 +2514,26 @@ static int startApSession(struct ApSession *s, const struct Beacon *ap, const ui
     memcpy(config.r0_key_holder, s->ftR0khId, s->ftR0khIdLen);
     memcpy(config.r1_key_holder, s->ap.bssid, FT_R1KH_ID_LEN);
   }
-  s->auth = wpa_init(ap->bssid, &config, &callbacks, &s->authCtx[0]);
+  s->auth = wpa_init(ap->bssid, &config, activeCallbacks, &s->authCtx[0]);
   if (!s->auth) { stopApSession(s); return LIBUSB_ERROR_NO_MEM; }
+  if (apCfg.wpa3EntMode) {
+    s->wpa3EntMode = true;
+    s->pmfEnabled = true;
+    s->eapServer = apCfg.eapServer;
+    s->ap.open = false;
+    s->ap.privacy = true;
+    if (!s->eapServer.enabled || !t2uEapServerRegisterMethods()) {
+      stopApSession(s); return LIBUSB_ERROR_OTHER;
+    }
+    s->eapTlsCtx = apEapInitTlsCtx(&s->eapServer);
+    if (!s->eapTlsCtx) { stopApSession(s); return LIBUSB_ERROR_INVALID_PARAM; }
+  }
   if (s->extraSsidLen) {
     struct wpa_auth_config extraCfg = config;
     extraCfg.wpa_key_mgmt = keyMgmt;
     extraCfg.ft_psk_generate_local = 0;
     s->extraPmfEnabled = s->pmfEnabled;
-    s->extraAuth = wpa_init(s->extraBssid, &extraCfg, &callbacks, &s->authCtx[1]);
+    s->extraAuth = wpa_init(s->extraBssid, &extraCfg, activeCallbacks, &s->authCtx[1]);
     if (!s->extraAuth) { stopApSession(s); return LIBUSB_ERROR_NO_MEM; }
   }
   size_t length;
@@ -2818,6 +2894,7 @@ static int associateApStaEx(struct ApSession *s, const uint8_t peer[6], uint8_t 
       forced_memzero(pmk, sizeof(pmk));
       forced_memzero(pmkid, sizeof(pmkid));
     }
+    if (s->wpa3EntMode) wpa_auth_set_auth_alg(sta->sm, WLAN_AUTH_OPEN);
     if (wpa_auth_sta_associated(bssAuth, sta->sm) || s->failure) {
       wpa_auth_sta_deinit(sta->sm); sta->sm = NULL;
       forced_memzero(sta->owePub, sizeof(sta->owePub));
@@ -2845,6 +2922,7 @@ static int associateApStaEx(struct ApSession *s, const uint8_t peer[6], uint8_t 
     sta->associated = true;
     sta->authAt = now;
     sta->lastRxMs = now;
+    if (s->wpa3EntMode) apWpa3EntOnAssociated(s, sta);
   }
   if (elems) {
     sta->dataRate = apDataRate(elems);
@@ -3105,7 +3183,18 @@ static int receiveApEapol(struct ApSession *s, const uint8_t *frame, size_t leng
   if (!s || s->failure) return s ? s->failure : 0;
   if (!frame || length < 36) return 0;
   struct ApSta *sta = apFindSta(s, frame + 10);
-  if (!sta || !sta->sm || !apStaAuth(s, sta)) return 0;
+  if (!sta) return 0;
+  if (s->wpa3EntMode) {
+    const uint8_t *payload;
+    size_t size = directionalEapol(frame, length, apStaBssid(s, sta), sta->mac, true, &payload);
+    if (size < 4 || size > 2048) return 0;
+    uint8_t ebuf[2048];
+    memcpy(ebuf, payload, size);
+    int er = apWpa3EntHandleEapol(s, sta, ebuf, size);
+    forced_memzero(ebuf, sizeof(ebuf));
+    return er < 0 ? s->failure : er;
+  }
+  if (!sta->sm || !apStaAuth(s, sta)) return 0;
   const uint8_t *payload;
   size_t size = directionalEapol(frame, length, apStaBssid(s, sta), sta->mac, true, &payload);
   if (size < 4 || size > 2048) return 0;
@@ -3128,7 +3217,10 @@ static size_t apDecryptWds(struct ApSession *s, const uint8_t *frame, size_t len
   struct ApSta *sta = apFindSta(s, frame + 10);
   if (!sta) return 0;
   bool bssOpen = apBssIsOpen(s, sta->bssIndex);
-  if (bssOpen ? !sta->authorized : !sta->pairwise) return 0;
+  if (bssOpen ? !sta->authorized : !sta->pairwise) {
+    // Before pairwise keys are active, plaintext EAPOL is handled by receiveApEapol.
+    return 0;
+  }
   const uint8_t *bssid = apStaBssid(s, sta);
   if (memcmp(frame + 4, bssid, 6)) return 0;
   uint8_t ds = frame[1] & 3;
@@ -3166,7 +3258,8 @@ static size_t apDecryptWds(struct ApSession *s, const uint8_t *frame, size_t len
     memcpy(plain, iv + 8, size);
     if (!isWds && size >= 12 && !memcmp(plain, "\xaa\xaa\x03\0\0\0\x88\x8e", 8) &&
         !memcmp(frame + 16, bssid, 6) && sta->sm) {
-      wpa_receive(apStaAuth(s, sta), sta->sm, plain + 8, size - 8);
+      if (s->wpa3EntMode) apWpa3EntHandleEapol(s, sta, plain + 8, size - 8);
+      else wpa_receive(apStaAuth(s, sta), sta->sm, plain + 8, size - 8);
       if (eapolHandled) *eapolHandled = true;
       return 0;
     }
@@ -3222,7 +3315,8 @@ static size_t apDecryptWds(struct ApSession *s, const uint8_t *frame, size_t len
     size_t eapolLen = size - 8;
     if (eapolLen <= sizeof(message)) {
       memcpy(message, plain + 8, eapolLen);
-      wpa_receive(apStaAuth(s, sta), sta->sm, message, eapolLen);
+      if (s->wpa3EntMode) apWpa3EntHandleEapol(s, sta, message, eapolLen);
+      else wpa_receive(apStaAuth(s, sta), sta->sm, message, eapolLen);
       forced_memzero(message, eapolLen);
       if (eapolHandled) *eapolHandled = true;
     }
@@ -3668,14 +3762,27 @@ static int flushAllApEapol(libusb_device_handle *usb, struct ApSession *s, uint8
       if (r) return r;
       continue;
     }
-    if (!sta->queuedLength) continue;
-    size_t length = apStaEapolFrame(s, sta, txBuffer);
-    if (!length) return LIBUSB_ERROR_IO;
-    int r = transmitFrame(usb, 0x08, txBuffer, length);
-    forced_memzero(sta->queued, sizeof(sta->queued));
-    sta->queuedLength = 0;
-    sta->queuedEncrypted = false;
-    if (r) return r;
+    while (sta->queuedLength || (s->wpa3EntMode && s->eapStas[i].wrap)) {
+      if (!sta->queuedLength) {
+        struct ApEapSta *es = &s->eapStas[i];
+        uint8_t eapBuf[2048];
+        size_t eapLen = 0;
+        int pr = t2uEapServerPopTx(es->wrap, eapBuf, sizeof(eapBuf), &eapLen);
+        if (pr <= 0) break;
+        size_t el = apEapBuildEapol(sta->queued, sizeof(sta->queued), IEEE802_1X_TYPE_EAP_PACKET, eapBuf, eapLen);
+        if (!el) return LIBUSB_ERROR_IO;
+        sta->queuedLength = el;
+        sta->queuedEncrypted = false;
+      }
+      size_t length = apStaEapolFrame(s, sta, txBuffer);
+      if (!length) return LIBUSB_ERROR_IO;
+      int r = transmitFrame(usb, 0x08, txBuffer, length);
+      forced_memzero(sta->queued, sizeof(sta->queued));
+      sta->queuedLength = 0;
+      sta->queuedEncrypted = false;
+      if (r) return r;
+      if (!s->wpa3EntMode) break;
+    }
   }
   return 0;
 }
@@ -3724,7 +3831,7 @@ static void apEmitLeaseJson(const char *event, const struct ApSta *sta) {
 static int apRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
                        const char *ssid, unsigned channel, const uint8_t pmk[32]) {
   const uint8_t *own = activeOwnMac(efuse);
-  if (monitorOnly || (!apCfg.openMode && !apCfg.oweMode && !pmk) || !ssid || !*ssid ||
+  if (monitorOnly || (!apCfg.openMode && !apCfg.oweMode && !apCfg.wpa3EntMode && !pmk) || !ssid || !*ssid ||
       strlen(ssid) > 32 || !unicastMac(own)) return LIBUSB_ERROR_INVALID_PARAM;
   uint8_t bssid[6];
   memcpy(bssid, own, 6);
@@ -3826,7 +3933,7 @@ static int apRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
   }
   if (result) goto done;
   if (usb) phyDmInit(&activePhyDm, efuse, channel, monotonicMs());
-  const char *secName = apCfg.oweMode ? "OWE" : apCfg.openMode ? "Open" :
+  const char *secName = apCfg.wpa3EntMode ? "WPA3-Enterprise" : apCfg.oweMode ? "OWE" : apCfg.openMode ? "Open" :
                         apCfg.wpa3Mode ? "WPA3-SAE" : apCfg.transitionMode ? "WPA2/WPA3" : "WPA2-PSK";
   printf("AP %s started: SSID=%s channel=%u %s%u+WMM+PS+rekey (%s%s%s%s%s%s%s%s); up to %u clients, %s\n",
          apShareMode ? "share-test" : apLocalMode ? "local" : "test", ssid, channel,
@@ -4059,6 +4166,7 @@ static int apRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
       }
       if (result) break;
     }
+    (void)apWpa3EntTick(&s, now);
     result = flushAllApEapol(usb, &s, txBuffer);
     if (result) break;
     int received = 0;

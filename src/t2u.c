@@ -8547,7 +8547,7 @@ static int selftest(void) {
     (void)decodeBeacon(record, length, &beacon);
   }
   puts("PASS: conditional radio tables, RX descriptor bounds and beacon IE bounds");
-  return phyDmSelftest() || hwAccelSelftest() || ipv6Selftest() || modesSelftest() || monitorSelftest() || monTxSelftest() || securitySelftest() || tkipSelftest() || ccmpSelftest() || psDefragSelftest() || throughputSelftest() || nd6Selftest() || dhcpSelftest() || leaseSelftest() || ipSelftest() || benchSelftest() || blockAckSelftest() || txBlockAckSelftest() || wpaSelftest() || kvrSelftest() || kvrPmfSelftest() || ftSelftest() || sidecarSelftest() || tdlsAnqpSelftest() || repeaterSelftest() || meshSelftest() || wpsDppSelftest() || labSelftest() || responderSelftest();
+  return phyDmSelftest() || hwAccelSelftest() || ipv6Selftest() || modesSelftest() || monitorSelftest() || monTxSelftest() || securitySelftest() || tkipSelftest() || ccmpSelftest() || psDefragSelftest() || throughputSelftest() || nd6Selftest() || dhcpSelftest() || leaseSelftest() || ipSelftest() || benchSelftest() || blockAckSelftest() || txBlockAckSelftest() || wpaSelftest() || kvrSelftest() || kvrPmfSelftest() || ftSelftest() || sidecarSelftest() || tdlsAnqpSelftest() || repeaterSelftest() || meshSelftest() || wpsDppSelftest() || labSelftest() || responderSelftest() || (wpa3EntSelftest() ? 0 : 1);
 }
 
 static bool removed; // Set by rxFailure; cleared by any register success or a reopen.
@@ -12693,6 +12693,7 @@ static void printUsage(FILE *stream, const char *program) {
   fputs("Lab override flags: --force-dfs-tx (allow TX on DFS 52-144 ch%4==0 for AP/IBSS/mesh/repeater/inject/STA; no CAC/radar detection; conservative DFS TX power caps apply), --tx-power-override DBM (0..63 dBm fixed power index = min(63, 2*DBM); overrides EFUSE/regional/--tx-power-cap caps; conflicts with --tx-power-cap), --inject-any-addr (inject-test skips SSID/--bssid scan filters, allows broadcast/zero --bssid, bypasses own-MAC address filter and allows mismatched/spoofed frame Addr1..4/BSSID bytes as crafted)\n", stream);
   fputs("Sidecar flags (STA session commands only): --monitor-pcap PATH (DLT 127 Radiotap pcap of STA RX + EAPOL/SW TX, O_CREAT|O_TRUNC|O_NOFOLLOW 0600; never '-') and --keylog PATH (0600 Wireshark 80211_keys UAT file with own-session PMK)\n", stream);
   fputs("AP flags (ap-local/ap-test/ap-share-test/p2p-go): --ap-width 20|40|40+|40-|80 (5G VHT80=433Mbps), --acs (or channel 'auto'), --open, --owe, --owe-transition HIDDEN_SSID, --extra-ssid NAME, --ft (802.11r AP), --wps-registrar [--wps-pin-fd N] (ap-local/ap-test), --anqp-domain DOMAIN (802.11u ANQP), --sta-rate-limit KBPS, --wds, --wpa3, --wpa2-wpa3, --pmf optional|required|off, --csa SECONDS:CHANNEL (announce IE 37 and switch), --dhcp-range START-END, --dhcp-lease SEC, --dhcp-dns IP, --ap-bssid MAC, --clone-pcap FILE|--clone-hex HEX [--clone-ssid|--clone-bssid|--clone-security|--clone-channel CHANNEL], --hw-crypto, --mac\n", stream);
+  fputs("WPA3-Enterprise AP (--wpa3-ent on ap-local/ap-test/ap-share-test only): RSN AKM 00-0F-AC:5 (802.1X-SHA256), CCMP-128, PMF required (MFPC|MFPR, BIP-CMAC-128). Requires --eap-server-cert FILE (PEM server cert + chain) and --eap-server-key FILE (PEM private key) plus either --eap-server-ca FILE (client cert CA verification) or --eap-server-no-verify (explicit opt-out of client cert chain verification). Optional: --eap-server-identity ID (exact EAP identity allowlist). Supported EAP method: EAP-TLS only. Conflicts: --wpa3, --wpa2-wpa3, --open, --owe, --owe-transition, --wps-registrar, --ft, --extra-ssid, --passphrase-fd, station --eap/--pmf off|optional, cloned security, p2p-go. 802.11 Open System authentication, EAPOL-Start/EAP, then 4-way handshake; data port stays blocked until 4-way completes; EAPOL-Logoff tears down PTK/PMK.\n", stream);
   fputs("Association commands accept --bssid MAC, --open (open Wi-Fi), --wep (explicit legacy WEP-40/104 opt-in, SW crypto only, broken), --wpa1 (explicit legacy WPA1-TKIP opt-in, SW crypto only), --wpa3 (SAE), --owe (RFC 8110 Enhanced Open), --ft (802.11r Fast BSS Transition), --roam-rssi DBM (active 11k/11v roaming below threshold, -95..-20), --pmf optional|required|off, --hw-crypto (HW AES CAM), and 802.1X: --eap peap|ttls|tls|pwd|fast|teap --identity USER [--anon-identity ID] [--ca-cert PATH|--no-ca-verify] [--client-cert PATH --private-key PATH] [--pac-file PATH] [--phase2 STR]\n", stream);
   fputs("Tunnel/connect commands also accept --default-route (split /1 IPv4+IPv6 default route) and --dns auto|IP1[,IP2] (session-scoped macOS DNS)\n", stream);
   fputs("ibss FILE SSID CHANNEL [SECONDS]: start an IEEE 802.11 IBSS (Ad-Hoc) network (192.168.78.1 ARP/ICMP responder)\n", stream);
@@ -12860,6 +12861,21 @@ int main(int argc, char **argv) {
         i += 2;
       } else if (!endFlags && !strcmp(argv[i], "--wpa2-wpa3")) {
         apCfg.transitionMode = true; i++;
+      } else if (!endFlags && !strcmp(argv[i], "--wpa3-ent")) {
+        if (apCfg.wpa3EntMode) return 2;
+        apCfg.wpa3EntMode = true; apCfg.eapServer.enabled = true; i++;
+      } else if (!endFlags && (!strcmp(argv[i], "--eap-server-cert") || !strcmp(argv[i], "--eap-server-key") ||
+                              !strcmp(argv[i], "--eap-server-ca") || !strcmp(argv[i], "--eap-server-identity"))) {
+        if (i + 1 >= argc || !argv[i + 1][0] || !strcmp(argv[i + 1], "-")) return 2;
+        char *dst = !strcmp(argv[i], "--eap-server-cert") ? apCfg.eapServer.certPath :
+                    !strcmp(argv[i], "--eap-server-key") ? apCfg.eapServer.keyPath :
+                    !strcmp(argv[i], "--eap-server-ca") ? apCfg.eapServer.caPath : apCfg.eapServer.identity;
+        size_t cap = dst == apCfg.eapServer.identity ? sizeof(apCfg.eapServer.identity) : sizeof(apCfg.eapServer.certPath);
+        if (dst[0] || strlen(argv[i + 1]) >= cap) return 2;
+        snprintf(dst, cap, "%s", argv[i + 1]); i += 2;
+      } else if (!endFlags && !strcmp(argv[i], "--eap-server-no-verify")) {
+        if (apCfg.eapServer.noVerify) return 2;
+        apCfg.eapServer.noVerify = true; i++;
       } else if (!endFlags && !strcmp(argv[i], "--csa")) {
         if (i + 1 >= argc || !parseCsaSpec(argv[i + 1], &apCfg.csaAfter, &apCfg.csaChannel)) return 2;
         i += 2;
@@ -13715,7 +13731,7 @@ int main(int argc, char **argv) {
                       apCfg.dhcpStart || apCfg.dhcpEnd || apCfg.dhcpLeaseSec || apCfg.dhcpDns;
   bool anyDhcpFlag = apCfg.dhcpStart || apCfg.dhcpEnd || apCfg.dhcpLeaseSec || apCfg.dhcpDns;
   if (apTestMode && apCfg.cloneActive && apCfg.cloneUseSecurity) {
-    bool userSecurity = secCfg.openMode || secCfg.wpa3Mode || secCfg.oweMode ||
+    bool userSecurity = apCfg.wpa3EntMode || secCfg.openMode || secCfg.wpa3Mode || secCfg.oweMode ||
                         apCfg.transitionMode || secCfg.wpa1Mode || secCfg.wepMode ||
                         secCfg.eapMode != EAP_MODE_NONE;
     if (userSecurity) {
@@ -13770,6 +13786,33 @@ int main(int argc, char **argv) {
   } else if (apCfg.width != 20 || apCfg.transitionMode || apCfg.csaAfter || apCfg.csaChannel || anyAdvApFlag) {
     wpsDppWipeConfig(&wpsDppCfg);
     return 2;
+  }
+  if (apCfg.wpa3EntMode) {
+    if (!apWpa3EntValidateConfig(&apCfg.eapServer, &apCfg, &secCfg, passphraseFd >= 3, ftOptIn,
+                                 argv[1]) ||
+        (secCfg.pmfExplicit && secCfg.pmfMode != PMF_REQUIRED) ||
+        (apCfg.cloneActive && apCfg.cloneUseSecurity) ||
+        !responderIsApCommand(argv[1]) || modesCfg.p2pGo) {
+      wpsDppWipeConfig(&wpsDppCfg);
+      fputs("--wpa3-ent: invalid mode combination or missing cert/key/CA flags (need --eap-server-cert, --eap-server-key and --eap-server-ca or --eap-server-no-verify)\n", stderr);
+      return 2;
+    }
+    if (!apEapPathReadable(apCfg.eapServer.certPath) ||
+        !apEapPathReadable(apCfg.eapServer.keyPath) ||
+        (apCfg.eapServer.caPath[0] && !apEapPathReadable(apCfg.eapServer.caPath))) {
+      fputs("--wpa3-ent: certificate, key or CA file is not a readable regular file\n", stderr);
+      return 2;
+    }
+    void *preflightTls = apEapInitTlsCtx(&apCfg.eapServer);
+    if (!preflightTls) {
+      fputs("--wpa3-ent: failed to load server certificate/private key or CA certificate (or key mismatch)\n", stderr);
+      return 2;
+    }
+    tls_deinit(preflightTls);
+  } else {
+    // Any --eap-server-* flag without --wpa3-ent is an invalid CLI combination.
+    if (apCfg.eapServer.certPath[0] || apCfg.eapServer.keyPath[0] || apCfg.eapServer.caPath[0] ||
+        apCfg.eapServer.identity[0] || apCfg.eapServer.noVerify) return 2;
   }
   if (apTestMode && apCfg.cloneActive) {
     uint8_t summaryBssid[6] = {0};
@@ -13855,7 +13898,7 @@ int main(int argc, char **argv) {
   if (secCfg.wepMode && authenticate)
     puts("WARNING: legacy WEP mode enabled by explicit --wep opt-in (cryptographically broken)");
   bool needPmk = authenticate && !secCfg.openMode && !secCfg.wepMode && !secCfg.oweMode &&
-                 secCfg.eapMode == EAP_MODE_NONE && !onboardingMode;
+                 !apCfg.wpa3EntMode && secCfg.eapMode == EAP_MODE_NONE && !onboardingMode;
   if (authenticate && secCfg.wepMode) {
     char keyBuf[256];
     char *read = NULL;
@@ -14110,6 +14153,7 @@ done:
   forced_memzero(&secCfg, sizeof(secCfg));
   forced_memzero(&repeaterCfg, sizeof(repeaterCfg));
   wpsDppWipeConfig(&wpsDppCfg);
+  forced_memzero(&apCfg.eapServer, sizeof(apCfg.eapServer));
   if (result < 0) fprintf(stderr, "FAIL: %s\n",
                          result == SESSION_LINK_LOST ? "association lost" :
                          result == SESSION_LEASE_LOST ? "DHCP lease lost" :
