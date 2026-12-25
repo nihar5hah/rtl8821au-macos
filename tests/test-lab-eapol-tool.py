@@ -1,0 +1,489 @@
+#!/usr/bin/env python3
+"""Offline tests for scripts/t2u-eapol-tool.py (stdlib only, no USB)."""
+
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+TOOL = ROOT / "scripts" / "t2u-eapol-tool.py"
+sys.path.insert(0, str(ROOT / "tests"))
+import lab_fixtures as fx  # noqa: E402
+
+spec = importlib.util.spec_from_file_location("t2u_eapol_tool", TOOL)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+PASS = b"correct horse battery staple"
+ESSID = b"LabNet"
+AP = fx.AP_DEFAULT
+STA = fx.STA_DEFAULT
+PMKID = bytes.fromhex("00112233445566778899aabbccddeeff")
+PMKID2 = bytes.fromhex("ffeeddccbbaa99887766554433221100")
+
+
+def test_pmk_and_ptk_vectors():
+    # Public IEEE 802.11i PBKDF2 vector (password "password", SSID "IEEE").
+    expected = bytes.fromhex(
+        "f42c6fc52df0ebef9ebb4b90b38a5f902e83fe1b135a70e23aed762e9710a12e")
+    assert mod.pmk_from_passphrase(b"password", b"IEEE") == expected
+    pmk = mod.pmk_from_passphrase(PASS, ESSID)
+    assert pmk == fx.wpa_pmk(PASS, ESSID)
+    # 64 hex characters are a raw PMK, not a passphrase.
+    assert mod.pmk_from_passphrase(pmk.hex().encode(), ESSID) == pmk
+    for bad in (b"short", b"x" * 64, b"x" * 127):
+        try:
+            mod.pmk_from_passphrase(bad, ESSID)
+            raise AssertionError("accepted invalid passphrase length")
+        except mod.EapolError:
+            pass
+
+    anonce, snonce = bytes(range(32)), bytes(range(32, 64))
+    ptk384 = mod.derive_ptk(pmk, AP, STA, anonce, snonce, 48)
+    ptk512 = mod.derive_ptk(pmk, AP, STA, anonce, snonce, 64)
+    assert ptk384 == fx.wpa_ptk(pmk, AP, STA, anonce, snonce, 384)
+    assert ptk512 == fx.wpa_ptk(pmk, AP, STA, anonce, snonce, 512)
+    assert ptk512[:48] == ptk384
+    # Argument order must not matter: Min/Max is applied to MACs and nonces.
+    assert mod.derive_ptk(pmk, STA, AP, snonce, anonce, 48) == ptk384
+    assert mod.prf_sha1(pmk, b"Pairwise key expansion",
+                        b"".join(sorted((AP, STA)) + sorted((anonce, snonce))), 48) == ptk384
+
+
+def test_extract_full_handshake():
+    hs = fx.build_4way(pmkid=PMKID)
+    data = fx.pcap_bytes(fx.handshake_records(hs))
+    az, stats = mod.analyze_bytes(data)
+    assert stats["records"] == 5, stats
+    assert stats["msg_counts"] == {"M1": 1, "M2": 1, "M3": 1, "M4": 1}, stats
+    assert stats["truncated_records"] == 0 and stats["malformed_eapol"] == 0
+    assert stats["linktype"] == 127 and stats["timestamps"] == "us"
+    assert len(az.session_order) == 1
+    sess = az.session_report(az.session_order[0])
+    assert (sess["ap"], sess["sta"], sess["replay_counter"]) == (
+        mod.mac_str(AP), mod.mac_str(STA), 7)
+    assert sess["essid"] == ESSID.decode() and sess["essid_hex"] == ESSID.hex()
+    assert sess["pmkids"] == [PMKID.hex()]
+    assert sess["complete_4way"] and sess["m4_nonce_zeroed"]
+    assert sess["anonces_m1"] == [hs["anonce"].hex()]
+    assert sess["anonces_m3"] == [hs["anonce"].hex()]
+    assert sess["snonces_m2"] == [hs["snonce"].hex()]
+    m2 = [m for m in sess["messages"] if m["msg"] == "M2"][0]
+    assert m2["mic"] == hs["m2"][81:97].hex()
+    assert m2["eapol"] == hs["m2"].hex()
+
+    lines, warnings, hsum = mod.extract_hashes(az)
+    assert warnings == [], warnings
+    pmk_line = f"WPA*01*{PMKID.hex()}*{AP.hex()}*{STA.hex()}*{ESSID.hex()}***"
+    mic2 = hs["m2"][81:97].hex()
+    eapol2 = hs["m2"].hex()
+    line_00 = (f"WPA*02*{mic2}*{AP.hex()}*{STA.hex()}*{ESSID.hex()}"
+               f"*{hs['anonce'].hex()}*{eapol2}*00")
+    line_02 = (f"WPA*02*{mic2}*{AP.hex()}*{STA.hex()}*{ESSID.hex()}"
+               f"*{hs['anonce'].hex()}*{eapol2}*02")
+    assert lines == [pmk_line, line_00, line_02], lines
+    assert hsum == {"pmkid_lines": 1, "eapol_lines": 2, "skipped_no_essid": 0,
+                    "skipped_no_anonce": 0, "skipped_m4_zero_nonce": 1,
+                    "skipped_m2_invalid": 0}, hsum
+    for line in lines:
+        assert len(line.split("*")) == 9
+    # EAPOL field starts at the EAPOL version byte and carries the MIC.
+    fields = line_00.split("*")
+    assert fields[7] == eapol2 and fields[7][:6] == "020300"
+    assert fields[8] == "00" and len(fields[6]) == 64
+
+    # Session report JSON is serialisable and keeps raw key data out when not asked.
+    report = az.build_report(with_raw=False)
+    json.dumps(report)
+    assert "eapol" not in report["sessions"][0]["messages"][0]
+    json.dumps(az.build_report(with_raw=True))
+
+
+def test_m4_nonzero_nonce_pair_01():
+    hs = fx.build_4way(pmkid=PMKID, m4_nonce=fx.build_4way()["snonce"])
+    az, _ = mod.analyze_bytes(fx.pcap_bytes(fx.handshake_records(hs)))
+    sess = az.session_report(az.session_order[0])
+    assert not sess["m4_nonce_zeroed"]
+    lines, warnings, hsum = mod.extract_hashes(az)
+    assert warnings == []
+    mp01 = [line for line in lines if line.endswith("*01")]
+    assert len(mp01) == 1
+    fields = mp01[0].split("*")
+    assert fields[1] == "02" and fields[2] == hs["m4"][81:97].hex()
+    assert fields[6] == hs["anonce"].hex() and fields[7] == hs["m4"].hex()
+    assert hsum["eapol_lines"] == 3 and hsum["skipped_m4_zero_nonce"] == 0
+    # hashcat-format verify: with M4 carrying SNonce the M4 MIC must verify too.
+    res = mod.verify_analyzer(az, ESSID.decode(), PASS)
+    assert res["valid"] and res["sessions"][0]["m4_mic"] == "valid", res
+
+
+def test_verify_accept_reject():
+    hs = fx.build_4way()
+    az, _ = mod.analyze_bytes(fx.pcap_bytes(fx.handshake_records(hs)))
+    good = mod.verify_analyzer(az, ESSID.decode(), PASS)
+    assert good["valid"] and good["sessions_checked"] == 1
+    s = good["sessions"][0]
+    assert (s["m2_mic"], s["m3_mic"], s["m4_mic"]) == ("valid", "valid", "valid"), s
+    assert s["kdv"] == 2 and s["ptk_bits"] == 384
+
+    bad = mod.verify_analyzer(az, ESSID.decode(), b"wrong password!!")
+    assert not bad["valid"]
+    s = bad["sessions"][0]
+    assert (s["m2_mic"], s["m3_mic"], s["m4_mic"]) == ("invalid", "invalid", "invalid")
+    # Raw PMK (64 hex) works as well.
+    raw = mod.verify_analyzer(az, ESSID.decode(), hs["pmk"].hex())
+    assert raw["valid"]
+    # Wrong ESSID changes the PMK and must fail.
+    wrong_essid = mod.verify_analyzer(az, "OtherNet", PASS)
+    assert not wrong_essid["valid"]
+
+    # Handshake without M4: M2/M3 verify, M4 is missing.
+    hs3 = fx.build_4way()
+    az3, _ = mod.analyze_bytes(fx.pcap_bytes(
+        fx.handshake_records(hs3, include_m4=False)))
+    res3 = mod.verify_analyzer(az3, ESSID.decode(), PASS)
+    assert res3["valid"] and res3["sessions"][0]["m4_mic"] == "missing"
+
+    # Only M2 present (no M1/M3): no ANonce -> nothing verifiable.
+    recs = fx.handshake_records(hs, include_m4=False)
+    only_m2 = [recs[0], recs[2]]
+    azm, _ = mod.analyze_bytes(fx.pcap_bytes(only_m2))
+    resm = mod.verify_analyzer(azm, ESSID.decode(), PASS)
+    assert not resm["valid"] and resm["sessions"][0]["m2_mic"] == "missing"
+
+    # M1+M2 only (no M3/M4) verifies the challenge.
+    recs_by_ts = fx.handshake_records(hs, with_beacon=False, include_m4=False)[:2]
+    az12, _ = mod.analyze_bytes(fx.pcap_bytes(recs_by_ts))
+    res12 = mod.verify_analyzer(az12, ESSID.decode(), PASS)
+    assert res12["valid"] and res12["sessions"][0]["m2_mic"] == "valid"
+    assert res12["sessions"][0]["m3_mic"] == "missing"
+
+
+def test_tkip_kdv1_and_unsupported_kdv3():
+    hs = fx.build_4way(kdv=1, descriptor_type=254)
+    az, stats = mod.analyze_bytes(fx.pcap_bytes(fx.handshake_records(hs)))
+    assert stats["msg_counts"] == {"M1": 1, "M2": 1, "M3": 1, "M4": 1}
+    res = mod.verify_analyzer(az, ESSID.decode(), PASS)
+    s = res["sessions"][0]
+    assert res["valid"] and s["kdv"] == 1 and s["ptk_bits"] == 512, s
+    assert (s["m2_mic"], s["m3_mic"], s["m4_mic"]) == ("valid", "valid", "valid")
+
+    hs3 = fx.build_4way(kdv=3)
+    az3, _ = mod.analyze_bytes(fx.pcap_bytes(fx.handshake_records(hs3)))
+    res3 = mod.verify_analyzer(az3, ESSID.decode(), PASS)
+    s3 = res3["sessions"][0]
+    assert not res3["valid"] and s3["m2_mic"] == "unsupported" and s3["kdv"] == 3
+    assert "not supported" in s3["note"]
+
+
+def test_essid_unknown_skips_and_override():
+    hs = fx.build_4way(pmkid=PMKID)
+    data = fx.pcap_bytes(fx.handshake_records(hs, with_beacon=False))
+    az, _ = mod.analyze_bytes(data)
+    lines, warnings, hsum = mod.extract_hashes(az)
+    assert lines == [] and hsum["skipped_no_essid"] == 2
+    assert any("ESSID unknown" in w for w in warnings)
+
+    az2, _ = mod.analyze_bytes(data, essid_override="OtherESSID")
+    assert az2.essid_for(mod.mac_str(AP), mod.mac_str(STA)) == b"OtherESSID"
+    lines2, warnings2, _ = mod.extract_hashes(az2)
+    assert len(lines2) == 3 and warnings2 == []
+    assert lines2[0].endswith(f"*{b'OtherESSID'.hex()}***")
+    assert f"*{b'OtherESSID'.hex()}*" in lines2[1]
+
+    # Association-request SSID is used when no beacon was captured.
+    recs = fx.handshake_records(hs, with_beacon=False)
+    assoc = fx.assoc_req_frame(AP, STA, b"AssocNet")
+    recs.insert(0, (999.0, fx.radiotap() + assoc))
+    az3, _ = mod.analyze_bytes(fx.pcap_bytes(recs))
+    assert az3.essid_for(mod.mac_str(AP), mod.mac_str(STA)) == b"AssocNet"
+    assert len(mod.extract_hashes(az3)[0]) == 3
+
+
+def test_pmkid_from_m1_and_m2():
+    hs = fx.build_4way(pmkid=PMKID, m2_key_data=fx.pmkid_kde(PMKID2))
+    az, _ = mod.analyze_bytes(fx.pcap_bytes(fx.handshake_records(hs)))
+    sess = az.session_report(az.session_order[0])
+    assert sess["pmkids"] == [PMKID.hex(), PMKID2.hex()]
+    lines, _, hsum = mod.extract_hashes(az)
+    assert hsum["pmkid_lines"] == 2
+    assert any(line.startswith(f"WPA*01*{PMKID2.hex()}*") for line in lines)
+
+    # Duplicate PMKID in M1 and M2 collapses to one line.
+    hs_dup = fx.build_4way(pmkid=PMKID, m2_key_data=fx.pmkid_kde(PMKID))
+    az_dup, _ = mod.analyze_bytes(fx.pcap_bytes(fx.handshake_records(hs_dup)))
+    assert mod.extract_hashes(az_dup)[2]["pmkid_lines"] == 1
+
+    # A key-data TLV claiming a length past the buffer must not crash the parser.
+    assert mod.extract_pmkids(b"\xdd\x14\x00\x0f\xac\x04" + b"\x00" * 5) == []
+    assert mod.extract_pmkids(b"\xdd\xff") == []
+    bad = fx.build_4way(pmkid=PMKID,
+                        m1_key_data=b"\xdd\x14\x00\x0f\xac\x04" + PMKID + b"\xdd\x40\x00")
+    az_bad, _ = mod.analyze_bytes(fx.pcap_bytes(fx.handshake_records(bad)))
+    assert az_bad.session_report(az_bad.session_order[0])["pmkids"] == [PMKID.hex()]
+
+    # PMKID inside encrypted key data (M3) is not readable and must be ignored.
+    hs3 = fx.build_4way(m3_key_data=fx.pmkid_kde(PMKID2))
+    az3, _ = mod.analyze_bytes(fx.pcap_bytes(fx.handshake_records(hs3)))
+    assert az3.session_report(az3.session_order[0])["pmkids"] == []
+
+
+def test_logoff_group_and_other_eapol():
+    hs = fx.build_4way()
+    recs = fx.handshake_records(hs)
+    group = fx.eapol_key(fx.K_ACK | fx.K_MIC | fx.K_SECURE | fx.K_ENC_KEY_DATA | 0, 8,
+                         b"\x00" * 32, b"\x22" * 24)
+    recs.append((2000.0, fx.radiotap() + fx.data_frame(AP, STA, "ap", group)))
+    recs.append((2000.1, fx.radiotap() + fx.data_frame(AP, STA, "sta", fx.eapol_logoff())))
+    recs.append((2000.2, fx.radiotap() + fx.data_frame(AP, STA, "sta", fx.eapol_start())))
+    recs.append((2000.3, fx.radiotap() + fx.data_frame(AP, STA, "sta", b"\x02\x00\x00\x00")))
+    az, stats = mod.analyze_bytes(fx.pcap_bytes(recs))
+    assert stats["group_key_frames"] == 1
+    assert stats["eapol_logoff"] == 1 and stats["eapol_start"] == 1
+    assert stats["eapol_other"] == 1
+    assert stats["msg_counts"] == {"M1": 1, "M2": 1, "M3": 1, "M4": 1}
+    assert len(az.logoffs) == 1 and az.logoffs[0]["ap"] == mod.mac_str(AP)
+    assert len(az.group_frames) == 1
+    assert len(az.session_order) == 1   # group keys do not join the 4-way session
+    report = az.build_report()
+    assert report["logoff"] and report["logoff"][0]["sta"] == mod.mac_str(STA)
+    # Group messages never produce EAPOL hash lines.
+    lines, _, _ = mod.extract_hashes(az)
+    assert all(not line.endswith(("03", "04", "05")) for line in lines)
+
+
+def test_malformed_and_truncation_never_crash():
+    hs = fx.build_4way(pmkid=PMKID)
+    mpdu = fx.data_frame(AP, STA, "ap", hs["m1"])
+    full = fx.radiotap() + mpdu
+    # Every cut of a full radiotap+MPDU record.
+    for cut in range(len(full) + 1):
+        mod.analyze_bytes(fx.pcap_bytes([(1.0, full[:cut])]))
+    # Truncated EAPOL (body length says more than captured) -> malformed, skipped.
+    short_m2 = fx.data_frame(AP, STA, "sta", hs["m2"][:-10])
+    az, stats = mod.analyze_bytes(fx.pcap_bytes([(1.0, fx.radiotap() + short_m2)]))
+    assert stats["malformed_eapol"] == 1 and stats["msg_counts"]["M2"] == 0
+    # Key Data Length larger than the EAPOL-Key body -> malformed, skipped.
+    bad = bytearray(fx.eapol_key(fx.K_MIC | fx.K_KEY_TYPE, 1, b"\x01" * 32, b""))
+    struct.pack_into(">H", bad, 97, 300)
+    badf = fx.data_frame(AP, STA, "sta", bytes(bad))
+    az, stats = mod.analyze_bytes(fx.pcap_bytes([(1.0, fx.radiotap() + badf)]))
+    assert stats["malformed_eapol"] == 1 and stats["msg_counts"]["M2"] == 0
+    # EAPOL body shorter than the 95-byte fixed header.
+    tiny = b"\x02\x03\x00\x10" + b"\x00" * 16
+    az, stats = mod.analyze_bytes(fx.pcap_bytes(
+        [(1.0, fx.radiotap() + fx.data_frame(AP, STA, "sta", tiny))]))
+    assert stats["malformed_eapol"] == 1
+    # Request/Error frames, unknown descriptor and odd flag mixes are ignored.
+    for info, desc in ((fx.K_REQUEST | fx.K_ACK | fx.K_KEY_TYPE, 2),
+                       (0x0400 | fx.K_MIC | fx.K_KEY_TYPE, 2),
+                       (fx.K_ACK | fx.K_KEY_TYPE, 99),
+                       (fx.K_ACK, 2)):
+        frame = fx.eapol_key(info, 1, b"\x02" * 32, b"", descriptor_type=desc)
+        az, stats = mod.analyze_bytes(fx.pcap_bytes(
+            [(1.0, fx.radiotap() + fx.data_frame(AP, STA, "ap", frame))]))
+        assert sum(stats["msg_counts"].values()) == 0 or info == fx.K_ACK
+    # Bad pcap headers surface as EapolError (the CLI turns that into exit 2).
+    for blob in (b"", b"\xd4\xc3\xb2\xa1" + b"\x00" * 10,
+                 fx.pcap_bytes([], linktype=1), b"not a pcap file at all!!"):
+        try:
+            mod.analyze_bytes(blob)
+            raise AssertionError("accepted invalid pcap")
+        except mod.EapolError:
+            pass
+    # Truncated record header and truncated record payload are counted, not fatal.
+    good = fx.pcap_bytes([(1.0, full)])
+    az, stats = mod.analyze_bytes(good[:-5])
+    assert stats["truncated_records"] == 1 and stats["msg_counts"]["M1"] == 0
+    az, stats = mod.analyze_bytes(good + b"\x00" * 7)
+    assert stats["truncated_records"] == 1
+    # Oversized incl_len aborts safely.
+    huge = good[:24] + struct.pack("<IIII", 1, 0, 0xFFFFFFFF, 0xFFFFFFFF) + b"\x00" * 8
+    az, stats = mod.analyze_bytes(huge)
+    assert stats["truncated_records"] == 1
+    # Radiotap flag cases: bad FCS skipped, FCS stripped.
+    bad_fcs = fx.radiotap(flags=0x40) + mpdu
+    az, stats = mod.analyze_bytes(fx.pcap_bytes([(1.0, bad_fcs)]))
+    assert stats["bad_fcs"] == 1 and stats["msg_counts"]["M1"] == 0
+    with_fcs = fx.radiotap(flags=0x10) + mpdu + b"\xde\xad\xbe\xef"
+    az, stats = mod.analyze_bytes(fx.pcap_bytes([(1.0, with_fcs)]))
+    assert stats["msg_counts"]["M1"] == 1
+    # Garbage radiotap length / namespace / unsupported bitmap are skipped.
+    ns_rt = b"\x00\x00\x08\x00" + struct.pack("<I", 1 << 29)
+    unsup_rt = b"\x00\x00\x08\x00" + struct.pack("<I", 1 << 23)
+    for rt, key in ((b"\x00\x00\xff\xff\x00\x00\x00\x00", "truncated_radiotap"),
+                    (ns_rt, "namespace_skipped"), (unsup_rt, "unsupported_radiotap")):
+        az, stats = mod.analyze_bytes(fx.pcap_bytes([(1.0, rt + mpdu)]))
+        assert sum(stats["msg_counts"].values()) == 0 and stats[key] == 1, (rt.hex(), stats)
+
+
+def test_alt_pcap_formats_qos_protected_raw_and_ndjson():
+    hs = fx.build_4way(pmkid=PMKID)
+    recs = fx.handshake_records(hs)
+    # Big-endian nanosecond PCAP.
+    az, stats = mod.analyze_bytes(fx.pcap_bytes(recs, endian=">", nano=True))
+    assert stats["endian"] == ">" and stats["timestamps"] == "ns"
+    assert len(mod.extract_hashes(az)[0]) == 3
+    # Raw 802.11 (DLT 105), no radiotap headers.
+    raw_recs = []
+    for ts, body in recs:
+        rt_len, _ = mod.parse_radiotap(body)
+        raw_recs.append((ts, body[rt_len:]))
+    az, stats = mod.analyze_bytes(fx.pcap_bytes(raw_recs, linktype=105))
+    assert stats["linktype"] == 105 and len(az.session_order) == 1
+    assert stats["msg_counts"] == {"M1": 1, "M2": 1, "M3": 1, "M4": 1}
+    assert len(mod.extract_hashes(az)[0]) == 3
+    # QoS data frame (with 2-byte QoS control) still parses.
+    qrecs = fx.handshake_records(hs, frame_fn=lambda e, d: fx.data_frame(AP, STA, d, e, qos=True))
+    az, stats = mod.analyze_bytes(fx.pcap_bytes(qrecs))
+    assert stats["msg_counts"] == {"M1": 1, "M2": 1, "M3": 1, "M4": 1}
+    # Protected data frames are skipped and counted.
+    precs = [(1.0, fx.radiotap() + fx.data_frame(AP, STA, "ap", hs["m1"], protected=True))]
+    az, stats = mod.analyze_bytes(fx.pcap_bytes(precs))
+    assert stats["protected_data"] == 1 and stats["msg_counts"]["M1"] == 0
+    # IBSS/WDS data frames are ignored.
+    wds = bytearray(fx.data_frame(AP, STA, "ap", hs["m1"]))
+    wds[1] |= 0x03
+    az, stats = mod.analyze_bytes(fx.pcap_bytes([(1.0, fx.radiotap() + bytes(wds))]))
+    assert stats["msg_counts"]["M1"] == 0
+    # NDJSON: beacon supplies the ESSID; frame/hex objects carry radiotap frames.
+    lines = [json.dumps({"type": "beacon", "bssid": mod.mac_str(AP),
+                         "ssid": ESSID.decode(), "channel": 6})]
+    for i, (_, body) in enumerate(recs[1:]):
+        lines.append(json.dumps({"type": "frame", "ts": 10 + i, "hex": body.hex()}))
+    lines.append("{not json")
+    lines.append(json.dumps({"type": "frame", "hex": "zz"}))
+    az, stats = mod.analyze_bytes(("\n".join(lines) + "\n").encode())
+    assert stats["linktype"] == "ndjson" and stats["ndjson_bad_lines"] == 1
+    assert stats["msg_counts"] == {"M1": 1, "M2": 1, "M3": 1, "M4": 1}
+    out, warnings, _ = mod.extract_hashes(az)
+    assert len(out) == 3 and warnings == []
+    # A raw MPDU inside a hex object works via the fallback path.
+    raw_mpdu = fx.data_frame(AP, STA, "sta", hs["m2"]).hex()
+    az, stats = mod.analyze_bytes((json.dumps({"type": "frame", "hex": raw_mpdu}) + "\n").encode())
+    assert stats["msg_counts"]["M2"] == 1
+
+
+def test_cli():
+    hs = fx.build_4way(pmkid=PMKID)
+    pcap = fx.pcap_bytes(fx.handshake_records(hs))
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        pcap_path = td / "cap.pcap"
+        pcap_path.write_bytes(pcap)
+        out_path = td / "hashes.22000"
+        r = subprocess.run([sys.executable, str(TOOL), "extract", str(pcap_path),
+                            "--out", str(out_path)], capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        assert r.stdout == ""
+        assert stat.S_IMODE(os.stat(out_path).st_mode) == 0o600
+        content = out_path.read_text().splitlines()
+        assert len(content) == 3, content
+        assert "sessions=1" in r.stderr and "pmkid_lines=1" in r.stderr
+        assert "eapol_lines=2" in r.stderr
+
+        # Existing 0644 file is tightened to 0600 on overwrite.
+        plain = td / "plain.22000"
+        plain.write_text("old\n")
+        os.chmod(plain, 0o644)
+        r = subprocess.run([sys.executable, str(TOOL), "extract", str(pcap_path),
+                            "--out", str(plain), "--quiet"], capture_output=True, text=True)
+        assert r.returncode == 0 and r.stderr == ""
+        assert stat.S_IMODE(os.stat(plain).st_mode) == 0o600
+        assert plain.read_text().splitlines() == content
+
+        # Symlink output is refused and the target is untouched.
+        victim = td / "victim.txt"
+        victim.write_text("keep")
+        link = td / "link.22000"
+        link.symlink_to(victim)
+        r = subprocess.run([sys.executable, str(TOOL), "extract", str(pcap_path),
+                            "--out", str(link)], capture_output=True, text=True)
+        assert r.returncode == 2 and "symlink" in r.stderr
+        assert victim.read_text() == "keep"
+
+        # --json emits the structured report on stdout with hash lines.
+        r = subprocess.run([sys.executable, str(TOOL), "extract", str(pcap_path), "--json",
+                            "--quiet"], capture_output=True, text=True)
+        assert r.returncode == 0 and r.stderr == ""
+        report = json.loads(r.stdout)
+        assert report["pcap"] == str(pcap_path)
+        assert len(report["hashes"]) == 3 and report["sessions"][0]["essid"] == ESSID.decode()
+        assert report["hash_summary"]["eapol_lines"] == 2
+        assert report["stats"]["msg_counts"]["M3"] == 1
+
+        # No ESSID (no beacon) -> no lines, warning on stderr, exit 0.
+        nobeacon = td / "nobeacon.pcap"
+        nobeacon.write_bytes(fx.pcap_bytes(fx.handshake_records(hs, with_beacon=False)))
+        r = subprocess.run([sys.executable, str(TOOL), "extract", str(nobeacon)],
+                           capture_output=True, text=True)
+        assert r.returncode == 0 and r.stdout == ""
+        assert "warning:" in r.stderr and "ESSID unknown" in r.stderr
+        r = subprocess.run([sys.executable, str(TOOL), "extract", str(nobeacon),
+                            "--essid", "LabNet", "--quiet"], capture_output=True, text=True)
+        assert r.returncode == 0 and len(r.stdout.splitlines()) == 3
+
+        # verify: correct passphrase (from file) -> exit 0; wrong -> exit 1.
+        pwfile = td / "pw.txt"
+        pwfile.write_text(PASS.decode() + "\n")
+        r = subprocess.run([sys.executable, str(TOOL), "verify", str(pcap_path),
+                            "--essid", "LabNet", "--passphrase-file", str(pwfile),
+                            "--json"], capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        assert PASS.decode() not in r.stdout and PASS.decode() not in r.stderr
+        vr = json.loads(r.stdout)
+        assert vr["valid"] and vr["sessions"][0]["m3_mic"] == "valid"
+        r = subprocess.run([sys.executable, str(TOOL), "verify", str(pcap_path),
+                            "--essid", "LabNet", "--passphrase", "wrong password!!"],
+                           capture_output=True, text=True)
+        assert r.returncode == 1 and "not verified" in r.stdout
+        assert "wrong password!!" not in r.stdout and "wrong password!!" not in r.stderr
+        # verify via --passphrase-fd (pipe).
+        rfd, wfd = os.pipe()
+        os.write(wfd, PASS + b"\n")
+        os.close(wfd)
+        try:
+            r = subprocess.run([sys.executable, str(TOOL), "verify", str(pcap_path),
+                                "--essid", "LabNet", "--passphrase-fd", str(rfd)],
+                               capture_output=True, text=True, pass_fds=(rfd,))
+        finally:
+            os.close(rfd)
+        assert r.returncode == 0 and "VALID" in r.stdout, (r.returncode, r.stdout, r.stderr)
+        # Missing passphrase source, short passphrase and bad pcap -> exit 2.
+        for extra in ([], ["--passphrase", "short"], ["--passphrase"]):
+            r = subprocess.run([sys.executable, str(TOOL), "verify", str(pcap_path),
+                                "--essid", "LabNet"] + extra, capture_output=True, text=True)
+            assert r.returncode == 2, (extra, r.returncode, r.stderr)
+        bad = td / "bad.pcap"
+        bad.write_bytes(b"garbage")
+        r = subprocess.run([sys.executable, str(TOOL), "extract", str(bad)],
+                           capture_output=True, text=True)
+        assert r.returncode == 2 and "error:" in r.stderr
+        r = subprocess.run([sys.executable, str(TOOL), "verify", str(bad), "--essid",
+                            "LabNet", "--passphrase", PASS.decode()],
+                           capture_output=True, text=True)
+        assert r.returncode == 2 and "error:" in r.stderr
+        # stdin input works.
+        r = subprocess.run([sys.executable, str(TOOL), "extract", "-", "--quiet"],
+                           input=pcap, capture_output=True)
+        assert r.returncode == 0 and len(r.stdout.splitlines()) == 3
+
+
+def main():
+    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
+    for fn in tests:
+        fn()
+        print(f"ok {fn.__name__}")
+    print(f"{len(tests)} eapol-tool tests passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

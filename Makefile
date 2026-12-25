@@ -25,6 +25,12 @@ build/test-ap-auth: tests/test-ap-auth.c src/t2u.c $(T2U_HEADERS) build/rtl8821a
 build/test-ap-auth-sanitized: tests/test-ap-auth.c src/t2u.c $(T2U_HEADERS) build/rtl8821a-tables.h $(WPA_SANITIZED) $(AP_SANITIZED)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -O1 -fsanitize=address,undefined $< $(WPA_SANITIZED) $(AP_SANITIZED) $(LDLIBS) -o $@
 
+build/test-krack-guard: tests/test-krack-guard.c src/t2u.c $(T2U_HEADERS) build/rtl8821a-tables.h $(WPA_OBJECTS) $(AP_OBJECTS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(WPA_OBJECTS) $(AP_OBJECTS) $(LDLIBS) -o $@
+
+build/test-krack-guard-sanitized: tests/test-krack-guard.c src/t2u.c $(T2U_HEADERS) build/rtl8821a-tables.h $(WPA_SANITIZED) $(AP_SANITIZED)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -O1 -fsanitize=address,undefined $< $(WPA_SANITIZED) $(AP_SANITIZED) $(LDLIBS) -o $@
+
 .PHONY: all app probe test check
 all: build/t2u build/t2u-tunnel build/t2u-share-test
 
@@ -108,13 +114,18 @@ probe: build/t2u
 test: build/t2u
 	./build/t2u selftest
 
-check: test build/t2u-sanitized build/t2u-tunnel build/t2u-tunnel-sanitized build/t2u-share-test build/probe-vmnet-dhcp build/test-usb-reconnect build/test-usb-reconnect-sanitized build/test-ap-auth build/test-ap-auth-sanitized build/test-share-broker build/test-share-broker-sanitized
+check: test build/t2u-sanitized build/t2u-tunnel build/t2u-tunnel-sanitized build/t2u-share-test build/probe-vmnet-dhcp build/test-usb-reconnect build/test-usb-reconnect-sanitized build/test-ap-auth build/test-ap-auth-sanitized build/test-krack-guard build/test-krack-guard-sanitized build/test-share-broker build/test-share-broker-sanitized
 	./build/t2u-share-test selftest
 	./build/test-share-broker
 	./build/test-share-broker-sanitized
 	python3 tests/test-share-cleanup.py
 	./build/test-ap-auth
 	./build/test-ap-auth-sanitized
+	./build/test-krack-guard
+	./build/test-krack-guard-sanitized
+	python3 tests/test-lab-eapol-tool.py
+	python3 tests/test-lab-wps-toolkit.py
+	python3 tests/test-lab-krack-test.py
 	python3 tests/test-monitor-sweep.py
 	python3 tests/test-extcap.py
 	python3 tests/test-command-args.py
