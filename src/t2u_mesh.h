@@ -608,6 +608,7 @@ static size_t meshBuildMpm(uint8_t out[512], const struct MeshNode *n,
 
 static bool meshParseMpm(const uint8_t *frame, size_t len, struct MeshMpmFrame *out) {
   if (!frame || !out || len < 26 || frame[0] != 0xd0) return false;
+  if ((frame[1] & 0x44) || (WPA_GET_LE16(frame + 22) & 0x0f)) return false;
   if (frame[24] != MESH_CAT_SELF_PROTECTED) return false;
   uint8_t action = frame[25];
   if (action != MESH_ACTION_MPM_OPEN && action != MESH_ACTION_MPM_CONFIRM &&
@@ -919,6 +920,7 @@ static bool meshParseHwmp(const uint8_t *frame, size_t len, uint8_t *eidOut,
                           struct MeshPreq *preqOut, struct MeshPrep *prepOut,
                           struct MeshPerr *perrOut, uint8_t taOut[6]) {
   if (!frame || len < 28 || frame[0] != 0xd0 ||
+      (frame[1] & 0x44) || (WPA_GET_LE16(frame + 22) & 0x0f) ||
       frame[24] != MESH_CAT_HWMP || frame[25] != MESH_ACTION_HWMP) return false;
   uint8_t eid = frame[26], elen = frame[27];
   if (28u + elen > len) return false;
@@ -1170,7 +1172,7 @@ static size_t meshBuildDataFrame(uint8_t out[4096],
 
 static bool meshParseDataFrame(const uint8_t *frame, size_t len, struct MeshDataHdr *out) {
   if (!frame || !out || len < 38 || frame[0] != 0x88) return false;
-  if ((frame[1] & 0x43) != 0x03) return false; // Must be ToDS=1, FromDS=1, unprotected
+  if ((frame[1] & 0x47) != 0x03 || (WPA_GET_LE16(frame + 22) & 0x0f)) return false; // ToDS=1, FromDS=1, unprotected, unfragmented
   uint16_t qos = WPA_GET_LE16(frame + 30);
   if (!(qos & 0x0100)) return false; // Mesh Control Present bit 8
   uint8_t meshFlags = frame[32];
@@ -1453,6 +1455,18 @@ static int meshSelftest(void) {
   MS_CHECK(rx1[28] == MESH_DEFAULT_TTL - 1u && !meshPathFind(&a, macC, t + 310));
   // Propagated PERR must not loop back on B (path already removed).
   MS_CHECK(meshHandleHwmp(&b, rx1, rx1Len, t + 315, rx2, &rx2Len, ra) == 0);
+  // Verify Protected / More-Fragments / non-zero fragNum rejected by MPM, HWMP, and Mesh Data parsers.
+  {
+    uint8_t bad[512];
+    memcpy(bad, tx1, tx1Len); bad[1] |= 0x40; MS_CHECK(!meshParseMpm(bad, tx1Len, &mpm));
+    memcpy(bad, tx1, tx1Len); bad[1] |= 0x04; MS_CHECK(!meshParseMpm(bad, tx1Len, &mpm));
+    memcpy(bad, tx1, tx1Len); bad[22] |= 0x01; MS_CHECK(!meshParseMpm(bad, tx1Len, &mpm));
+    memcpy(bad, perrFrame, perrLen); bad[1] |= 0x40; MS_CHECK(!meshParseHwmp(bad, perrLen, NULL, NULL, NULL, NULL, NULL));
+    memcpy(bad, perrFrame, perrLen); bad[1] |= 0x04; MS_CHECK(!meshParseHwmp(bad, perrLen, NULL, NULL, NULL, NULL, NULL));
+    memcpy(bad, perrFrame, perrLen); bad[22] |= 0x01; MS_CHECK(!meshParseHwmp(bad, perrLen, NULL, NULL, NULL, NULL, NULL));
+    memcpy(bad, dataBuf, bcLen); bad[1] |= 0x04; MS_CHECK(!meshParseDataFrame(bad, bcLen, &dh));
+    memcpy(bad, dataBuf, bcLen); bad[22] |= 0x01; MS_CHECK(!meshParseDataFrame(bad, bcLen, &dh));
+  }
   // Verify B->C close ack moves C to HOLDING.
   MS_CHECK(meshParseMpm(tx1, tx1Len, &mpm) && mpm.action == MESH_ACTION_MPM_CLOSE);
   MS_CHECK(meshPeerHandleMpm(&c, &mpm, t + 320, rx1, &rx1Len, rx2, &rx2Len, &perr) == 1);
@@ -1476,7 +1490,7 @@ static int meshTransmit(libusb_device_handle *usb, const uint8_t *mpdu, size_t m
   txDescriptor(buf, mpduLen, channel, queue);
   if (isBcast) WPA_PUT_LE32(buf, WPA_GET_LE32(buf) | (1u << 24));
   txChecksum(buf);
-  return transmitFrame(usb, queue == 16 ? 0x09 : 0x08, buf, 40 + mpduLen);
+  return transmitFrame(usb, queue == 18 ? 0x09 : 0x08, buf, 40 + mpduLen);
 }
 
 static void meshBroadcastPerr(libusb_device_handle *usb, struct MeshNode *n,
@@ -1485,7 +1499,7 @@ static void meshBroadcastPerr(libusb_device_handle *usb, struct MeshNode *n,
   uint8_t frame[512];
   static const uint8_t bcast[6] = {0xff,0xff,0xff,0xff,0xff,0xff};
   size_t len = meshBuildPerrFrame(frame, n, bcast, perr);
-  if (len) (void)meshTransmit(usb, frame, len, channel, 16, true);
+  if (len) (void)meshTransmit(usb, frame, len, channel, 18, true);
 }
 
 static int meshRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
@@ -1562,7 +1576,7 @@ static int meshRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
           meshProbeReqMatches(rx.frame, mpduLen, &node)) {
         uint8_t pr[512];
         size_t plen = meshBuildBeacon(pr, &node, true, rx.frame + 10);
-        if (plen && !meshTransmit(usb, pr, plen, channel, 16, false)) probes++;
+        if (plen && !meshTransmit(usb, pr, plen, channel, 18, false)) probes++;
         continue;
       }
       if ((rx.frame[0] == 0x80 || rx.frame[0] == 0x50) && unicastMac(rx.frame + 10) &&
@@ -1571,11 +1585,10 @@ static int meshRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
         if (meshParseBeacon(rx.frame, mpduLen, &bi) &&
             meshIdMatches(&node, bi.meshId, bi.meshIdLen) && meshConfigCompatible(&bi.config)) {
           struct MeshPeer *p = meshPeerFind(&node, rx.frame + 10);
-          if (p) p->lastSeenMs = now;
-          else {
+          if (!p) {
             uint8_t openFrame[512]; size_t openLen = 0;
             if (meshPeerOpen(&node, rx.frame + 10, now, openFrame, &openLen))
-              (void)meshTransmit(usb, openFrame, openLen, channel, 16, false);
+              (void)meshTransmit(usb, openFrame, openLen, channel, 18, false);
           }
         }
         continue;
@@ -1588,15 +1601,15 @@ static int meshRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
             uint8_t r1[512], r2[512]; size_t r1Len = 0, r2Len = 0;
             struct MeshPerr perr;
             unsigned cnt = meshPeerHandleMpm(&node, &mpm, now, r1, &r1Len, r2, &r2Len, &perr);
-            if (cnt >= 1 && r1Len) (void)meshTransmit(usb, r1, r1Len, channel, 16, false);
-            if (cnt >= 2 && r2Len) (void)meshTransmit(usb, r2, r2Len, channel, 16, false);
+            if (cnt >= 1 && r1Len) (void)meshTransmit(usb, r1, r1Len, channel, 18, false);
+            if (cnt >= 2 && r2Len) (void)meshTransmit(usb, r2, r2Len, channel, 18, false);
             meshBroadcastPerr(usb, &node, &perr, channel);
           }
         } else if (rx.frame[24] == MESH_CAT_HWMP) {
           hwmpRx++;
           uint8_t rep[512], ra[6]; size_t repLen = 0;
           if (meshHandleHwmp(&node, rx.frame, mpduLen, now, rep, &repLen, ra) == 1 && repLen)
-            (void)meshTransmit(usb, rep, repLen, channel, 16, is_multicast_ether_addr(ra));
+            (void)meshTransmit(usb, rep, repLen, channel, 18, is_multicast_ether_addr(ra));
         }
         continue;
       }

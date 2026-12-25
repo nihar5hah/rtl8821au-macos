@@ -411,9 +411,25 @@ def classify_bss_from_ndjson(obj):
     return "WPA2-PSK", pmf, findings
 
 
-def has_bip_mme(frame):
-    """Return True if a group-addressed mgmt frame carries a trailing BIP MME (ID 76, len 16)."""
-    return bool(frame[4] & 1) and len(frame) >= 44 and frame[-18] == 76 and frame[-17] == 16
+def has_bip_mme(frame, subtype, bss_info=None):
+    """Return True if a group-addressed mgmt frame on a PMF-capable BSS carries a structurally valid trailing BIP MME (ID 76, len 16). Note: BIP MIC is not cryptographically verified without IGTK."""
+    if not (frame[4] & 1) or len(frame) < 44:
+        return False
+    if bss_info is None or not bss_info.get("mfpc"):
+        return False
+    if subtype in (10, 12):  # Disassoc / Deauth: fixed 2B reason code at 24..25, IEs start at 26.
+        pos = 26
+        last_eid = None
+        last_elen = None
+        while pos + 2 <= len(frame):
+            eid, elen = frame[pos], frame[pos + 1]
+            pos += 2
+            if pos + elen > len(frame):
+                return False
+            pos += elen
+            last_eid, last_elen = eid, elen
+        return pos == len(frame) and last_eid == 76 and last_elen == 16
+    return frame[-18] == 76 and frame[-17] == 16
 
 
 def _md_escape(val):
@@ -545,14 +561,14 @@ class ConformanceAuditor:
                 "findings": findings,
             }
         elif subtype == 12 and not protected:
-            if not has_bip_mme(frame):
+            if not has_bip_mme(frame, subtype, self.bss.get(bssid)):
                 self._record_unprot(bssid, "deauth", ts)
         elif subtype == 10 and not protected:
-            if not has_bip_mme(frame):
+            if not has_bip_mme(frame, subtype, self.bss.get(bssid)):
                 self._record_unprot(bssid, "disassoc", ts)
         elif subtype == 13 and not protected and len(frame) >= 26:
             cat = frame[24]
-            if cat in ROBUST_ACTION_CATEGORIES and not has_bip_mme(frame):
+            if cat in ROBUST_ACTION_CATEGORIES and not has_bip_mme(frame, subtype, self.bss.get(bssid)):
                 self._record_unprot(bssid, "action", ts)
 
     def feed_ndjson_line(self, raw_line):

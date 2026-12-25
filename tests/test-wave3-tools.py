@@ -837,6 +837,12 @@ class TestConformanceAudit(unittest.TestCase):
         # Unicast Deauth carrying bogus ID 76 tail MUST still count as unprotected.
         for idx in range(5):
             records.append((make_mgmt_frame(12, sta, b_pmf, b_pmf, body=b"\x07\x00" + bip_mme), 153, idx * 10000))
+        # Spoofed broadcast Deauth carrying bogus ID 76 tail on a NON-PMF BSS MUST still count as unprotected.
+        for idx in range(5):
+            records.append((make_mgmt_frame(12, mcast, b_wpa2, b_wpa2, body=b"\x07\x00" + bip_mme), 154, idx * 10000))
+        # Misaligned IE before trailing ID 76 on PMF BSS MUST still count as unprotected.
+        for idx in range(5):
+            records.append((make_mgmt_frame(12, mcast, b_pmf, b_pmf, body=b"\x07\x00\xdd\x99" + bip_mme), 155, idx * 10000))
 
         pcap_path = self.dir / "audit_w3.pcap"
         pcap_path.write_bytes(make_pcap(records))
@@ -844,10 +850,10 @@ class TestConformanceAudit(unittest.TestCase):
         res = run_tool(AUDIT_TOOL, str(pcap_path), "--format", "json", "--markdown", str(md_path))
         self.assertEqual(res.returncode, 0, res.stderr.decode())
         rep = json.loads(res.stdout.decode())
-        self.assertNotIn("02:00:00:00:00:42", rep["unprotected_mgmt_counts"])
-        self.assertEqual(rep["unprotected_mgmt_counts"]["02:00:00:00:00:43"], {"deauth": 5, "disassoc": 0, "action": 0})
-        bursts = [(b["bssid"], b["kind"]) for b in rep["unprotected_mgmt_bursts"]]
-        self.assertEqual(bursts, [("02:00:00:00:00:43", "deauth")])
+        self.assertEqual(rep["unprotected_mgmt_counts"]["02:00:00:00:00:42"], {"deauth": 5, "disassoc": 0, "action": 0})
+        self.assertEqual(rep["unprotected_mgmt_counts"]["02:00:00:00:00:43"], {"deauth": 10, "disassoc": 0, "action": 0})
+        bursts = sorted((b["bssid"], b["kind"]) for b in rep["unprotected_mgmt_bursts"])
+        self.assertEqual(bursts, [("02:00:00:00:00:42", "deauth"), ("02:00:00:00:00:43", "deauth")])
 
         md = md_path.read_text(encoding="utf-8")
         self.assertNotIn("<SSID>", md)

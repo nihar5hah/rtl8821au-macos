@@ -26,6 +26,7 @@
 struct WpsDppConfig {
   bool wpsPbc;
   bool wpsPinSet;
+  int wpsPinFd;
   char wpsPin[9];
   bool dppUriSet;
   char dppUri[512];
@@ -342,8 +343,9 @@ struct WpsPeer {
   struct wps_context ctx;
   struct wps_registrar *reg;
   struct wps_data *wps;
-  bool isRegistrar, pbc, started, done, failed, regSuccess, hasCred;
+  bool isRegistrar, pbc, started, done, failed, regSuccess, hasCred, needFragAck;
   uint8_t eapId;
+  uint8_t reasmOpCode;
   uint8_t peerMac[ETH_ALEN];
   char pin[9];
   uint8_t networkKeyBuf[64];
@@ -465,6 +467,8 @@ static void wpsWipeSecrets(struct WpsPeer *p) {
   forced_memzero(p->reasm, sizeof(p->reasm));
   p->reasmLen = 0;
   p->reasmExpected = 0;
+  p->reasmOpCode = 0;
+  p->needFragAck = false;
 }
 
 static void wpsPeerDeinit(struct WpsPeer *p) {
@@ -605,6 +609,13 @@ static int wpsNextFrame(struct WpsPeer *p, uint8_t *out, size_t outCap, size_t *
     return wpsWrapEapolWsc(WSC_EAP_CODE_REQUEST, ++p->eapId, WSC_Start, 0, 0,
                            NULL, 0, out, outCap, outLen) == 0 ? 1 : -1;
   }
+  if (p->needFragAck) {
+    p->needFragAck = false;
+    uint8_t code = p->isRegistrar ? WSC_EAP_CODE_REQUEST : WSC_EAP_CODE_RESPONSE;
+    uint8_t id = p->isRegistrar ? ++p->eapId : p->eapId;
+    return wpsWrapEapolWsc(code, id, WSC_FRAG_ACK, 0, 0,
+                           NULL, 0, out, outCap, outLen) == 0 ? 1 : -1;
+  }
   enum wsc_op_code op = WSC_MSG;
   struct wpabuf *msg = wps_get_msg(p->wps, &op);
   if (!msg) {
@@ -642,26 +653,44 @@ static int wpsProcessFrame(struct WpsPeer *p, const uint8_t *eapol, size_t eapol
     p->started = true;
     return 0;
   }
+  if (wf.opCode == WSC_FRAG_ACK) return 0;
   const uint8_t *msgData = wf.payload;
   size_t msgLen = wf.payloadLen;
   if (wf.flags & WSC_FLAGS_MF) {
     if (wf.hasTotalLen) {
-      if (wf.totalLen > sizeof(p->reasm)) { p->failed = true; return -1; }
+      if (p->reasmLen > 0 || wf.totalLen == 0 || wf.totalLen < wf.payloadLen ||
+          wf.totalLen > sizeof(p->reasm)) {
+        p->failed = true;
+        return -1;
+      }
       p->reasmExpected = wf.totalLen;
-      p->reasmLen = 0;
+      p->reasmOpCode = wf.opCode;
+    } else if (p->reasmLen == 0) {
+      p->reasmOpCode = wf.opCode;
+    } else if (wf.opCode != p->reasmOpCode) {
+      p->failed = true;
+      return -1;
     }
     if (wf.payloadLen > sizeof(p->reasm) - p->reasmLen) { p->failed = true; return -1; }
     if (wf.payloadLen) memcpy(p->reasm + p->reasmLen, wf.payload, wf.payloadLen);
     p->reasmLen += wf.payloadLen;
+    p->needFragAck = true;
     return 0;
   }
   if (p->reasmLen > 0) {
-    if (wf.payloadLen > sizeof(p->reasm) - p->reasmLen) { p->failed = true; return -1; }
+    if (wf.hasTotalLen || wf.opCode != p->reasmOpCode ||
+        wf.payloadLen > sizeof(p->reasm) - p->reasmLen) {
+      p->failed = true;
+      return -1;
+    }
     if (wf.payloadLen) memcpy(p->reasm + p->reasmLen, wf.payload, wf.payloadLen);
     p->reasmLen += wf.payloadLen;
     if (p->reasmExpected && p->reasmLen != p->reasmExpected) { p->failed = true; return -1; }
     msgData = p->reasm;
     msgLen = p->reasmLen;
+  } else if (wf.hasTotalLen && (wf.totalLen == 0 || wf.totalLen != wf.payloadLen)) {
+    p->failed = true;
+    return -1;
   }
   struct wpabuf buf;
   wpabuf_set(&buf, msgData, msgLen);
@@ -669,6 +698,7 @@ static int wpsProcessFrame(struct WpsPeer *p, const uint8_t *eapol, size_t eapol
   forced_memzero(p->reasm, p->reasmLen);
   p->reasmLen = 0;
   p->reasmExpected = 0;
+  p->reasmOpCode = 0;
   if (res == WPS_DONE) {
     p->done = true;
     return 0;
@@ -1114,10 +1144,43 @@ static int wpsDppSelftest(void) {
   if (wpsParseBeaconIe(ieBuf, ieLen - 1, &info) == 0) return 1;
   const uint8_t nonWpsIe[] = {0, 4, 't', 'e', 's', 't'};
   if (wpsParseBeaconIe(nonWpsIe, sizeof(nonWpsIe), &info) != 0 || info.present) return 1;
-  // Malformed EAP-WSC unwrap rejection
+  // Malformed EAP-WSC unwrap rejection + fragmentation WSC_FRAG_ACK & LF checks
   uint8_t badEapol[20] = {2, 0, 0, 12, 1, 1, 0, 12, 254, 0, 0x37, 0x2a, 0, 0, 0, 99, 4, 0};
   struct EapWscFrame badWf;
   if (wpsUnwrapEapolWsc(badEapol, sizeof(badEapol), &badWf) == 0) return 1;
+  {
+    const uint8_t macA[ETH_ALEN] = {0x02, 0x21, 0x22, 0x23, 0x24, 0x25};
+    struct WpsPeer fp;
+    uint8_t frag[128], ack[128];
+    size_t fragLen = 0, ackLen = 0;
+    struct EapWscFrame awf;
+    if (wpsEnrolleeInit(&fp, macA, true, NULL) != 0) return 1;
+    // Reject MF with totalLen < payloadLen.
+    if (wpsWrapEapolWsc(WSC_EAP_CODE_REQUEST, 1, WSC_MSG, WSC_FLAGS_MF | WSC_FLAGS_LF, 2,
+                        (const uint8_t *)"ABCD", 4, frag, sizeof(frag), &fragLen) != 0 ||
+        wpsProcessFrame(&fp, frag, fragLen) == 0) {
+      wpsPeerDeinit(&fp);
+      return 1;
+    }
+    wpsPeerDeinit(&fp);
+    // Valid first fragment sets needFragAck -> wpsNextFrame emits WSC_FRAG_ACK; repeated LF rejected.
+    if (wpsEnrolleeInit(&fp, macA, true, NULL) != 0) return 1;
+    if (wpsWrapEapolWsc(WSC_EAP_CODE_REQUEST, 2, WSC_MSG, WSC_FLAGS_MF | WSC_FLAGS_LF, 8,
+                        (const uint8_t *)"ABCD", 4, frag, sizeof(frag), &fragLen) != 0 ||
+        wpsProcessFrame(&fp, frag, fragLen) != 0 || !fp.needFragAck ||
+        wpsNextFrame(&fp, ack, sizeof(ack), &ackLen) != 1 ||
+        wpsUnwrapEapolWsc(ack, ackLen, &awf) != 0 || awf.opCode != WSC_FRAG_ACK || fp.needFragAck) {
+      wpsPeerDeinit(&fp);
+      return 1;
+    }
+    if (wpsWrapEapolWsc(WSC_EAP_CODE_REQUEST, 3, WSC_MSG, WSC_FLAGS_LF, 4,
+                        (const uint8_t *)"EFGH", 4, frag, sizeof(frag), &fragLen) != 0 ||
+        wpsProcessFrame(&fp, frag, fragLen) == 0) {
+      wpsPeerDeinit(&fp);
+      return 1;
+    }
+    wpsPeerDeinit(&fp);
+  }
 
   // 3. Full WPS Enrollee <-> Registrar M1-M8 handshakes (PBC + authorized PIN)
   if (wpsRunHandshakeSelftest(true, NULL) != 0) return 1;

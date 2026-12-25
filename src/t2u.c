@@ -2447,6 +2447,9 @@ static void wpaState(void *ctx, enum wpa_states state) {
     forced_memzero(w->pending, sizeof(w->pending)); w->pendingLength = 0;
     forced_memzero(w->keys, sizeof(w->keys));
     memset(w->keySet, 0, sizeof(w->keySet));
+    forced_memzero(w->tkipTxMic, sizeof(w->tkipTxMic));
+    forced_memzero(w->tkipRxMic, sizeof(w->tkipRxMic));
+    memset(w->keyCipher, 0, sizeof(w->keyCipher));
     forced_memzero(w->igtk, sizeof(w->igtk));
     memset(w->igtkSet, 0, sizeof(w->igtkSet));
     forced_memzero(w->igtkIpn, sizeof(w->igtkIpn));
@@ -12156,7 +12159,7 @@ static void printUsage(FILE *stream, const char *program) {
   fputs("Global flags: --json (NDJSON telemetry), --mac random|XX:XX:XX:XX:XX:XX (custom MAC), --passphrase-fd N (pipe/socketpair secret input), --hw-crypto (HW AES CAM), --anqp (query ANQP during scan), --tdls-peer MAC (802.11z TDLS direct peer)\n", stream);
   fputs("anqp-scan FILE CHANNEL BSSID: query 802.11u/Passpoint ANQP GAS elements from an advertising AP\n", stream);
   fputs("dpp-bootstrap [CHANNEL]: generate an ephemeral P-256 Wi-Fi Easy Connect (DPP) QR bootstrap URI\n", stream);
-  fputs("Onboarding flags: --wps-pbc (WPS push-button), --wps-pin PIN (authorized 8-digit WPS PIN with checksum), --dpp-uri URI (Wi-Fi Easy Connect DPP QR URI)\n", stream);
+  fputs("Onboarding flags: --wps-pbc (WPS push-button), --wps-pin-fd N (read authorized 8-digit WPS PIN from fd >= 3), --dpp-uri URI (Wi-Fi Easy Connect DPP QR URI)\n", stream);
   fputs("PHY tuning flags: --tx-power-cap DBM (0..30, cap-down only), --rts-threshold N (0..2347), --cts-to-self, --retry-limit SHORT:LONG (1..63 each), --short-preamble, --tx-ldpc (gated on AP RX-LDPC), --obss-intolerant\n", stream);
   fputs("Sidecar flags (STA session commands only): --monitor-pcap PATH (DLT 127 Radiotap pcap of STA RX + EAPOL/SW TX, O_CREAT|O_TRUNC|O_NOFOLLOW 0600; never '-') and --keylog PATH (0600 Wireshark 80211_keys UAT file with own-session PMK)\n", stream);
   fputs("AP flags (ap-local/ap-test/ap-share-test/p2p-go): --ap-width 20|40|40+|40-|80 (5G VHT80=433Mbps), --acs (or channel 'auto'), --open, --owe, --owe-transition HIDDEN_SSID, --extra-ssid NAME, --sta-rate-limit KBPS, --wds, --wpa3, --wpa2-wpa3, --pmf optional|required|off, --csa SECONDS:CHANNEL (announce IE 37 and switch), --dhcp-range START-END, --dhcp-lease SEC, --dhcp-dns IP, --hw-crypto, --mac\n", stream);
@@ -12335,18 +12338,24 @@ int main(int argc, char **argv) {
         if (i + 1 >= argc || meshCfg.ip || !parseIpv4Addr(argv[i + 1], &meshCfg.ip)) return 2;
         i += 2;
       } else if (!endFlags && !strcmp(argv[i], "--wps-pbc")) {
+        if (wpsDppCfg.wpsPbc) { wpsDppWipeConfig(&wpsDppCfg); return 2; }
         wpsDppCfg.wpsPbc = true; i++;
-      } else if (!endFlags && !strcmp(argv[i], "--wps-pin")) {
-        if (i + 1 >= argc || !wpsPinValid(argv[i + 1])) return 2;
-        snprintf(wpsDppCfg.wpsPin, sizeof(wpsDppCfg.wpsPin), "%s", argv[i + 1]);
+      } else if (!endFlags && !strcmp(argv[i], "--wps-pin-fd")) {
+        if (i + 1 >= argc || wpsDppCfg.wpsPinSet) { wpsDppWipeConfig(&wpsDppCfg); return 2; }
+        char *end; long fd = strtol(argv[i + 1], &end, 10);
+        if (!argv[i + 1][0] || *end || fd < 3 || fd > INT_MAX) { wpsDppWipeConfig(&wpsDppCfg); return 2; }
+        wpsDppCfg.wpsPinFd = (int)fd;
         wpsDppCfg.wpsPinSet = true; i += 2;
       } else if (!endFlags && !strcmp(argv[i], "--dpp-uri")) {
-        if (i + 1 >= argc || !argv[i + 1][0] || strlen(argv[i + 1]) >= sizeof(wpsDppCfg.dppUri))
+        if (i + 1 >= argc || wpsDppCfg.dppUriSet || !argv[i + 1][0] ||
+            strlen(argv[i + 1]) >= sizeof(wpsDppCfg.dppUri)) {
+          wpsDppWipeConfig(&wpsDppCfg);
           return 2;
+        }
         struct dpp_global *checkDpp = dpp_global_init(NULL);
         int ok = checkDpp ? dppParseQrUri(checkDpp, argv[i + 1], NULL) : -1;
         if (checkDpp) dpp_global_deinit(checkDpp);
-        if (ok != 0) return 2;
+        if (ok != 0) { wpsDppWipeConfig(&wpsDppCfg); return 2; }
         snprintf(wpsDppCfg.dppUri, sizeof(wpsDppCfg.dppUri), "%s", argv[i + 1]);
         wpsDppCfg.dppUriSet = true; i += 2;
       } else {
@@ -12354,11 +12363,14 @@ int main(int argc, char **argv) {
       }
     }
     argc = out;
-    if (argc < 2) return 2;
+    if (argc < 2) { wpsDppWipeConfig(&wpsDppCfg); return 2; }
   }
   // Parse optional trailing/interleaved station/AP flags (after command, FILE, SSID).
   if (argc >= 2 && !strcmp(argv[1], "dpp-bootstrap")) {
-    if (argc > 3 || wpsDppCfg.wpsPbc || wpsDppCfg.wpsPinSet || wpsDppCfg.dppUriSet) return 2;
+    if (argc > 3 || wpsDppCfg.wpsPbc || wpsDppCfg.wpsPinSet || wpsDppCfg.dppUriSet) {
+      wpsDppWipeConfig(&wpsDppCfg);
+      return 2;
+    }
     unsigned dppCh = 0;
     if (argc == 3) {
       char *end; unsigned long ch = strtoul(argv[2], &end, 10);
@@ -12448,17 +12460,36 @@ int main(int argc, char **argv) {
   }
   if (secCfg.wpa1Mode && (secCfg.openMode || secCfg.wpa3Mode || secCfg.oweMode || ftOptIn ||
       secCfg.eapMode != EAP_MODE_NONE || secCfg.pmfMode == PMF_REQUIRED ||
-      psDefragCfg.fragThreshold)) return 2;
-  if (secCfg.openMode && (secCfg.wpa3Mode || secCfg.oweMode || secCfg.eapMode != EAP_MODE_NONE)) return 2;
-  if (ftOptIn && (secCfg.openMode || secCfg.oweMode)) return 2;
-  if (secCfg.wpa3Mode && (secCfg.oweMode || secCfg.eapMode != EAP_MODE_NONE || secCfg.pmfMode == PMF_OFF)) return 2;
-  if (secCfg.oweMode && (secCfg.eapMode != EAP_MODE_NONE || secCfg.pmfMode == PMF_OFF)) return 2;
+      psDefragCfg.fragThreshold || hwCryptoCfg.enabled)) {
+    wpsDppWipeConfig(&wpsDppCfg);
+    return 2;
+  }
+  if (secCfg.openMode && (secCfg.wpa3Mode || secCfg.oweMode || secCfg.eapMode != EAP_MODE_NONE)) {
+    wpsDppWipeConfig(&wpsDppCfg);
+    return 2;
+  }
+  if (ftOptIn && (secCfg.openMode || secCfg.oweMode)) {
+    wpsDppWipeConfig(&wpsDppCfg);
+    return 2;
+  }
+  if (secCfg.wpa3Mode && (secCfg.oweMode || secCfg.eapMode != EAP_MODE_NONE || secCfg.pmfMode == PMF_OFF)) {
+    wpsDppWipeConfig(&wpsDppCfg);
+    return 2;
+  }
+  if (secCfg.oweMode && (secCfg.eapMode != EAP_MODE_NONE || secCfg.pmfMode == PMF_OFF)) {
+    wpsDppWipeConfig(&wpsDppCfg);
+    return 2;
+  }
   if (secCfg.eapMode != EAP_MODE_NONE) {
-    if (!secCfg.eapIdentity[0]) return 2;
-    if (secCfg.eapMode == EAP_MODE_TLS && (!secCfg.eapClientCert[0] || !secCfg.eapPrivateKey[0])) return 2;
+    if (!secCfg.eapIdentity[0]) { wpsDppWipeConfig(&wpsDppCfg); return 2; }
+    if (secCfg.eapMode == EAP_MODE_TLS && (!secCfg.eapClientCert[0] || !secCfg.eapPrivateKey[0])) {
+      wpsDppWipeConfig(&wpsDppCfg);
+      return 2;
+    }
   }
   if ((wpsDppCfg.wpsPbc && wpsDppCfg.wpsPinSet) ||
       ((wpsDppCfg.wpsPbc || wpsDppCfg.wpsPinSet) && wpsDppCfg.dppUriSet) ||
+      ((wpsDppCfg.wpsPbc || wpsDppCfg.wpsPinSet) && (secCfg.wpa3Mode || ftOptIn)) ||
       ((wpsDppCfg.wpsPbc || wpsDppCfg.wpsPinSet || wpsDppCfg.dppUriSet) &&
        (secCfg.openMode || secCfg.oweMode || secCfg.eapMode != EAP_MODE_NONE))) {
     wpsDppWipeConfig(&wpsDppCfg);
@@ -12919,7 +12950,7 @@ int main(int argc, char **argv) {
   if ((bssidSelected || anySecFlag) && ((!apTestMode && (directInject || monInject || modesCfg.ibss || meshCfg.active || modesCfg.p2pScan || anqpScanCmd || !calibrate || !ssid)) ||
       (apTestMode && (bssidSelected || secCfg.eapMode != EAP_MODE_NONE)))) return 2;
   if ((wpsDppCfg.wpsPbc || wpsDppCfg.wpsPinSet || wpsDppCfg.dppUriSet) &&
-      (!authenticate || repeaterCfg.active || !ssid)) {
+      (!authenticate || apTestMode || repeaterCfg.active || !ssid)) {
     wpsDppWipeConfig(&wpsDppCfg);
     return 2;
   }
@@ -12927,17 +12958,33 @@ int main(int argc, char **argv) {
   bool shutdownOnly = argc == 2 && !strcmp(argv[1], "power-off");
   if (!firmware && !shutdownOnly && (argc != 2 || (strcmp(argv[1], "probe") != 0 &&
                                 strcmp(argv[1], "efuse") != 0))) {
+    wpsDppWipeConfig(&wpsDppCfg);
     printUsage(stderr, argv[0]);
     return 2;
   }
   uint8_t pmk[32] = {0}, apPmk[32] = {0};
   if (authenticate || monitoring || surveying || monInject || injecting || directInject) {
     struct rlimit noCore = {0,0};
-    if (setrlimit(RLIMIT_CORE, &noCore)) { perror("disable core dump"); return 1; }
+    if (setrlimit(RLIMIT_CORE, &noCore)) { perror("disable core dump"); wpsDppWipeConfig(&wpsDppCfg); return 1; }
   }
   bool onboardingMode = wpsDppCfg.wpsPbc || wpsDppCfg.wpsPinSet || wpsDppCfg.dppUriSet;
-  if (secCfg.wpa1Mode && (apTestMode || isRepeater || modesCfg.ibss || modesCfg.p2pGo || meshCfg.active || onboardingMode)) return 2;
-  if (secCfg.wpa1Mode && !ssid) return 2;
+  if (secCfg.wpa1Mode && (apTestMode || isRepeater || modesCfg.ibss || modesCfg.p2pGo || meshCfg.active || onboardingMode)) {
+    wpsDppWipeConfig(&wpsDppCfg);
+    return 2;
+  }
+  if (secCfg.wpa1Mode && !ssid) { wpsDppWipeConfig(&wpsDppCfg); return 2; }
+  if (wpsDppCfg.wpsPinSet) {
+    char pinBuf[32];
+    int pinRc = readPassphraseFromFd(wpsDppCfg.wpsPinFd, pinBuf, sizeof(pinBuf));
+    bool ok = (pinRc == 0) && wpsPinValid(pinBuf);
+    if (ok) snprintf(wpsDppCfg.wpsPin, sizeof(wpsDppCfg.wpsPin), "%s", pinBuf);
+    forced_memzero(pinBuf, sizeof(pinBuf));
+    if (!ok) {
+      wpsDppWipeConfig(&wpsDppCfg);
+      fputs("WPS: invalid or unreadable 8-digit PIN from --wps-pin-fd\n", stderr);
+      return 1;
+    }
+  }
   if (secCfg.wpa1Mode && authenticate)
     puts("WARNING: legacy WPA1-TKIP mode enabled by explicit --wpa1 opt-in");
   bool needPmk = authenticate && !secCfg.openMode && !secCfg.oweMode &&
@@ -13001,6 +13048,11 @@ int main(int argc, char **argv) {
   int result = 0;
   bool openCapture = monitoring || (monInject && strcmp(monTxConfig.outPath, "none") != 0); // survey writes NDJSON, never a pcap
   bool sidecarOpened = false;
+  if (onboardingMode) {
+    fputs("WPS/DPP: CLI validated; live over-the-air USB onboarding loop is not yet wired\n", stderr);
+    result = LIBUSB_ERROR_NOT_SUPPORTED;
+    goto done;
+  }
   if (sidecarPcapPath[0] && sidecarKeylogPath[0]) {
     struct stat lsPcap, lsKey;
     if (lstat(sidecarPcapPath, &lsPcap) == 0 && lstat(sidecarKeylogPath, &lsKey) == 0 &&
@@ -13038,11 +13090,6 @@ int main(int argc, char **argv) {
   if (dataMode == 3 && tunnelStart()) { result = LIBUSB_ERROR_ACCESS; goto done; }
   if (openCapture && captureOpen(&monitor, monInject ? monTxConfig.outPath : argv[5], monitorFilter)) {
     result = SESSION_SETUP_FAILED;
-    goto done;
-  }
-  if (onboardingMode) {
-    fputs("WPS/DPP: CLI validated; live over-the-air USB onboarding loop is not yet wired\n", stderr);
-    result = LIBUSB_ERROR_NOT_SUPPORTED;
     goto done;
   }
   result = libusb_init(&context);

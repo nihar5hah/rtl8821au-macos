@@ -175,7 +175,7 @@ static size_t p2pProbeRequest(uint8_t buffer[512], const uint8_t own[6], unsigne
   size_t p2pLen = p2pBuildIe(p2pIe, own, "t2u-p2p", channel, false);
   if (!p2pLen || pos + p2pLen > 460) return 0;
   memcpy(frame + pos, p2pIe, p2pLen); pos += p2pLen;
-  txDescriptor(buffer, pos, channel, 16); // MGMT queue, OFDM 6M
+  txDescriptor(buffer, pos, channel, 18); // MGMT queue, OFDM 6M
   WPA_PUT_LE32(buffer + 16, 0x1f00 | 4u); // 6 Mbps OFDM
   txChecksum(buffer);
   return 40 + pos;
@@ -322,7 +322,7 @@ static int ibssRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
           if (plen) {
             pr[40] = 0x50; // Probe Response
             memcpy(pr + 44, rx.frame + 10, 6);
-            txDescriptor(pr, plen, channel, 16);
+            txDescriptor(pr, plen, channel, 18);
             if (!transmitFrame(usb, 0x09, pr, 40 + plen)) probes++;
           }
         }

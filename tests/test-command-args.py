@@ -870,6 +870,7 @@ class CommandArgs(unittest.TestCase):
                 ["wpa-test", "unused", "OldNet", "6", "--wpa1", "--pmf", "required"],
                 ["wpa-test", "unused", "OldNet", "6", "--wpa1", "--eap", "peap", "--identity", "alice"],
                 ["wpa-test", "unused", "OldNet", "6", "--wpa1", "--frag-threshold", "512"],
+                ["wpa-test", "unused", "OldNet", "6", "--wpa1", "--hw-crypto"],
                 ["ap-test", "unused", "OldAp", "6", "--wpa1"],
                 ["ap-local", "unused", "OldAp", "6", "--wpa1"],
                 ["ap-share-test", "unused", "OldAp", "6", "3", "--wpa1"],
@@ -886,6 +887,61 @@ class CommandArgs(unittest.TestCase):
             self.assertEqual(res.returncode, 1, (binary, res.stdout, res.stderr))
             self.assertIn(b"WARNING: legacy WPA1-TKIP mode enabled by explicit --wpa1 opt-in", res.stdout)
             self.assertNotIn(b"interface_claimed", res.stdout)
+
+    def test_wps_and_dpp_arguments(self):
+        root = Path(__file__).resolve().parents[1]
+        for binary in ("t2u", "t2u-sanitized"):
+            # Generate a valid DPP bootstrap URI via dpp-bootstrap.
+            boot = subprocess.run([root / "build" / binary, "dpp-bootstrap", "36"],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3)
+            self.assertEqual(boot.returncode, 0, (binary, boot.stderr))
+            dpp_uri = next((ln.strip() for ln in boot.stdout.splitlines() if ln.strip().startswith("DPP:")), "")
+            self.assertTrue(dpp_uri.startswith("DPP:") and dpp_uri.endswith(";;"), (binary, boot.stdout))
+
+            # Conflict & invalid onboarding flags return exit 2.
+            for args in (
+                ["wpa-test", "unused", "Net", "36", "--wps-pbc", "--wps-pbc"],
+                ["wpa-test", "unused", "Net", "36", "--wps-pin-fd", "2"],
+                ["wpa-test", "unused", "Net", "36", "--wps-pin-fd", "3", "--wps-pin-fd", "4"],
+                ["wpa-test", "unused", "Net", "36", "--wps-pbc", "--wpa3"],
+                ["wpa-test", "unused", "Net", "36", "--wps-pbc", "--ft"],
+                ["wpa-test", "unused", "Net", "36", "--wps-pbc", "--wpa1"],
+                ["ap-test", "unused", "Net", "36", "--wps-pbc"],
+                ["ap-test", "unused", "Net", "36", "--dpp-uri", dpp_uri],
+                ["wpa-test", "unused", "Net", "36", "--dpp-uri", dpp_uri, "--dpp-uri", dpp_uri],
+                ["wpa-test", "unused", "Net", "36", "--wps-pbc", "--dpp-uri", dpp_uri],
+                ["dpp-bootstrap", "36", "--wps-pbc"],
+            ):
+                res = subprocess.run([root / "build" / binary, *args],
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=3)
+                self.assertEqual(res.returncode, 2, (binary, args, res.stderr))
+                self.assertNotIn(b"interface_claimed", res.stdout)
+
+            # Valid --wps-pbc with --monitor-pcap fails cleanly (not yet wired) WITHOUT creating the capture file.
+            with tempfile.TemporaryDirectory() as td:
+                pcap = Path(td) / "should_not_exist.pcap"
+                res = subprocess.run(
+                    [root / "build" / binary, "wpa-test", "unused", "Net", "36", "--wps-pbc", "--monitor-pcap", str(pcap)],
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=3)
+                self.assertEqual(res.returncode, 1, (binary, res.stderr))
+                self.assertIn(b"not yet wired", res.stderr)
+                self.assertFalse(pcap.exists(), (binary, "sidecar file must not be created"))
+
+            # Valid --wps-pin-fd reads 8-digit PIN from a pipe fd (never argv) and stops cleanly before USB.
+            rfd, wfd = os.pipe()
+            try:
+                os.write(wfd, b"12345670\n")
+                os.close(wfd)
+                wfd = -1
+                res = subprocess.run(
+                    [root / "build" / binary, "wpa-test", "unused", "Net", "36", "--wps-pin-fd", str(rfd)],
+                    stdin=subprocess.DEVNULL, pass_fds=(rfd,), capture_output=True, timeout=3)
+                self.assertEqual(res.returncode, 1, (binary, res.stderr))
+                self.assertIn(b"not yet wired", res.stderr)
+            finally:
+                if wfd >= 0:
+                    os.close(wfd)
+                os.close(rfd)
 
 
 if __name__ == "__main__":
