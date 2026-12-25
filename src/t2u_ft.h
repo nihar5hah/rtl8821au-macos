@@ -44,8 +44,27 @@ struct FtParsedIes {
   bool hasR1khId;
   uint8_t rsn[257];
   size_t rsnLen;
+  uint8_t rsnPmkid[PMKID_LEN];
+  bool hasRsnPmkid;
+  uint16_t rsnCapab;
+  bool hasRsnCapab;
   uint8_t rsnxe[18];
   size_t rsnxeLen;
+  uint8_t gtk[48];
+  size_t gtkLen;
+  uint8_t igtk[48];
+  size_t igtkLen;
+};
+
+struct FtReassocKeys {
+  bool hasGtk;
+  uint8_t gtk[16];
+  uint8_t gtkId;
+  uint64_t gtkRsc;
+  bool hasIgtk;
+  uint8_t igtk[16];
+  uint8_t igtkId;
+  uint64_t igtkIpn;
 };
 
 // Volatile session-scoped mobility domain key cache; always cleared with forced_memzero.
@@ -81,10 +100,60 @@ static inline void ftCacheClear(struct FtCache *c) {
   if (c) forced_memzero(c, sizeof(*c));
 }
 
+static inline void ftCacheClearTransient(struct FtCache *c) {
+  if (!c) return;
+  forced_memzero(c->snonce, sizeof(c->snonce));
+  forced_memzero(c->anonce, sizeof(c->anonce));
+  forced_memzero(&c->ptk, sizeof(c->ptk));
+  c->ptkValid = false;
+  forced_memzero(c->targetAp, sizeof(c->targetAp));
+  forced_memzero(c->pendingIes, sizeof(c->pendingIes));
+  c->pendingIesLen = 0;
+  forced_memzero(c->r1khId, sizeof(c->r1khId));
+  c->hasR1khId = false;
+  forced_memzero(c->pmkR1, sizeof(c->pmkR1));
+  c->pmkR1Len = 0;
+  forced_memzero(c->pmkR1Name, sizeof(c->pmkR1Name));
+}
+
 static inline bool ftAkmSupported(int akm) {
   return akm == WPA_KEY_MGMT_FT_PSK ||
          akm == WPA_KEY_MGMT_FT_IEEE8021X ||
          akm == WPA_KEY_MGMT_FT_SAE;
+}
+
+static inline bool ftCacheMatchesTarget(const struct FtCache *c,
+                                        const uint8_t *ssid, size_t ssidLen,
+                                        const uint8_t mdid[MOBILITY_DOMAIN_ID_LEN],
+                                        int akm, const uint8_t targetBssid[6]) {
+  return c && c->valid && ssid && mdid && targetBssid &&
+         ftAkmSupported(akm) && c->akm == akm &&
+         c->r0khIdLen > 0 && c->r0khIdLen <= FT_R0KH_ID_MAX_LEN &&
+         c->pmkR0Len >= 32 &&
+         ssidLen == c->ssidLen && !memcmp(c->ssid, ssid, ssidLen) &&
+         !memcmp(c->mdid, mdid, MOBILITY_DOMAIN_ID_LEN) &&
+         memcmp(c->currentAp, targetBssid, 6) != 0;
+}
+
+static inline int ftValidateTlvBounds(const uint8_t *ies, size_t iesLen,
+                                      bool *outSeenMdie, bool *outSeenFtie) {
+  bool seenMdie = false, seenFtie = false;
+  for (size_t p = 0; p < iesLen;) {
+    if (iesLen - p < 2) return -1;
+    uint8_t id = ies[p], n = ies[p + 1];
+    if (n > iesLen - p - 2) return -1;
+    if (id == WLAN_EID_MOBILITY_DOMAIN) {
+      if (seenMdie || n != FT_MDIE_BODY_LEN) return -1;
+      seenMdie = true;
+    } else if (id == WLAN_EID_FAST_BSS_TRANSITION) {
+      if (seenFtie || n < sizeof(struct rsn_ftie)) return -1;
+      seenFtie = true;
+    }
+    p += (size_t)n + 2;
+  }
+  if (outSeenMdie) *outSeenMdie = seenMdie;
+  if (outSeenFtie) *outSeenFtie = seenFtie;
+  return 0;
 }
 
 static inline uint8_t ftAkmSuiteType(int akm) {
@@ -171,19 +240,7 @@ static inline int ftParseFtie(const uint8_t *ies, size_t iesLen, int keyMgmt,
   if (!ies && iesLen) return -1;
   if (!ies || !iesLen) return 0;
   bool seenMdie = false, seenFtie = false;
-  for (size_t p = 0; p < iesLen;) {
-    if (iesLen - p < 2) return -1;
-    uint8_t id = ies[p], n = ies[p + 1];
-    if (n > iesLen - p - 2) return -1;
-    if (id == WLAN_EID_MOBILITY_DOMAIN) {
-      if (seenMdie || n != FT_MDIE_BODY_LEN) return -1;
-      seenMdie = true;
-    } else if (id == WLAN_EID_FAST_BSS_TRANSITION) {
-      if (seenFtie || n < sizeof(struct rsn_ftie)) return -1;
-      seenFtie = true;
-    }
-    p += (size_t)n + 2;
-  }
+  if (ftValidateTlvBounds(ies, iesLen, &seenMdie, &seenFtie) < 0) return -1;
   if (!seenMdie && !seenFtie) return 0;
   struct wpa_ft_ies parse;
   if (wpa_ft_parse_ies(ies, iesLen, &parse, keyMgmt, false) < 0) return -1;
@@ -218,10 +275,24 @@ static inline int ftParseFtie(const uint8_t *ies, size_t iesLen, int keyMgmt,
       memcpy(out->r1khId, parse.r1kh_id, FT_R1KH_ID_LEN);
       out->hasR1khId = true;
     }
+    if (parse.gtk && parse.gtk_len <= sizeof(out->gtk)) {
+      memcpy(out->gtk, parse.gtk, parse.gtk_len);
+      out->gtkLen = parse.gtk_len;
+    }
+    if (parse.igtk && parse.igtk_len <= sizeof(out->igtk)) {
+      memcpy(out->igtk, parse.igtk, parse.igtk_len);
+      out->igtkLen = parse.igtk_len;
+    }
   }
   if (parse.rsn && parse.rsn >= ies + 2 && parse.rsn_len + 2 <= sizeof(out->rsn)) {
     memcpy(out->rsn, parse.rsn - 2, parse.rsn_len + 2);
     out->rsnLen = parse.rsn_len + 2;
+    out->rsnCapab = parse.rsn_capab;
+    out->hasRsnCapab = true;
+  }
+  if (parse.rsn_pmkid) {
+    memcpy(out->rsnPmkid, parse.rsn_pmkid, PMKID_LEN);
+    out->hasRsnPmkid = true;
   }
   if (parse.rsnxe && parse.rsnxe >= ies + 2 && parse.rsnxe_len + 2 <= sizeof(out->rsnxe)) {
     memcpy(out->rsnxe, parse.rsnxe - 2, parse.rsnxe_len + 2);
@@ -317,6 +388,226 @@ static inline int ftCacheDeriveInitial(struct FtCache *c, const uint8_t *xxkey,
   }
   c->valid = true;
   return 0;
+}
+
+// Build Over-the-Air FT Authentication Request IEs (RSNIE[PMK-R0-Name], MDIE,
+// FTIE[SNonce, R0KH-ID], optional RSNXE) and generate a fresh SNonce in cache.
+static inline int ftBuildAuthReqIes(struct FtCache *c, const uint8_t targetBssid[6],
+                                    uint8_t ftCapab, unsigned mfp, bool h2e,
+                                    uint8_t out[FT_MAX_IES_LEN], size_t *outLen) {
+  if (outLen) *outLen = 0;
+  if (!c || !targetBssid || !out || !outLen || !c->valid || !ftAkmSupported(c->akm) ||
+      !c->r0khIdLen || c->r0khIdLen > FT_R0KH_ID_MAX_LEN || c->pmkR0Len < 32)
+    return -1;
+  ftCacheClearTransient(c);
+  if (os_get_random(c->snonce, WPA_NONCE_LEN) < 0) return -1;
+  uint8_t rsn[64], rsnxe[8];
+  size_t rsnxeLen = 0;
+  size_t rsnLen = ftBuildRsnIe(c->akm, mfp, c->pmkR0Name, h2e, rsn, rsnxe, &rsnxeLen);
+  size_t ftieBodyLen = sizeof(struct rsn_ftie) + 2 + c->r0khIdLen;
+  size_t need = rsnLen + FT_MDIE_TLV_LEN + 2 + ftieBodyLen + rsnxeLen;
+  if (!rsnLen || ftieBodyLen > 255 || need > FT_MAX_IES_LEN) {
+    ftCacheClearTransient(c);
+    return -1;
+  }
+  size_t pos = 0;
+  memcpy(out + pos, rsn, rsnLen); pos += rsnLen;
+  size_t mdLen = ftAppendMdie(out + pos, FT_MAX_IES_LEN - pos, c->mdid, ftCapab);
+  if (!mdLen) {
+    ftCacheClearTransient(c);
+    forced_memzero(out, FT_MAX_IES_LEN);
+    return -1;
+  }
+  pos += mdLen;
+  out[pos++] = WLAN_EID_FAST_BSS_TRANSITION;
+  out[pos++] = (uint8_t)ftieBodyLen;
+  out[pos++] = (uint8_t)(FTE_MIC_LEN_16 << FTE_MIC_CTRL_MIC_LEN_SHIFT);
+  out[pos++] = 0; // elem count is 0 in Auth Req
+  memset(out + pos, 0, 16 + WPA_NONCE_LEN); pos += 16 + WPA_NONCE_LEN; // zero MIC + ANonce
+  memcpy(out + pos, c->snonce, WPA_NONCE_LEN); pos += WPA_NONCE_LEN;
+  out[pos++] = FTIE_SUBELEM_R0KH_ID;
+  out[pos++] = (uint8_t)c->r0khIdLen;
+  memcpy(out + pos, c->r0khId, c->r0khIdLen); pos += c->r0khIdLen;
+  if (rsnxeLen) {
+    memcpy(out + pos, rsnxe, rsnxeLen);
+    pos += rsnxeLen;
+  }
+  memcpy(c->targetAp, targetBssid, 6);
+  *outLen = pos;
+  return 0;
+}
+
+// Verify FT Auth Response IEs (MDIE, SNonce, R0KH-ID, R1KH-ID, PMKR0Name, MFP),
+// derive PMK-R1 + PTK (KCK, KEK, TK), and emit MIC-authenticated ReassocReq FT IEs.
+static inline int ftDerivePtk(struct FtCache *c, const uint8_t targetBssid[6],
+                              const uint8_t *authRespIes, size_t authRespIesLen,
+                              unsigned mfp, uint8_t outReassocIes[FT_MAX_IES_LEN],
+                              size_t *outReassocIesLen) {
+  if (outReassocIesLen) *outReassocIesLen = 0;
+  if (!c || !targetBssid || !authRespIes || !authRespIesLen ||
+      !outReassocIes || !outReassocIesLen || !c->valid || !ftAkmSupported(c->akm) ||
+      !c->r0khIdLen || c->r0khIdLen > FT_R0KH_ID_MAX_LEN || c->pmkR0Len < 32 ||
+      memcmp(c->targetAp, targetBssid, 6) != 0)
+    return -1;
+  struct wpa_ft_ies parse;
+  memset(&parse, 0, sizeof(parse));
+  int rc = -1;
+  uint8_t ptkName[WPA_PMK_NAME_LEN];
+  memset(ptkName, 0, sizeof(ptkName));
+  if (ftValidateTlvBounds(authRespIes, authRespIesLen, NULL, NULL) < 0) goto fail;
+  if (wpa_ft_parse_ies(authRespIes, authRespIesLen, &parse, c->akm, false) < 0) goto fail;
+  if (!parse.mdie || parse.mdie_len != FT_MDIE_BODY_LEN ||
+      memcmp(parse.mdie, c->mdid, MOBILITY_DOMAIN_ID_LEN) != 0) goto fail;
+  if (!parse.ftie || !parse.fte_anonce || !parse.fte_snonce) goto fail;
+  if (os_memcmp_const(parse.fte_snonce, c->snonce, WPA_NONCE_LEN) != 0) goto fail;
+  if (!parse.r0kh_id || parse.r0kh_id_len != c->r0khIdLen ||
+      os_memcmp_const(parse.r0kh_id, c->r0khId, c->r0khIdLen) != 0) goto fail;
+  if (!parse.r1kh_id) goto fail;
+  if (!parse.rsn_pmkid ||
+      os_memcmp_const(parse.rsn_pmkid, c->pmkR0Name, WPA_PMK_NAME_LEN) != 0) goto fail;
+  if (mfp == 2 && !(parse.rsn_capab & WPA_CAPABILITY_MFPC)) goto fail;
+
+  memcpy(c->r1khId, parse.r1kh_id, FT_R1KH_ID_LEN);
+  c->hasR1khId = true;
+  memcpy(c->anonce, parse.fte_anonce, WPA_NONCE_LEN);
+  c->pmkR1Len = c->pmkR0Len;
+  if (wpa_derive_pmk_r1(c->pmkR0, c->pmkR0Len, c->pmkR0Name,
+                        c->r1khId, c->ownAddr, c->pmkR1, c->pmkR1Name) < 0) goto fail;
+  if (wpa_pmk_r1_to_ptk(c->pmkR1, c->pmkR1Len, c->snonce, c->anonce,
+                        c->ownAddr, targetBssid, c->pmkR1Name,
+                        &c->ptk, ptkName, c->akm, WPA_CIPHER_CCMP, 0) < 0) goto fail;
+  c->ptkValid = true;
+
+  bool h2e = (c->akm == WPA_KEY_MGMT_FT_SAE) && parse.rsnxe &&
+             parse.rsnxe_len >= 1 && (parse.rsnxe[0] & 0x20) != 0;
+  uint8_t rsn[64], rsnxe[8];
+  size_t rsnxeLen = 0;
+  size_t rsnLen = ftBuildRsnIe(c->akm, mfp, c->pmkR1Name, h2e, rsn, rsnxe, &rsnxeLen);
+  size_t ftieBodyLen = sizeof(struct rsn_ftie) + (2 + FT_R1KH_ID_LEN) + (2 + c->r0khIdLen);
+  size_t need = rsnLen + FT_MDIE_TLV_LEN + 2 + ftieBodyLen + rsnxeLen;
+  if (!rsnLen || ftieBodyLen > 255 || need > FT_MAX_IES_LEN) goto fail;
+
+  size_t pos = 0;
+  uint8_t *rsnPtr = outReassocIes + pos;
+  memcpy(rsnPtr, rsn, rsnLen); pos += rsnLen;
+  uint8_t *mdiePtr = outReassocIes + pos;
+  size_t mdLen = ftAppendMdie(mdiePtr, FT_MAX_IES_LEN - pos, c->mdid, parse.mdie[2]);
+  if (!mdLen) goto fail;
+  pos += mdLen;
+  uint8_t *ftiePtr = outReassocIes + pos;
+  uint8_t micCtrl = (uint8_t)((h2e ? FTE_MIC_CTRL_RSNXE_USED : 0) |
+                              (FTE_MIC_LEN_16 << FTE_MIC_CTRL_MIC_LEN_SHIFT));
+  outReassocIes[pos++] = WLAN_EID_FAST_BSS_TRANSITION;
+  outReassocIes[pos++] = (uint8_t)ftieBodyLen;
+  outReassocIes[pos++] = micCtrl;
+  outReassocIes[pos++] = (uint8_t)(3 + (rsnxeLen ? 1 : 0));
+  memset(outReassocIes + pos, 0, 16); pos += 16; // MIC zeroed for computation
+  memcpy(outReassocIes + pos, c->anonce, WPA_NONCE_LEN); pos += WPA_NONCE_LEN;
+  memcpy(outReassocIes + pos, c->snonce, WPA_NONCE_LEN); pos += WPA_NONCE_LEN;
+  outReassocIes[pos++] = FTIE_SUBELEM_R1KH_ID;
+  outReassocIes[pos++] = FT_R1KH_ID_LEN;
+  memcpy(outReassocIes + pos, c->r1khId, FT_R1KH_ID_LEN); pos += FT_R1KH_ID_LEN;
+  outReassocIes[pos++] = FTIE_SUBELEM_R0KH_ID;
+  outReassocIes[pos++] = (uint8_t)c->r0khIdLen;
+  memcpy(outReassocIes + pos, c->r0khId, c->r0khIdLen); pos += c->r0khIdLen;
+  uint8_t *rsnxePtr = outReassocIes + pos;
+  if (rsnxeLen) {
+    memcpy(rsnxePtr, rsnxe, rsnxeLen);
+    pos += rsnxeLen;
+  }
+  if (wpa_ft_mic(c->akm, c->ptk.kck, c->ptk.kck_len, c->ownAddr, targetBssid, 5,
+                 mdiePtr, FT_MDIE_TLV_LEN, ftiePtr, 2 + ftieBodyLen,
+                 rsnPtr, rsnLen, NULL, 0, rsnxeLen ? rsnxePtr : NULL, rsnxeLen,
+                 NULL, ftiePtr + 4) < 0)
+    goto fail;
+  *outReassocIesLen = pos;
+  rc = 0;
+fail:
+  forced_memzero(ptkName, sizeof(ptkName));
+  wpa_ft_parse_ies_free(&parse);
+  if (rc < 0) {
+    ftCacheClearTransient(c);
+    forced_memzero(outReassocIes, FT_MAX_IES_LEN);
+  }
+  return rc;
+}
+
+// Verify FT Reassociation Response IEs (MIC seq=6, nonces, MDID, R0KH-ID, R1KH-ID,
+// PMKR1Name, element count) and unwrap GTK (+ optional IGTK when PMF is active).
+static inline int ftVerifyReassocResp(const struct FtCache *c,
+                                      const uint8_t targetBssid[6],
+                                      const uint8_t *ies, size_t iesLen,
+                                      bool pmfActive,
+                                      const uint8_t *apRsnxe, size_t apRsnxeLen,
+                                      struct FtReassocKeys *out) {
+  if (out) forced_memzero(out, sizeof(*out));
+  if (!c || !targetBssid || !ies || !iesLen || !out ||
+      !c->valid || !c->ptkValid || !c->hasR1khId || !ftAkmSupported(c->akm) ||
+      !c->r0khIdLen || c->r0khIdLen > FT_R0KH_ID_MAX_LEN ||
+      memcmp(c->targetAp, targetBssid, 6) != 0)
+    return -1;
+  struct wpa_ft_ies parse;
+  memset(&parse, 0, sizeof(parse));
+  uint8_t mic[WPA_EAPOL_KEY_MIC_MAX_LEN];
+  memset(mic, 0, sizeof(mic));
+  int rc = -1;
+  if (ftValidateTlvBounds(ies, iesLen, NULL, NULL) < 0) goto fail;
+  if (wpa_ft_parse_ies(ies, iesLen, &parse, c->akm, true) < 0) goto fail;
+  if (!parse.mdie || parse.mdie < ies + 2 || parse.mdie_len != FT_MDIE_BODY_LEN ||
+      memcmp(parse.mdie, c->mdid, MOBILITY_DOMAIN_ID_LEN) != 0) goto fail;
+  if (!parse.ftie || parse.ftie < ies + 2 || !parse.fte_anonce || !parse.fte_snonce ||
+      !parse.fte_mic || parse.fte_mic_len != 16) goto fail;
+  if (!parse.rsn || parse.rsn < ies + 2) goto fail;
+  if (parse.rsnxe && parse.rsnxe < ies + 2) goto fail;
+  if (os_memcmp_const(parse.fte_snonce, c->snonce, WPA_NONCE_LEN) != 0) goto fail;
+  if (os_memcmp_const(parse.fte_anonce, c->anonce, WPA_NONCE_LEN) != 0) goto fail;
+  if (!parse.r0kh_id || parse.r0kh_id_len != c->r0khIdLen ||
+      os_memcmp_const(parse.r0kh_id, c->r0khId, c->r0khIdLen) != 0) goto fail;
+  if (!parse.r1kh_id || os_memcmp_const(parse.r1kh_id, c->r1khId, FT_R1KH_ID_LEN) != 0)
+    goto fail;
+  if (!parse.rsn_pmkid ||
+      os_memcmp_const(parse.rsn_pmkid, c->pmkR1Name, WPA_PMK_NAME_LEN) != 0) goto fail;
+  unsigned int expCount = 3;
+  if (parse.ric) expCount += ieee802_11_ie_count(parse.ric, parse.ric_len);
+  if (parse.rsnxe) expCount++;
+  if (parse.fte_elem_count != expCount) goto fail;
+  if (parse.fte_rsnxe_used && (!apRsnxe || !apRsnxeLen)) goto fail;
+  if (wpa_ft_mic(c->akm, c->ptk.kck, c->ptk.kck_len, c->ownAddr, targetBssid, 6,
+                 parse.mdie - 2, parse.mdie_len + 2,
+                 parse.ftie - 2, parse.ftie_len + 2,
+                 parse.rsn - 2, parse.rsn_len + 2,
+                 parse.ric, parse.ric_len,
+                 parse.rsnxe ? parse.rsnxe - 2 : NULL,
+                 parse.rsnxe ? parse.rsnxe_len + 2 : 0,
+                 NULL, mic) < 0)
+    goto fail;
+  if (os_memcmp_const(mic, parse.fte_mic, 16) != 0) goto fail;
+
+  if (!parse.gtk || parse.gtk_len != 11 + 24 || parse.gtk[2] != 16) goto fail;
+  if (aes_unwrap(c->ptk.kek, c->ptk.kek_len, 2, parse.gtk + 11, out->gtk) != 0) goto fail;
+  out->gtkId = (uint8_t)(WPA_GET_LE16(parse.gtk) & 0x03);
+  out->gtkRsc = 0;
+  for (unsigned i = 0; i < 6; i++)
+    out->gtkRsc |= (uint64_t)parse.gtk[3 + i] << (8 * i);
+  out->hasGtk = true;
+
+  if (pmfActive && parse.igtk) {
+    if (parse.igtk_len != 2 + 6 + 1 + 16 + 8 || parse.igtk[8] != 16) goto fail;
+    uint16_t keyIdx = WPA_GET_LE16(parse.igtk);
+    if (keyIdx != 4 && keyIdx != 5) goto fail;
+    if (aes_unwrap(c->ptk.kek, c->ptk.kek_len, 2, parse.igtk + 9, out->igtk) != 0) goto fail;
+    out->igtkId = (uint8_t)keyIdx;
+    out->igtkIpn = 0;
+    for (unsigned i = 0; i < 6; i++)
+      out->igtkIpn |= (uint64_t)parse.igtk[2 + i] << (8 * i);
+    out->hasIgtk = true;
+  }
+  rc = 0;
+fail:
+  forced_memzero(mic, sizeof(mic));
+  wpa_ft_parse_ies_free(&parse);
+  if (rc < 0) forced_memzero(out, sizeof(*out));
+  return rc;
 }
 
 static inline size_t ftBuildAuthReqMpdu(uint8_t *out, size_t cap,
@@ -533,7 +824,8 @@ static size_t ftTestBuildFtieIe(uint8_t *out, uint8_t elemCount,
                                 const uint8_t snonce[32],
                                 const uint8_t *r1khId,
                                 const uint8_t *r0khId, size_t r0khIdLen,
-                                const uint8_t *gtkSub, size_t gtkSubLen) {
+                                const uint8_t *gtkSub, size_t gtkSubLen,
+                                const uint8_t *igtkSub, size_t igtkSubLen) {
   uint8_t *p = out;
   *p++ = WLAN_EID_FAST_BSS_TRANSITION;
   uint8_t *lenPtr = p++;
@@ -558,6 +850,11 @@ static size_t ftTestBuildFtieIe(uint8_t *out, uint8_t elemCount,
     *p++ = FTIE_SUBELEM_GTK;
     *p++ = (uint8_t)gtkSubLen;
     memcpy(p, gtkSub, gtkSubLen); p += gtkSubLen;
+  }
+  if (igtkSub && igtkSubLen) {
+    *p++ = FTIE_SUBELEM_IGTK;
+    *p++ = (uint8_t)igtkSubLen;
+    memcpy(p, igtkSub, igtkSubLen); p += igtkSubLen;
   }
   *lenPtr = (uint8_t)(p - (lenPtr + 1));
   return (size_t)(p - out);
@@ -628,7 +925,7 @@ static int ftSelftest(void) {
   memcpy(assocRespIes + arp, rsnIe, rsnLen); arp += rsnLen;
   arp += ftAppendMdie(assocRespIes + arp, sizeof(assocRespIes) - arp, mdid, 0);
   arp += ftTestBuildFtieIe(assocRespIes + arp, 0, NULL, zeroNonce, zeroNonce,
-                           r1kh1, r0khId, r0khIdLen, NULL, 0);
+                           r1kh1, r0khId, r0khIdLen, NULL, 0, NULL, 0);
   struct FtParsedIes parsed;
   FT_TEST_CHECK(ftParseFtie(assocRespIes, arp, WPA_KEY_MGMT_FT_PSK, &parsed) == 1 &&
                 parsed.mdie.present && parsed.hasFtie &&
@@ -648,7 +945,7 @@ static int ftSelftest(void) {
   uint8_t dupIes[400];
   memcpy(dupIes, assocRespIes, arp);
   size_t dupLen = arp + ftTestBuildFtieIe(dupIes + arp, 0, NULL, zeroNonce, zeroNonce,
-                                          r1kh1, r0khId, r0khIdLen, NULL, 0);
+                                          r1kh1, r0khId, r0khIdLen, NULL, 0, NULL, 0);
   FT_TEST_CHECK(ftParseFtie(dupIes, dupLen, WPA_KEY_MGMT_FT_PSK, &parsed) == -1);
   // Truncated FTIE rejected.
   FT_TEST_CHECK(ftParseFtie(assocRespIes, rsnLen + 5 + 20, WPA_KEY_MGMT_FT_PSK, &parsed) == -1);
@@ -728,7 +1025,7 @@ static int ftSelftest(void) {
   ap2p += ftAppendMdie(authRespIes + ap2p, sizeof(authRespIes) - ap2p, mdid, 0);
   ap2p += ftTestBuildFtieIe(authRespIes + ap2p, 0, NULL, ap2Anonce,
                             authReqParsed.snonce, r1kh2, r0khId, r0khIdLen,
-                            NULL, 0);
+                            NULL, 0, NULL, 0);
   uint8_t authResp[512] = {0};
   authResp[0] = 0xb0;
   memcpy(authResp + 4, own, 6);
@@ -834,7 +1131,7 @@ static int ftSelftest(void) {
   uint8_t *rrFtie = reassocRespIes + rrp;
   size_t rrFtieLen = ftTestBuildFtieIe(reassocRespIes + rrp, 3, NULL, ap2Anonce,
                                        authReqParsed.snonce, r1kh2, r0khId, r0khIdLen,
-                                       gtkSub, sizeof(gtkSub));
+                                       gtkSub, sizeof(gtkSub), NULL, 0);
   rrp += rrFtieLen;
   uint8_t rrMic[16];
   FT_TEST_CHECK(wpa_ft_mic(WPA_KEY_MGMT_FT_PSK, ap2Ptk.kck, ap2Ptk.kck_len,
@@ -894,6 +1191,167 @@ static int ftSelftest(void) {
   tctx.gtkSet = false;
   FT_TEST_CHECK(wpa_ft_validate_reassoc_resp(sm, parsedRrIes, parsedRrIesLen, ap2) == 0);
   FT_TEST_CHECK(tctx.gtkSet && !memcmp(tctx.gtk, gtkPlain, 16));
+
+  // 4. Standalone FtCache Over-the-Air flow (ftBuildAuthReqIes -> ftDerivePtk ->
+  // ftVerifyReassocResp) for both FT-PSK and FT-802.1X (with PMF IGTK unwrap).
+  {
+    uint8_t otherMdid[2] = {0x99, 0x88};
+    uint8_t otherSsid[] = "OtherNet";
+    FT_TEST_CHECK(ftCacheMatchesTarget(&cache, ssid, ssidLen, mdid, WPA_KEY_MGMT_FT_PSK, ap2));
+    FT_TEST_CHECK(!ftCacheMatchesTarget(&cache, ssid, ssidLen, mdid, WPA_KEY_MGMT_FT_PSK, ap1));
+    FT_TEST_CHECK(!ftCacheMatchesTarget(&cache, ssid, ssidLen, otherMdid, WPA_KEY_MGMT_FT_PSK, ap2));
+    FT_TEST_CHECK(!ftCacheMatchesTarget(&cache, otherSsid, sizeof(otherSsid) - 1, mdid, WPA_KEY_MGMT_FT_PSK, ap2));
+    FT_TEST_CHECK(!ftCacheMatchesTarget(&cache, ssid, ssidLen, mdid, WPA_KEY_MGMT_FT_IEEE8021X, ap2));
+
+    uint8_t stAuthIes[FT_MAX_IES_LEN], stReassocIes[FT_MAX_IES_LEN];
+    size_t stAuthIesLen = 0, stReassocIesLen = 0;
+    FT_TEST_CHECK(ftBuildAuthReqIes(&cache, ap2, 0, 0, false, stAuthIes, &stAuthIesLen) == 0 && stAuthIesLen > 0);
+    struct FtParsedIes stAuthParsed;
+    FT_TEST_CHECK(ftParseFtie(stAuthIes, stAuthIesLen, WPA_KEY_MGMT_FT_PSK, &stAuthParsed) == 1 &&
+                  stAuthParsed.hasRsnPmkid && !memcmp(stAuthParsed.rsnPmkid, cache.pmkR0Name, 16) &&
+                  !memcmp(stAuthParsed.snonce, cache.snonce, 32));
+    // Build AP2 Auth Resp matching cache's fresh SNonce.
+    uint8_t stArIes[256];
+    size_t stArp = 0;
+    memcpy(stArIes + stArp, ap2RsnPmkR0, ap2RsnPmkR0Len); stArp += ap2RsnPmkR0Len;
+    stArp += ftAppendMdie(stArIes + stArp, sizeof(stArIes) - stArp, mdid, 0);
+    stArp += ftTestBuildFtieIe(stArIes + stArp, 0, NULL, ap2Anonce, cache.snonce,
+                               r1kh2, r0khId, r0khIdLen, NULL, 0, NULL, 0);
+    // Negative: tampered SNonce clears transient state.
+    uint8_t badStAr[256];
+    memcpy(badStAr, stArIes, stArp);
+    badStAr[ap2RsnPmkR0Len + FT_MDIE_TLV_LEN + 52] ^= 1;
+    FT_TEST_CHECK(ftDerivePtk(&cache, ap2, badStAr, stArp, 0, stReassocIes, &stReassocIesLen) == -1);
+    FT_TEST_CHECK(!cache.ptkValid);
+    // Rebuild AuthReq + valid AuthResp -> derives matching PTK and ReassocReq MIC.
+    FT_TEST_CHECK(ftBuildAuthReqIes(&cache, ap2, 0, 0, false, stAuthIes, &stAuthIesLen) == 0);
+    stArp = 0;
+    memcpy(stArIes + stArp, ap2RsnPmkR0, ap2RsnPmkR0Len); stArp += ap2RsnPmkR0Len;
+    stArp += ftAppendMdie(stArIes + stArp, sizeof(stArIes) - stArp, mdid, 0);
+    stArp += ftTestBuildFtieIe(stArIes + stArp, 0, NULL, ap2Anonce, cache.snonce,
+                               r1kh2, r0khId, r0khIdLen, NULL, 0, NULL, 0);
+    FT_TEST_CHECK(ftDerivePtk(&cache, ap2, stArIes, stArp, 0, stReassocIes, &stReassocIesLen) == 0 &&
+                  cache.ptkValid && stReassocIesLen > 0);
+    struct wpa_ptk expStPtk;
+    uint8_t expStPtkName[16];
+    FT_TEST_CHECK(wpa_pmk_r1_to_ptk(ap2PmkR1, 32, cache.snonce, ap2Anonce, own, ap2,
+                                    ap2PmkR1Name, &expStPtk, expStPtkName,
+                                    WPA_KEY_MGMT_FT_PSK, WPA_CIPHER_CCMP, 0) == 0);
+    FT_TEST_CHECK(!memcmp(cache.ptk.tk, expStPtk.tk, 16) &&
+                  !memcmp(cache.ptk.kck, expStPtk.kck, cache.ptk.kck_len));
+    // ReassocResp with GTK + RSC=0x010203040506.
+    uint8_t stGtkSub[11 + 24] = {2, 0, 16, 6, 5, 4, 3, 2, 1, 0, 0};
+    FT_TEST_CHECK(aes_wrap(expStPtk.kek, expStPtk.kek_len, 2, gtkPlain, stGtkSub + 11) == 0);
+    uint8_t stRrIes[320];
+    size_t stRrp = 0;
+    memcpy(stRrIes + stRrp, ap2RsnPmkR1, ap2RsnPmkR1Len); stRrp += ap2RsnPmkR1Len;
+    uint8_t *stRrMdie = stRrIes + stRrp;
+    stRrp += ftAppendMdie(stRrIes + stRrp, sizeof(stRrIes) - stRrp, mdid, 0);
+    uint8_t *stRrFtie = stRrIes + stRrp;
+    size_t stRrFtieLen = ftTestBuildFtieIe(stRrIes + stRrp, 3, NULL, ap2Anonce, cache.snonce,
+                                           r1kh2, r0khId, r0khIdLen, stGtkSub, sizeof(stGtkSub), NULL, 0);
+    stRrp += stRrFtieLen;
+    uint8_t stRrMic[16];
+    FT_TEST_CHECK(wpa_ft_mic(WPA_KEY_MGMT_FT_PSK, expStPtk.kck, expStPtk.kck_len,
+                             own, ap2, 6, stRrMdie, FT_MDIE_TLV_LEN,
+                             stRrFtie, stRrFtieLen, stRrIes, ap2RsnPmkR1Len,
+                             NULL, 0, NULL, 0, NULL, stRrMic) == 0);
+    memcpy(stRrFtie + 4, stRrMic, 16);
+    struct FtReassocKeys rk;
+    FT_TEST_CHECK(ftVerifyReassocResp(&cache, ap2, stRrIes, stRrp, false, NULL, 0, &rk) == 0 &&
+                  rk.hasGtk && rk.gtkId == 2 && rk.gtkRsc == 0x010203040506ULL &&
+                  !memcmp(rk.gtk, gtkPlain, 16) && !rk.hasIgtk);
+    // Tampered MIC rejected & zeroes out.
+    stRrFtie[4] ^= 1;
+    FT_TEST_CHECK(ftVerifyReassocResp(&cache, ap2, stRrIes, stRrp, false, NULL, 0, &rk) == -1 &&
+                  !rk.hasGtk);
+    stRrFtie[4] ^= 1;
+    // Missing GTK rejected.
+    uint8_t noGtkRr[256];
+    size_t ngp = 0;
+    memcpy(noGtkRr + ngp, ap2RsnPmkR1, ap2RsnPmkR1Len); ngp += ap2RsnPmkR1Len;
+    uint8_t *ngMdie = noGtkRr + ngp;
+    ngp += ftAppendMdie(noGtkRr + ngp, sizeof(noGtkRr) - ngp, mdid, 0);
+    uint8_t *ngFtie = noGtkRr + ngp;
+    size_t ngFtieLen = ftTestBuildFtieIe(noGtkRr + ngp, 3, NULL, ap2Anonce, cache.snonce,
+                                         r1kh2, r0khId, r0khIdLen, NULL, 0, NULL, 0);
+    ngp += ngFtieLen;
+    FT_TEST_CHECK(wpa_ft_mic(WPA_KEY_MGMT_FT_PSK, expStPtk.kck, expStPtk.kck_len,
+                             own, ap2, 6, ngMdie, FT_MDIE_TLV_LEN,
+                             ngFtie, ngFtieLen, noGtkRr, ap2RsnPmkR1Len,
+                             NULL, 0, NULL, 0, NULL, ngFtie + 4) == 0);
+    FT_TEST_CHECK(ftVerifyReassocResp(&cache, ap2, noGtkRr, ngp, false, NULL, 0, &rk) == -1);
+    forced_memzero(&expStPtk, sizeof(expStPtk));
+
+    // FT-802.1X PMK-R0/PMK-R1/PTK + PMF GTK+IGTK unwrap from EAPOL MSK.
+    struct FtCache eapCache;
+    memset(&eapCache, 0, sizeof(eapCache));
+    uint8_t msk[32];
+    for (unsigned i = 0; i < 32; i++) msk[i] = (uint8_t)(0xc0 + i);
+    uint8_t eapRsn[64], eapInitIes[256];
+    size_t eapRsnLen = ftBuildRsnIe(WPA_KEY_MGMT_FT_IEEE8021X, 2, NULL, false, eapRsn, NULL, NULL);
+    size_t eapIp = 0;
+    memcpy(eapInitIes + eapIp, eapRsn, eapRsnLen); eapIp += eapRsnLen;
+    eapIp += ftAppendMdie(eapInitIes + eapIp, sizeof(eapInitIes) - eapIp, mdid, 0);
+    eapIp += ftTestBuildFtieIe(eapInitIes + eapIp, 0, NULL, zeroNonce, zeroNonce,
+                               r1kh1, r0khId, r0khIdLen, NULL, 0, NULL, 0);
+    FT_TEST_CHECK(ftCacheDeriveInitial(&eapCache, msk, sizeof(msk), ssid, ssidLen,
+                                       own, ap1, WPA_KEY_MGMT_FT_IEEE8021X,
+                                       eapInitIes, eapIp) == 0 && eapCache.valid);
+    FT_TEST_CHECK(ftBuildAuthReqIes(&eapCache, ap2, 0, 2, false, stAuthIes, &stAuthIesLen) == 0);
+    uint8_t eapRsnR0[64], eapAr[256];
+    size_t eapRsnR0Len = ftBuildRsnIe(WPA_KEY_MGMT_FT_IEEE8021X, 2, eapCache.pmkR0Name, false,
+                                      eapRsnR0, NULL, NULL);
+    size_t eapArp = 0;
+    memcpy(eapAr + eapArp, eapRsnR0, eapRsnR0Len); eapArp += eapRsnR0Len;
+    eapArp += ftAppendMdie(eapAr + eapArp, sizeof(eapAr) - eapArp, mdid, 0);
+    eapArp += ftTestBuildFtieIe(eapAr + eapArp, 0, NULL, ap2Anonce, eapCache.snonce,
+                                r1kh2, r0khId, r0khIdLen, NULL, 0, NULL, 0);
+    FT_TEST_CHECK(ftDerivePtk(&eapCache, ap2, eapAr, eapArp, 2, stReassocIes, &stReassocIesLen) == 0);
+    uint8_t igtkPlain[16];
+    for (unsigned i = 0; i < 16; i++) igtkPlain[i] = (uint8_t)(0x33 + i);
+    uint8_t eapGtkSub[11 + 24] = {1, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0};
+    uint8_t eapIgtkSub[9 + 24] = {4, 0, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 16};
+    FT_TEST_CHECK(aes_wrap(eapCache.ptk.kek, eapCache.ptk.kek_len, 2, gtkPlain, eapGtkSub + 11) == 0);
+    FT_TEST_CHECK(aes_wrap(eapCache.ptk.kek, eapCache.ptk.kek_len, 2, igtkPlain, eapIgtkSub + 9) == 0);
+    uint8_t eapRsnR1[64], eapRr[384];
+    size_t eapRsnR1Len = ftBuildRsnIe(WPA_KEY_MGMT_FT_IEEE8021X, 2, eapCache.pmkR1Name, false,
+                                      eapRsnR1, NULL, NULL);
+    size_t eapRrp = 0;
+    memcpy(eapRr + eapRrp, eapRsnR1, eapRsnR1Len); eapRrp += eapRsnR1Len;
+    uint8_t *eapRrMdie = eapRr + eapRrp;
+    eapRrp += ftAppendMdie(eapRr + eapRrp, sizeof(eapRr) - eapRrp, mdid, 0);
+    uint8_t *eapRrFtie = eapRr + eapRrp;
+    size_t eapRrFtieLen = ftTestBuildFtieIe(eapRr + eapRrp, 3, NULL, ap2Anonce, eapCache.snonce,
+                                            r1kh2, r0khId, r0khIdLen,
+                                            eapGtkSub, sizeof(eapGtkSub),
+                                            eapIgtkSub, sizeof(eapIgtkSub));
+    eapRrp += eapRrFtieLen;
+    FT_TEST_CHECK(wpa_ft_mic(WPA_KEY_MGMT_FT_IEEE8021X, eapCache.ptk.kck, eapCache.ptk.kck_len,
+                             own, ap2, 6, eapRrMdie, FT_MDIE_TLV_LEN,
+                             eapRrFtie, eapRrFtieLen, eapRr, eapRsnR1Len,
+                             NULL, 0, NULL, 0, NULL, eapRrFtie + 4) == 0);
+    FT_TEST_CHECK(ftVerifyReassocResp(&eapCache, ap2, eapRr, eapRrp, true, NULL, 0, &rk) == 0 &&
+                  rk.hasGtk && rk.hasIgtk && rk.igtkId == 4 &&
+                  rk.igtkIpn == 0x0f0e0d0c0b0aULL && !memcmp(rk.igtk, igtkPlain, 16));
+    // Invalid IGTK key index rejected.
+    eapIgtkSub[0] = 3;
+    eapRrp = eapRsnR1Len + FT_MDIE_TLV_LEN;
+    eapRrFtieLen = ftTestBuildFtieIe(eapRr + eapRrp, 3, NULL, ap2Anonce, eapCache.snonce,
+                                     r1kh2, r0khId, r0khIdLen,
+                                     eapGtkSub, sizeof(eapGtkSub),
+                                     eapIgtkSub, sizeof(eapIgtkSub));
+    eapRrp += eapRrFtieLen;
+    FT_TEST_CHECK(wpa_ft_mic(WPA_KEY_MGMT_FT_IEEE8021X, eapCache.ptk.kck, eapCache.ptk.kck_len,
+                             own, ap2, 6, eapRrMdie, FT_MDIE_TLV_LEN,
+                             eapRrFtie, eapRrFtieLen, eapRr, eapRsnR1Len,
+                             NULL, 0, NULL, 0, NULL, eapRrFtie + 4) == 0);
+    FT_TEST_CHECK(ftVerifyReassocResp(&eapCache, ap2, eapRr, eapRrp, true, NULL, 0, &rk) == -1);
+    ftCacheClear(&eapCache);
+    forced_memzero(msk, sizeof(msk));
+    forced_memzero(igtkPlain, sizeof(igtkPlain));
+    forced_memzero(&rk, sizeof(rk));
+  }
 
   // Verify forced_memzero clears all cached FT keys.
   ftCacheClear(&cache);

@@ -2642,8 +2642,8 @@ static int wpaMarkAuthenticated(void *ctx, const uint8_t *targetAp) {
   return 0;
 }
 
-static int startWpa(struct WpaSession *w, const struct Beacon *ap, const uint8_t own[6],
-                    const uint8_t pmk[32], uint64_t now) {
+static int startWpaEx(struct WpaSession *w, const struct Beacon *ap, const uint8_t own[6],
+                      const uint8_t pmk[32], uint64_t now, bool skipEapol) {
   if (!supportedTarget(ap)) return -1;
   *w = (struct WpaSession){.state=WPA_ASSOCIATED, .ap=ap, .lastLinkMs=now,
                          .rateMcs=ap->htTxMcs, .activeCapability=ap->capability,
@@ -2719,7 +2719,7 @@ static int startWpa(struct WpaSession *w, const struct Beacon *ap, const uint8_t
   if (!w->wpa1 && rsnxeLen && wpa_sm_set_assoc_rsnxe(w->sm, rsnxe, rsnxeLen)) goto fail;
   if (!w->wpa1 && ftAkmSupported(akm) && lastAssocRespIesLen)
     (void)wpa_sm_set_ft_params(w->sm, lastAssocRespIes, lastAssocRespIesLen);
-  if (!w->wpa1 && (akm == WPA_KEY_MGMT_IEEE8021X || akm == WPA_KEY_MGMT_IEEE8021X_SHA256 ||
+  if (!w->wpa1 && !skipEapol && (akm == WPA_KEY_MGMT_IEEE8021X || akm == WPA_KEY_MGMT_IEEE8021X_SHA256 ||
        akm == WPA_KEY_MGMT_FT_IEEE8021X) &&
       !(pmk && ap->hasCachedPmkid) && startEapolSupplicant(w)) goto fail;
   wpa_sm_notify_assoc(w->sm, ap->bssid);
@@ -2730,6 +2730,10 @@ fail:
   wpa_sm_deinit(w->sm);
   forced_memzero(w, sizeof(*w));
   return -1;
+}
+static int startWpa(struct WpaSession *w, const struct Beacon *ap, const uint8_t own[6],
+                    const uint8_t pmk[32], uint64_t now) {
+  return startWpaEx(w, ap, own, pmk, now, false);
 }
 static void baStop(struct WpaSession *w, struct RxBa *ba) {
   w->baStats.discarded += ba->held;
@@ -10328,17 +10332,187 @@ static int aggregateRx(libusb_device_handle *usb) { return writeReg(usb, 0x280, 
 
 // Called only by joinTest with `ap` = &negotiated (a mutable stack Beacon); CSA updates
 // `w->ap` in place via a cast to keep AP channel/HT fields in sync across retunes.
+static int exchangeFtTransition(libusb_device_handle *usb, struct Beacon *ap,
+                                const uint8_t own[6], struct FtCache *ft,
+                                struct FtReassocKeys *outKeys) {
+  if (!ap || !own || !ft || !outKeys) return LIBUSB_ERROR_INVALID_PARAM;
+  forced_memzero(outKeys, sizeof(*outKeys));
+  uint8_t authIes[FT_MAX_IES_LEN], reassocIes[FT_MAX_IES_LEN];
+  uint8_t txBuf[1024], rxBuf[32768];
+  size_t authIesLen = 0, reassocIesLen = 0;
+  int result = LIBUSB_ERROR_ACCESS;
+
+  if (ftBuildAuthReqIes(ft, ap->bssid, ap->ftCapab, ap->selectedMfp, ap->saeH2e,
+                        authIes, &authIesLen) < 0)
+    goto done;
+  size_t authMpduLen = ftBuildAuthReqMpdu(txBuf + 40, sizeof(txBuf) - 40,
+                                          own, ap->bssid, authIes, authIesLen);
+  if (!authMpduLen) { result = LIBUSB_ERROR_INVALID_PARAM; goto done; }
+  txDescriptor(txBuf, authMpduLen, ap->channel, 18);
+
+  bool authDone = false;
+  for (unsigned attempt = 0; attempt < 3 && !interrupted && !authDone; attempt++) {
+    result = transmitFrame(usb, 0x09, txBuf, 40 + authMpduLen);
+    if (result < 0) goto done;
+    uint64_t start = monotonicMs(), now;
+    if (start == UINT64_MAX) { result = LIBUSB_ERROR_IO; goto done; }
+    do {
+      now = monotonicMs();
+      if (now == UINT64_MAX || now < start) { result = LIBUSB_ERROR_IO; goto done; }
+      unsigned wait = managementWait(start, now);
+      if (interrupted || !wait) break;
+      int received = 0;
+      result = libusb_bulk_transfer(usb, 0x84, rxBuf, sizeof(rxBuf), &received, wait);
+      if (result < 0 && result != LIBUSB_ERROR_TIMEOUT) goto done;
+      if (received < 0 || received > (int)sizeof(rxBuf)) { result = LIBUSB_ERROR_IO; goto done; }
+      if (interrupted) break;
+      for (size_t offset = 0; offset + 24 <= (size_t)received;) {
+        struct RxRecord rx;
+        if (decodeRx(rxBuf + offset, (size_t)received - offset, &rx)) break;
+        offset += rx.consumed;
+        if (rx.bad || rx.c2h) continue;
+        uint16_t status = 0;
+        const uint8_t *respIes = NULL;
+        size_t respIesLen = 0;
+        int parsed = ftParseAuthRespMpdu(rx.frame, rx.length, own, ap->bssid,
+                                         &status, &respIes, &respIesLen);
+        if (parsed < 0) {
+          fprintf(stderr, "FT authentication rejected/malformed: status=%u\n", status);
+          result = LIBUSB_ERROR_ACCESS;
+          goto done;
+        }
+        if (parsed == 1) {
+          if (ftDerivePtk(ft, ap->bssid, respIes, respIesLen, ap->selectedMfp,
+                          reassocIes, &reassocIesLen) < 0) {
+            fputs("FT authentication response verification/PTK derivation failed\n", stderr);
+            result = LIBUSB_ERROR_ACCESS;
+            goto done;
+          }
+          puts("PASS: 802.11r FT authentication response verified; PMK-R1 and PTK derived");
+          authDone = true;
+          break;
+        }
+      }
+      now = monotonicMs();
+      if (now == UINT64_MAX || now < start) { result = LIBUSB_ERROR_IO; goto done; }
+    } while (!interrupted && !authDone && now - start < 2000);
+  }
+  if (!authDone) {
+    result = interrupted ? LIBUSB_ERROR_INTERRUPTED : LIBUSB_ERROR_TIMEOUT;
+    goto done;
+  }
+
+  memset(txBuf, 0, sizeof(txBuf));
+  size_t reassocMpduLen = ftBuildReassocReqMpdu(txBuf + 40, sizeof(txBuf) - 40,
+                                                own, ap->bssid, ft->currentAp,
+                                                ap->capability, ap->ssid, ap->ssidLength,
+                                                ap->rates, ap->rateCount,
+                                                reassocIes, reassocIesLen,
+                                                qosTest && ap->hasWmm);
+  if (!reassocMpduLen) { result = LIBUSB_ERROR_INVALID_PARAM; goto done; }
+  if (htTest && htTarget(ap, htSgiTest)) {
+    uint8_t ht[28] = {45,26,0x2c,0x01,0x1f,255};
+    ht[15] = 72; ht[17] = 1;
+    if (ap->ht40) {
+      ht[2] |= 0x42; ht[15] = 150;
+      if (band24(ap->channel) && (ap->htCapabilities & 0x1000)) ht[3] |= 0x10;
+    }
+    if (phyTuneCfg.obssIntolerant && band24(ap->channel)) ht[3] |= 0x40;
+    if (40 + reassocMpduLen + sizeof(ht) > sizeof(txBuf)) { result = LIBUSB_ERROR_INVALID_PARAM; goto done; }
+    memcpy(txBuf + 40 + reassocMpduLen, ht, sizeof(ht));
+    reassocMpduLen += sizeof(ht);
+    if (ap->vht) {
+      uint8_t vht[14] = {191,12,0,0x01,0x80,1,0xfe,0xff,0x86,1,0xfe,0xff,0x86,1};
+      if (ap->vht80) vht[2] = 0x20;
+      if (40 + reassocMpduLen + sizeof(vht) > sizeof(txBuf)) { result = LIBUSB_ERROR_INVALID_PARAM; goto done; }
+      memcpy(txBuf + 40 + reassocMpduLen, vht, sizeof(vht));
+      reassocMpduLen += sizeof(vht);
+      if (!ap->vht80) {
+        static const uint8_t mode[] = {127,8,0,0,0,0,0,0,0,0x40,199,1,1};
+        if (40 + reassocMpduLen + sizeof(mode) > sizeof(txBuf)) { result = LIBUSB_ERROR_INVALID_PARAM; goto done; }
+        memcpy(txBuf + 40 + reassocMpduLen, mode, sizeof(mode));
+        reassocMpduLen += sizeof(mode);
+      }
+    }
+  }
+  txDescriptor(txBuf, reassocMpduLen, ap->channel, 18);
+
+  bool reassocDone = false;
+  for (unsigned attempt = 0; attempt < 3 && !interrupted && !reassocDone; attempt++) {
+    result = transmitFrame(usb, 0x09, txBuf, 40 + reassocMpduLen);
+    if (result < 0) goto done;
+    uint64_t start = monotonicMs(), now;
+    if (start == UINT64_MAX) { result = LIBUSB_ERROR_IO; goto done; }
+    do {
+      now = monotonicMs();
+      if (now == UINT64_MAX || now < start) { result = LIBUSB_ERROR_IO; goto done; }
+      unsigned wait = managementWait(start, now);
+      if (interrupted || !wait) break;
+      int received = 0;
+      result = libusb_bulk_transfer(usb, 0x84, rxBuf, sizeof(rxBuf), &received, wait);
+      if (result < 0 && result != LIBUSB_ERROR_TIMEOUT) goto done;
+      if (received < 0 || received > (int)sizeof(rxBuf)) { result = LIBUSB_ERROR_IO; goto done; }
+      if (interrupted) break;
+      for (size_t offset = 0; offset + 24 <= (size_t)received;) {
+        struct RxRecord rx;
+        if (decodeRx(rxBuf + offset, (size_t)received - offset, &rx)) break;
+        offset += rx.consumed;
+        if (rx.bad || rx.c2h) continue;
+        uint16_t aid = 0;
+        const uint8_t *rrIes = NULL;
+        size_t rrIesLen = 0;
+        int parsed = ftParseReassocRespMpdu(rx.frame, rx.length, own, ap->bssid,
+                                            &aid, &rrIes, &rrIesLen);
+        if (parsed < 0) {
+          fputs("FT reassociation rejected/malformed\n", stderr);
+          result = LIBUSB_ERROR_ACCESS;
+          goto done;
+        }
+        if (parsed == 1) {
+          if (ftVerifyReassocResp(ft, ap->bssid, rrIes, rrIesLen, ap->selectedMfp > 0,
+                                  ap->rsnxeLength ? ap->rsnxe : NULL, ap->rsnxeLength,
+                                  outKeys) < 0) {
+            fputs("FT reassociation response MIC/key unwrap failed\n", stderr);
+            result = LIBUSB_ERROR_ACCESS;
+            goto done;
+          }
+          if (qosTest && !associationWmm(rx.frame, rx.length, ap)) {
+            result = LIBUSB_ERROR_NOT_SUPPORTED;
+            goto done;
+          }
+          ap->aid = aid;
+          printf("PASS: 802.11r FT reassociation response verified; AID=%u\n", aid);
+          reassocDone = true;
+          break;
+        }
+      }
+      now = monotonicMs();
+      if (now == UINT64_MAX || now < start) { result = LIBUSB_ERROR_IO; goto done; }
+    } while (!interrupted && !reassocDone && now - start < 2000);
+  }
+  result = reassocDone ? 0 : (interrupted ? LIBUSB_ERROR_INTERRUPTED : LIBUSB_ERROR_TIMEOUT);
+done:
+  forced_memzero(authIes, sizeof(authIes));
+  forced_memzero(reassocIes, sizeof(reassocIes));
+  forced_memzero(txBuf, sizeof(txBuf));
+  forced_memzero(rxBuf, sizeof(rxBuf));
+  if (result != 0) forced_memzero(outKeys, sizeof(*outKeys));
+  return result;
+}
+
 static int wpaTest(libusb_device_handle *usb, const struct Beacon *ap,
                     const uint8_t own[6], const uint8_t pmk[32], unsigned dataMode,
-                    unsigned *firmwareBox, const uint8_t efuse[512]) {
+                    unsigned *firmwareBox, const uint8_t efuse[512],
+                    const uint8_t *ftTk, const struct FtReassocKeys *ftKeys) {
   sidecarKeylogWritten = false;
   if (sidecarKeylogFd >= 0 && pmk) (void)sidecarKeylogWritePmk(pmk);
   if (eloop_init()) return LIBUSB_ERROR_OTHER;
+  bool ftBypass = ftTk && ftKeys && ftKeys->hasGtk;
   struct WpaSession w = {0};
   unsigned rekeyBaseline = 0;
   int rekeyAck = 0;
   int result = LIBUSB_ERROR_OTHER;
-  if (startWpa(&w, ap, own, pmk, monotonicMs())) {
+  if (startWpaEx(&w, ap, own, pmk, monotonicMs(), ftBypass)) {
     result = w.failure ? w.failure : LIBUSB_ERROR_OTHER;
     goto done;
   }
@@ -10367,6 +10541,33 @@ static int wpaTest(libusb_device_handle *usb, const struct Beacon *ap,
   if (result < 0) goto done;
   if (w.open) {
     puts("PASS: open network associated; running data path without WPA");
+    result = dataMode ? dataTest(usb, &w, dataMode, efuse) : 0;
+    goto done;
+  }
+  if (ftBypass) {
+    static const uint8_t broadcast[6] = {255,255,255,255,255,255};
+    static const uint8_t nullRsc[6] = {0};
+    uint8_t gtkRscBytes[6], igtkIpnBytes[6];
+    for (unsigned i = 0; i < 6; i++) {
+      gtkRscBytes[i] = (uint8_t)(ftKeys->gtkRsc >> (8 * i));
+      igtkIpnBytes[i] = (uint8_t)(ftKeys->igtkIpn >> (8 * i));
+    }
+    if (wpaKey(&w, -1, WPA_ALG_CCMP, ap->bssid, 0, 1, nullRsc, 6,
+               ftTk, 16, KEY_FLAG_PAIRWISE_RX_TX) < 0 ||
+        wpaKey(&w, -1, WPA_ALG_CCMP, broadcast, ftKeys->gtkId, 0, gtkRscBytes, 6,
+               ftKeys->gtk, 16, KEY_FLAG_GROUP_RX) < 0 ||
+        (w.pmfActive && ftKeys->hasIgtk &&
+         wpaKey(&w, -1, WPA_ALG_BIP_CMAC_128, broadcast, ftKeys->igtkId, 0, igtkIpnBytes, 6,
+                ftKeys->igtk, 16, KEY_FLAG_GROUP_RX) < 0)) {
+      result = LIBUSB_ERROR_ACCESS;
+      goto done;
+    }
+    wpaState(&w, WPA_COMPLETED);
+    memcpy(activeFtCache.currentAp, ap->bssid, 6);
+    ftCacheClearTransient(&activeFtCache);
+    printf("PASS: %s over-the-air FT transition completed; bypassed 4-way handshake%s\n",
+           ftAkmName(ap->selectedKeyMgmt),
+           (w.pmfActive && ftKeys->hasIgtk) ? " (GTK+IGTK installed)" : " (GTK installed)");
     result = dataMode ? dataTest(usb, &w, dataMode, efuse) : 0;
     goto done;
   }
@@ -10423,6 +10624,18 @@ static int wpaTest(libusb_device_handle *usb, const struct Beacon *ap,
           }
           if (w.pairwiseInstalls <= rekeyBaseline) continue;
           puts("PASS: new pairwise key installed after request; testing protected data next");
+        }
+        if (ftOptIn && w.eapol && !activeFtCache.valid && ap->hasMdie &&
+            ap->selectedKeyMgmt == WPA_KEY_MGMT_FT_IEEE8021X && lastAssocRespIesLen) {
+          uint8_t ftMsk[32];
+          if (eapol_sm_get_key(w.eapol, ftMsk, sizeof(ftMsk)) == 0 &&
+              ftCacheDeriveInitial(&activeFtCache, ftMsk, sizeof(ftMsk),
+                                   ap->ssid, ap->ssidLength, own, ap->bssid,
+                                   WPA_KEY_MGMT_FT_IEEE8021X,
+                                   lastAssocRespIes, lastAssocRespIesLen) == 0)
+            printf("PASS: 802.11r FT mobility domain cached (%s)\n",
+                   ftAkmName(WPA_KEY_MGMT_FT_IEEE8021X));
+          forced_memzero(ftMsk, sizeof(ftMsk));
         }
         printf("PASS: %s four-way handshake completed; volatile pairwise/group%s keys derived\n",
                ftAkmSupported(ap->selectedKeyMgmt) ? ftAkmName(ap->selectedKeyMgmt) :
@@ -10659,78 +10872,104 @@ static int joinTest(libusb_device_handle *usb, const uint8_t efuse[512], const s
   }
   uint8_t saePmk[32] = {0}, cachedPmk[32] = {0}, cachedPmkid[16] = {0};
   int saePwe = 0;
-  bool usedCachedPmksa = false;
+  bool usedCachedPmksa = false, ftCompleted = false;
+  struct FtReassocKeys ftKeys = {0};
   hasPendingSaePmkid = false;
   oweClearPending();
   ap->hasCachedPmkid = false;
   lastAssocRespIesLen = 0;
-  if (activeFtCache.valid &&
+  bool ftCanRoam = ftOptIn && !ap->open && ap->hasMdie &&
+                   ftCacheMatchesTarget(&activeFtCache, ap->ssid, ap->ssidLength,
+                                        ap->mdid, ap->selectedKeyMgmt, ap->bssid);
+  if (activeFtCache.valid && !ftCanRoam &&
       (activeFtCache.ssidLen != ap->ssidLength ||
        memcmp(activeFtCache.ssid, ap->ssid, ap->ssidLength) != 0 ||
+       !ap->hasMdie || memcmp(activeFtCache.mdid, ap->mdid, MOBILITY_DOMAIN_ID_LEN) != 0 ||
        activeFtCache.akm != ap->selectedKeyMgmt))
     ftCacheClear(&activeFtCache);
-  if (!ap->open && pmksaCacheLookup(ap->bssid, ap->ssid, ap->ssidLength,
-                                    ap->selectedKeyMgmt, cachedPmk, cachedPmkid, monotonicMs())) {
-    if (ap->selectedKeyMgmt == WPA_KEY_MGMT_PSK || ap->selectedKeyMgmt == WPA_KEY_MGMT_PSK_SHA256) {
-      if (pmk && !memcmp(pmk, cachedPmk, 32)) {
+  int result = 0;
+  if (ftCanRoam) {
+    result = exchangeFtTransition(usb, ap, own, &activeFtCache, &ftKeys);
+    if (result == 0) {
+      ftCompleted = true;
+    } else if (result == LIBUSB_ERROR_ACCESS || result == LIBUSB_ERROR_TIMEOUT ||
+               result == LIBUSB_ERROR_NOT_SUPPORTED) {
+      fprintf(stderr, "FT transition failed (%d); clearing transient FT state and falling back\n",
+              result);
+      ftCacheClearTransient(&activeFtCache);
+      forced_memzero(&ftKeys, sizeof(ftKeys));
+      result = 0;
+    }
+  }
+  if (result == 0 && !ftCompleted) {
+    if (!ap->open && pmksaCacheLookup(ap->bssid, ap->ssid, ap->ssidLength,
+                                      ap->selectedKeyMgmt, cachedPmk, cachedPmkid, monotonicMs())) {
+      if (ap->selectedKeyMgmt == WPA_KEY_MGMT_PSK || ap->selectedKeyMgmt == WPA_KEY_MGMT_PSK_SHA256) {
+        if (pmk && !memcmp(pmk, cachedPmk, 32)) {
+          ap->hasCachedPmkid = true;
+          memcpy(ap->cachedPmkid, cachedPmkid, 16);
+        }
+      } else {
         ap->hasCachedPmkid = true;
         memcpy(ap->cachedPmkid, cachedPmkid, 16);
+        usedCachedPmksa = true;
+        if (ap->selectedKeyMgmt != WPA_KEY_MGMT_OWE) {
+          memcpy(saePmk, cachedPmk, 32);
+          pmk = saePmk;
+          printf("PASS: PMKSA cache hit; skipping full %s authentication\n",
+                 ap->selectedKeyMgmt == WPA_KEY_MGMT_SAE ? "SAE" : "802.1X");
+        }
+      }
+      forced_memzero(cachedPmk, sizeof(cachedPmk));
+    }
+    if (!ap->open &&
+        (ap->selectedKeyMgmt == WPA_KEY_MGMT_SAE || ap->selectedKeyMgmt == WPA_KEY_MGMT_FT_SAE) &&
+        !usedCachedPmksa) {
+      if (!secCfg.hasPassphrase) {
+        result = LIBUSB_ERROR_INVALID_PARAM;
+      } else {
+        result = saeAuthenticate(usb, ap, own, secCfg.passphrase, saePmk, pendingSaePmkid, &saePwe);
+        if (result == 0) {
+          hasPendingSaePmkid = true;
+          pmk = saePmk;
+        }
       }
     } else {
-      ap->hasCachedPmkid = true;
-      memcpy(ap->cachedPmkid, cachedPmkid, 16);
-      usedCachedPmksa = true;
-      if (ap->selectedKeyMgmt != WPA_KEY_MGMT_OWE) {
-        memcpy(saePmk, cachedPmk, 32);
-        pmk = saePmk;
-        printf("PASS: PMKSA cache hit; skipping full %s authentication\n",
-               ap->selectedKeyMgmt == WPA_KEY_MGMT_SAE ? "SAE" : "802.1X");
-      }
+      if (!ap->open && ap->selectedKeyMgmt == WPA_KEY_MGMT_OWE && owePrepareAssocReq())
+        result = LIBUSB_ERROR_OTHER;
+      else
+        result = exchangeManagement(usb, ap, own, false);
     }
-    forced_memzero(cachedPmk, sizeof(cachedPmk));
-  }
-  int result = 0;
-  if (!ap->open &&
-      (ap->selectedKeyMgmt == WPA_KEY_MGMT_SAE || ap->selectedKeyMgmt == WPA_KEY_MGMT_FT_SAE) &&
-      !usedCachedPmksa) {
-    if (!secCfg.hasPassphrase) return LIBUSB_ERROR_INVALID_PARAM;
-    result = saeAuthenticate(usb, ap, own, secCfg.passphrase, saePmk, pendingSaePmkid, &saePwe);
-    if (result == 0) {
-      hasPendingSaePmkid = true;
-      pmk = saePmk;
-    }
-  } else {
-    if (!ap->open && ap->selectedKeyMgmt == WPA_KEY_MGMT_OWE && owePrepareAssocReq())
-      return LIBUSB_ERROR_OTHER;
-    result = exchangeManagement(usb, ap, own, false);
   }
   if (result == 0) {
-    result = exchangeManagement(usb, ap, own, true);
-    const uint8_t *ftKey = (ap->selectedKeyMgmt == WPA_KEY_MGMT_FT_SAE)
-                             ? (pmk == saePmk ? saePmk : NULL) : pmk;
-    if (result == 0 && !ap->open && ap->hasMdie &&
-        ftAkmSupported(ap->selectedKeyMgmt) && ftKey && lastAssocRespIesLen) {
-      if (ftCacheDeriveInitial(&activeFtCache, ftKey, 32, ap->ssid, ap->ssidLength,
-                               own, ap->bssid, ap->selectedKeyMgmt,
-                               lastAssocRespIes, lastAssocRespIesLen) == 0)
-        printf("PASS: 802.11r FT mobility domain cached (%s)\n",
-               ftAkmName(ap->selectedKeyMgmt));
-    }
-    if (result == 0 && !ap->open && ap->selectedKeyMgmt == WPA_KEY_MGMT_OWE) {
-      bool reusedOwe = false;
-      if (!oweConsumePending(saePmk, pendingSaePmkid, &reusedOwe)) {
-        result = LIBUSB_ERROR_ACCESS;
-      } else {
-        hasPendingSaePmkid = true;
-        pmk = saePmk;
-        if (reusedOwe) {
-          puts("PASS: OWE PMKSA cache hit; reused cached PMK");
+    if (!ftCompleted) {
+      result = exchangeManagement(usb, ap, own, true);
+      const uint8_t *ftKey = (ap->selectedKeyMgmt == WPA_KEY_MGMT_FT_SAE)
+                               ? (pmk == saePmk ? saePmk : NULL) : pmk;
+      if (result == 0 && !ap->open && ap->hasMdie &&
+          ftAkmSupported(ap->selectedKeyMgmt) && ftKey && lastAssocRespIesLen) {
+        if (ftCacheDeriveInitial(&activeFtCache, ftKey, 32, ap->ssid, ap->ssidLength,
+                                 own, ap->bssid, ap->selectedKeyMgmt,
+                                 lastAssocRespIes, lastAssocRespIesLen) == 0)
+          printf("PASS: 802.11r FT mobility domain cached (%s)\n",
+                 ftAkmName(ap->selectedKeyMgmt));
+      }
+      if (result == 0 && !ap->open && ap->selectedKeyMgmt == WPA_KEY_MGMT_OWE) {
+        bool reusedOwe = false;
+        if (!oweConsumePending(saePmk, pendingSaePmkid, &reusedOwe)) {
+          result = LIBUSB_ERROR_ACCESS;
         } else {
-          if (ap->hasCachedPmkid)
-            pmksaCacheRemove(ap->bssid, ap->ssid, ap->ssidLength, WPA_KEY_MGMT_OWE,
-                             ap->cachedPmkid);
-          ap->hasCachedPmkid = false;
-          usedCachedPmksa = false;
+          hasPendingSaePmkid = true;
+          pmk = saePmk;
+          if (reusedOwe) {
+            puts("PASS: OWE PMKSA cache hit; reused cached PMK");
+          } else {
+            if (ap->hasCachedPmkid)
+              pmksaCacheRemove(ap->bssid, ap->ssid, ap->ssidLength, WPA_KEY_MGMT_OWE,
+                               ap->cachedPmkid);
+            ap->hasCachedPmkid = false;
+            usedCachedPmksa = false;
+          }
         }
       }
     }
@@ -10788,14 +11027,15 @@ static int joinTest(libusb_device_handle *usb, const uint8_t efuse[512], const s
         if (result == 0) result = sendFirmwareCommand(usb, &firmwareBox, command);
       }
     }
-    if (result == 0 && (pmk || ap->open || secCfg.eapMode != EAP_MODE_NONE))
-      result = wpaTest(usb, ap, own, pmk, dataMode, &firmwareBox, efuse);
+    if (result == 0 && (ftCompleted || pmk || ap->open || secCfg.eapMode != EAP_MODE_NONE))
+      result = wpaTest(usb, ap, own, pmk, dataMode, &firmwareBox, efuse,
+                       ftCompleted ? activeFtCache.ptk.tk : NULL,
+                       ftCompleted ? &ftKeys : NULL);
     if (result != 0 && usedCachedPmksa)
       pmksaCacheRemove(ap->bssid, ap->ssid, ap->ssidLength, ap->selectedKeyMgmt,
                        ap->hasCachedPmkid ? ap->cachedPmkid : NULL);
     oweClearPending();
-    if (result != SESSION_ROAM_REQUESTED)
-      ftCacheClear(&activeFtCache);
+    forced_memzero(&ftKeys, sizeof(ftKeys));
     forced_memzero(lastAssocRespIes, sizeof(lastAssocRespIes));
     lastAssocRespIesLen = 0;
     forced_memzero(saePmk, sizeof(saePmk));
@@ -10812,9 +11052,17 @@ static int joinTest(libusb_device_handle *usb, const uint8_t efuse[512], const s
       result = afterCleanup(result, cleanup);
     }
   }
+  if (result != SESSION_ROAM_REQUESTED)
+    ftCacheClear(&activeFtCache);
+  forced_memzero(&ftKeys, sizeof(ftKeys));
+  forced_memzero(lastAssocRespIes, sizeof(lastAssocRespIes));
+  lastAssocRespIesLen = 0;
+  forced_memzero(saePmk, sizeof(saePmk));
+  forced_memzero(pendingSaePmkid, sizeof(pendingSaePmkid));
+  hasPendingSaePmkid = false;
   int pause = writeReg(usb, 0x522, 1, 0xff);
   result = afterCleanup(result, pause);
-  if (result == 0 && !pmk) puts("PASS: temporary association only; WPA keys and internet are not established");
+  if (result == 0 && !pmk && !ftCompleted) puts("PASS: temporary association only; WPA keys and internet are not established");
   return result;
 }
 
