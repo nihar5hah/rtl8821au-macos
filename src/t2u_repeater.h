@@ -556,11 +556,9 @@ static size_t wdsCcmpEncrypt(struct WpaSession *w, const uint8_t ra[6],
       w->state != WPA_COMPLETED || (!w->open && (!w->keySet[4] || w->txPn >= UINT64_C(0xffffffffffff))))
     return 0;
   memset(buffer, 0, 80);
-  uint16_t seq = 0;
-  if (tid >= 0) {
-    seq = w->txSeq[tid];
-    w->txSeq[tid] = (uint16_t)((seq + 1) & 0xfffu);
-  }
+  unsigned seqSlot = tid >= 0 ? (unsigned)tid : 0u;
+  uint16_t seq = w->txSeq[seqSlot];
+  w->txSeq[seqSlot] = (uint16_t)((seq + 1) & 0xfffu);
   uint8_t *frame = buffer + 40;
   size_t hdr = wdsBuildHeader(frame, 4096 - 40, ra, w->own, da, sa, seq, tid, !w->open);
   if (!hdr) return 0;
@@ -582,11 +580,9 @@ static size_t wdsCcmpEncrypt(struct WpaSession *w, const uint8_t ra[6],
     mpduLen = hdr + 16 + length;
   }
   txDescriptor(buffer, mpduLen, w->ap->channel, tid < 0 ? 0 : tid);
-  if (tid >= 0) {
-    WPA_PUT_LE32(buffer, WPA_GET_LE32(buffer) & ~(1u << 31)); // SW_SEQ
-    WPA_PUT_LE32(buffer + 32, 0);
-    WPA_PUT_LE32(buffer + 36, (uint32_t)seq << 12);
-  }
+  WPA_PUT_LE32(buffer, WPA_GET_LE32(buffer) & ~(1u << 31)); // SW_SEQ
+  WPA_PUT_LE32(buffer + 32, 0);
+  WPA_PUT_LE32(buffer + 36, (uint32_t)seq << 12);
   txChecksum(buffer);
   return 40 + mpduLen;
 }
@@ -597,6 +593,7 @@ static size_t wdsCcmpDecrypt(struct WpaSession *w, const uint8_t *frame, size_t 
   if (!w || !w->ap || !frame || !plain) return 0;
   struct WdsHeader h;
   if (!wdsParseHeader(frame, length, &h)) return 0;
+  if (h.hasQos && (frame[30] & 0x80u)) return 0; // Reject A-MSDU.
   if (memcmp(h.ra, w->own, 6) || memcmp(h.ta, w->ap->bssid, 6)) return 0;
   if (w->open) {
     if (h.protectedFrame || length <= h.hdrLen + 4) return 0;
@@ -939,6 +936,13 @@ static int repeaterSelftest(void) {
     if (tid >= 0) {
       wdsBuf[40 + 30] ^= 0x01;
       if (wdsCcmpDecrypt(&wRx, wdsBuf + 40, rxLen + 4, wdsDec, gotDa, gotSa) != 0) return 1;
+      wdsBuf[40 + 30] ^= 0x01;
+      // A-MSDU bit (0x80) in QoS ctrl must be rejected.
+      wdsBuf[40 + 30] |= 0x80;
+      if (wdsCcmpDecrypt(&wRx, wdsBuf + 40, rxLen + 4, wdsDec, gotDa, gotSa) != 0) return 1;
+    } else {
+      // Non-QoS WDS must advance txSeq[0] and enable SW_SEQ.
+      if (wTx.txSeq[0] != 1 || (WPA_GET_LE32(wdsBuf) & (1u << 31))) return 1;
     }
   }
   // Open-mode WDS round-trip.
@@ -998,7 +1002,8 @@ static int repeaterRadioTest(libusb_device_handle *usb, const uint8_t efuse[512]
                              const char *upSsid, const char *localSsid,
                              unsigned requestedChannel, const uint8_t *upPmk,
                              const uint8_t *apPmk) {
-  if (monitorOnly || dfsClientOptIn || !upSsid || !*upSsid || strlen(upSsid) > 32 ||
+  if (monitorOnly || dfsClientOptIn || secCfg.oweMode || secCfg.wpa3Mode ||
+      !upSsid || !*upSsid || strlen(upSsid) > 32 ||
       !localSsid || !*localSsid || strlen(localSsid) > 32 ||
       (!secCfg.openMode && !upPmk) || (!repeaterCfg.apOpen && !apPmk))
     return LIBUSB_ERROR_INVALID_PARAM;
@@ -1205,7 +1210,9 @@ static int repeaterRadioTest(libusb_device_handle *usb, const uint8_t efuse[512]
           uint8_t da[6], sa[6];
           size_t plen = wdsCcmpDecrypt(&w, frame, rx.length, plain, da, sa);
           if (plen) {
-            if (is_multicast_ether_addr(da) || apFindSta(&ap, da))
+            bool isEapol = plen >= 8 && !memcmp(plain, "\xaa\xaa\x03\0\0\0\x88\x8e", 8);
+            bool reflected = !memcmp(sa, apMac, 6) || !memcmp(sa, staMac, 6);
+            if (!isEapol && !reflected && (is_multicast_ether_addr(da) || apFindSta(&ap, da)))
               result = apTransmitData(usb, &ap, sa, da, plain, plen, txBuffer);
           }
           continue;
@@ -1293,6 +1300,7 @@ static int repeaterRadioTest(libusb_device_handle *usb, const uint8_t efuse[512]
         struct ieee802_11_elems elems;
         int req = apManagementRequest(&ap.ap, frame, rx.length - 4, &elems);
         if (req == 1) {
+          if (apOpenAuthBlocked(apFindSta(&ap, frame + 10))) continue;
           struct ApSta *sta = apAllocSta(&ap, frame + 10, rxTime);
           if (!sta) {
             size_t rej = apManagementReply(txBuffer, &ap.ap, frame + 10, false, 17, 0);
@@ -1341,7 +1349,7 @@ static int repeaterRadioTest(libusb_device_handle *usb, const uint8_t efuse[512]
           if (is_multicast_ether_addr(dstMac) && authCount > 1)
             result = apTransmitData(usb, &ap, srcSta->mac, dstMac, plain, size, txBuffer);
           if (result) break;
-          if (memcmp(dstMac, apMac, 6) && !is_broadcast_ether_addr(dstMac)) continue;
+          if (!repeaterCfg.wds && memcmp(dstMac, apMac, 6) && !is_broadcast_ether_addr(dstMac)) continue;
           uint8_t dstOut[6];
           uint32_t dnsIp = staReady ? staLease.lease.dns : 0;
           size_t resp = repeaterDhcpReply(&ap, srcSta, &srcSta->lease, dnsIp, plain, size, replyData, dstOut, rxTime);
@@ -1361,18 +1369,20 @@ static int repeaterRadioTest(libusb_device_handle *usb, const uint8_t efuse[512]
             result = apTransmitData(usb, &ap, apMac, srcSta->mac, replyData, resp, txBuffer);
             continue;
           }
-          if (staReady && size <= sizeof(pkt)) {
+          if (repeaterCfg.wds) {
+            bool isEapol = size >= 8 && !memcmp(plain, "\xaa\xaa\x03\0\0\0\x88\x8e", 8);
+            if (w.state == WPA_COMPLETED && !isEapol && size <= sizeof(pkt) &&
+                memcmp(dstMac, apMac, 6)) {
+              size_t wn = wdsCcmpEncrypt(&w, upAp.bssid, dstMac, srcSta->mac, plain, size,
+                                         upAp.qosEnabled ? 0 : -1, txBuffer);
+              if (wn) result = transmitFrame(usb, 0x08, txBuffer, wn);
+              forced_memzero(txBuffer, sizeof(txBuffer));
+            }
+          } else if (staReady && size <= sizeof(pkt)) {
             memcpy(pkt, plain, size);
             if (repeaterNatOutbound(&nat, staLease.lease.address, srcSta->mac,
                                     srcSta->lease.config.address, pkt, size, rxTime)) {
-              if (repeaterCfg.wds) {
-                size_t wn = wdsCcmpEncrypt(&w, upAp.bssid, upGw.mac, srcSta->mac, pkt, size,
-                                           upAp.qosEnabled ? 0 : -1, txBuffer);
-                if (wn) result = transmitFrame(usb, 0x08, txBuffer, wn);
-                forced_memzero(txBuffer, sizeof(txBuffer));
-              } else {
-                result = sendProtected(usb, &w, upGw.mac, pkt, size);
-              }
+              result = sendProtected(usb, &w, upGw.mac, pkt, size);
             }
           }
         }

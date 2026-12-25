@@ -219,11 +219,11 @@ static inline int ftParseFtie(const uint8_t *ies, size_t iesLen, int keyMgmt,
       out->hasR1khId = true;
     }
   }
-  if (parse.rsn && parse.rsn_len + 2 <= sizeof(out->rsn)) {
+  if (parse.rsn && parse.rsn >= ies + 2 && parse.rsn_len + 2 <= sizeof(out->rsn)) {
     memcpy(out->rsn, parse.rsn - 2, parse.rsn_len + 2);
     out->rsnLen = parse.rsn_len + 2;
   }
-  if (parse.rsnxe && parse.rsnxe_len + 2 <= sizeof(out->rsnxe)) {
+  if (parse.rsnxe && parse.rsnxe >= ies + 2 && parse.rsnxe_len + 2 <= sizeof(out->rsnxe)) {
     memcpy(out->rsnxe, parse.rsnxe - 2, parse.rsnxe_len + 2);
     out->rsnxeLen = parse.rsnxe_len + 2;
   }
