@@ -122,6 +122,31 @@ struct ApConfig {
   uint32_t dhcpEnd;           // --dhcp-range START-END (0 = default 192.168.77.17)
   uint32_t dhcpLeaseSec;      // --dhcp-lease SEC (0 = default 600)
   uint32_t dhcpDns;           // --dhcp-dns IP (0 = omit Option 6)
+  // Lookalike AP builder (--ap-bssid, --clone-pcap/--clone-hex).
+  bool apBssidSet;
+  uint8_t apBssid[6];
+  bool cloneActive;        // a clone source was parsed
+  bool cloneUseSsid;       // --clone-ssid (default on)
+  bool cloneUseBssid;      // --clone-bssid (default on)
+  bool cloneUseSecurity;   // --clone-security (default on)
+  uint8_t cloneSsid[32];
+  uint8_t cloneSsidLen;
+  uint8_t cloneBssid[6];
+  uint8_t cloneChannel;
+  uint16_t cloneCapability;
+  bool clonePrivacy;
+  uint8_t cloneRsn[257];
+  uint16_t cloneRsnLen;
+  uint8_t cloneWpaIe[257];
+  uint16_t cloneWpaIeLen;
+  uint8_t cloneHtCap[28];
+  uint8_t cloneHtCapLen;
+  uint8_t cloneHtOp[24];
+  uint8_t cloneHtOpLen;
+  uint8_t cloneVhtCap[14];
+  uint8_t cloneVhtCapLen;
+  uint8_t cloneVhtOp[7];
+  uint8_t cloneVhtOpLen;
 };
 static struct ApConfig apCfg = {.width = 20};
 
@@ -532,12 +557,21 @@ static size_t apAppendHtWmmIes(uint8_t *frame, size_t offset, size_t capacity,
   if (!ap || offset + 28 + 24 + 26 > capacity) return offset;
   bool wide40 = ap->ht40 || apCfg.width >= 40;
   bool wide80 = ap->vht80 || (apCfg.width == 80 && !band24(ap->channel));
-  if (ap->hasHt) {
+  bool cloneIes = apCfg.cloneActive && apCfg.cloneUseSecurity;
+  if (cloneIes && apCfg.cloneHtCapLen == sizeof(apCfg.cloneHtCap)) {
+    if (offset + apCfg.cloneHtCapLen > capacity) return offset;
+    memcpy(frame + offset, apCfg.cloneHtCap, apCfg.cloneHtCapLen); offset += apCfg.cloneHtCapLen;
+  } else if (!cloneIes && ap->hasHt) {
     // HT Capabilities: 20/40 MHz, Short GI 20/40, SMPS disabled (0x0c), 1SS MCS0..7.
     uint16_t cap = wide40 ? 0x006e : 0x002c; // SUP_WIDTH_20_40(0x02) + SGI20(0x20) + SGI40(0x40) + SMPS(0x0c)
     uint8_t htCap[28] = {45, 26, (uint8_t)(cap & 0xff), (uint8_t)(cap >> 8), 0x1f, 0xff};
     htCap[15] = wide40 ? 150 : 72; htCap[17] = 1;
     memcpy(frame + offset, htCap, sizeof(htCap)); offset += sizeof(htCap);
+  }
+  if (cloneIes && apCfg.cloneHtOpLen == sizeof(apCfg.cloneHtOp)) {
+    if (offset + apCfg.cloneHtOpLen > capacity) return offset;
+    memcpy(frame + offset, apCfg.cloneHtOp, apCfg.cloneHtOpLen); offset += apCfg.cloneHtOpLen;
+  } else if (!cloneIes && ap->hasHt) {
     // HT Operation: primary channel, secondary channel offset & STA channel width.
     uint8_t htOp[24] = {61, 22, ap->channel};
     if (wide40) {
@@ -549,10 +583,18 @@ static size_t apAppendHtWmmIes(uint8_t *frame, size_t offset, size_t capacity,
     }
     memcpy(frame + offset, htOp, sizeof(htOp)); offset += sizeof(htOp);
   }
-  if ((ap->vht || wide80) && !band24(ap->channel) && offset + 14 + 7 <= capacity) {
+  if (cloneIes && apCfg.cloneVhtCapLen == sizeof(apCfg.cloneVhtCap)) {
+    if (offset + apCfg.cloneVhtCapLen > capacity) return offset;
+    memcpy(frame + offset, apCfg.cloneVhtCap, apCfg.cloneVhtCapLen); offset += apCfg.cloneVhtCapLen;
+  } else if (!cloneIes && (ap->vht || wide80) && !band24(ap->channel) && offset + 14 + 7 <= capacity) {
     // VHT Capabilities (IE 191, 12B): SGI-80 (0x20), MAX_AMPDU_EXP=3 (64KB), 1SS MCS0..9 (433 Mbps).
     uint8_t vhtCap[14] = {191, 12, 0x20, 0x00, 0x80, 0x01, 0xfe, 0xff, 0xb1, 0x01, 0xfe, 0xff, 0xb1, 0x01};
     memcpy(frame + offset, vhtCap, sizeof(vhtCap)); offset += sizeof(vhtCap);
+  }
+  if (cloneIes && apCfg.cloneVhtOpLen == sizeof(apCfg.cloneVhtOp)) {
+    if (offset + apCfg.cloneVhtOpLen > capacity) return offset;
+    memcpy(frame + offset, apCfg.cloneVhtOp, apCfg.cloneVhtOpLen); offset += apCfg.cloneVhtOpLen;
+  } else if (!cloneIes && (ap->vht || wide80) && !band24(ap->channel) && offset + 7 <= capacity) {
     // VHT Operation (IE 192, 5B): width=1 (80MHz) or 0 (20/40MHz), center freq seg0, basic MCS 1SS.
     unsigned center80 = 0, sub80 = 0;
     bool ok80 = wide80 && capturePlan(ap->channel, 80, &center80, &sub80);
@@ -656,7 +698,9 @@ static size_t apBeaconTimExOpts(uint8_t frame[512], const struct Beacon *ap,
   memset(frame, 0, 512); frame[0] = 0x80;
   memset(frame + 4, 0xff, 6);
   memcpy(frame + 10, ap->bssid, 6); memcpy(frame + 16, ap->bssid, 6);
-  WPA_PUT_LE16(frame + 32, 100); WPA_PUT_LE16(frame + 34, ap->open ? 0x01 : 0x11); // ESS [+ privacy].
+  uint16_t capability = ap->open ? 0x01 : 0x11; // ESS [+ privacy].
+  if (apCfg.cloneActive && apCfg.cloneUseSecurity) capability = apCfg.cloneCapability;
+  WPA_PUT_LE16(frame + 32, 100); WPA_PUT_LE16(frame + 34, capability);
   size_t offset = 36;
   frame[offset++] = 0; frame[offset++] = ap->ssidLength;
   memcpy(frame + offset, ap->ssid, ap->ssidLength); offset += ap->ssidLength;
@@ -668,9 +712,16 @@ static size_t apBeaconTimExOpts(uint8_t frame[512], const struct Beacon *ap,
   uint8_t tim[8] = {5, 6, 0, 1, dtimCtrl, pvb ? pvb[0] : 0, pvb ? pvb[1] : 0, pvb ? pvb[2] : 0};
   memcpy(frame + offset, tim, sizeof(tim)); offset += sizeof(tim);
   if (band24(ap->channel)) { frame[offset++] = 42; frame[offset++] = 1; frame[offset++] = 0; }
-  if (!ap->open && ap->rsnLength) {
+  if (apCfg.cloneActive && apCfg.cloneUseSecurity && apCfg.cloneRsnLen) {
+    if (offset + apCfg.cloneRsnLen > 512) return 0;
+    memcpy(frame + offset, apCfg.cloneRsn, apCfg.cloneRsnLen); offset += apCfg.cloneRsnLen;
+  } else if (!ap->open && ap->rsnLength) {
     if (offset + ap->rsnLength > 512) return 0;
     memcpy(frame + offset, ap->rsn, ap->rsnLength); offset += ap->rsnLength;
+  }
+  if (apCfg.cloneActive && apCfg.cloneUseSecurity && apCfg.cloneWpaIeLen) {
+    if (offset + apCfg.cloneWpaIeLen > 512) return 0;
+    memcpy(frame + offset, apCfg.cloneWpaIe, apCfg.cloneWpaIeLen); offset += apCfg.cloneWpaIeLen;
   }
   offset = apAppendHtWmmIes(frame, offset, 512, ap);
   if (opts && opts->hasFt) {
@@ -3674,6 +3725,15 @@ static int apRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
   const uint8_t *own = activeOwnMac(efuse);
   if (monitorOnly || (!apCfg.openMode && !apCfg.oweMode && !pmk) || !ssid || !*ssid ||
       strlen(ssid) > 32 || !unicastMac(own)) return LIBUSB_ERROR_INVALID_PARAM;
+  uint8_t bssid[6];
+  memcpy(bssid, own, 6);
+  if (apCfg.apBssidSet) memcpy(bssid, apCfg.apBssid, 6);
+  else if (apCfg.cloneActive && apCfg.cloneUseBssid) memcpy(bssid, apCfg.cloneBssid, 6);
+  bool bssidOverride = apCfg.apBssidSet || (apCfg.cloneActive && apCfg.cloneUseBssid);
+  if (bssidOverride && (!unicastMac(bssid) || !memcmp(bssid, own, 6))) {
+    fputs("AP BSSID must be a unicast address different from the adapter's own MAC\n", stderr);
+    return LIBUSB_ERROR_INVALID_PARAM;
+  }
   unsigned width = apCfg.width ? apCfg.width : 20u;
   if (apCfg.acsMode || channel == 0) {
     bool is5g = channel ? !band24(channel) : true;
@@ -3703,12 +3763,22 @@ static int apRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
                            .open=apCfg.openMode && !apCfg.oweMode,
                            .ht40=(width >= 40), .vht=(width == 80), .vht80=(width == 80),
                            .rateCount=8};
+  if (apCfg.cloneActive && apCfg.cloneUseSecurity) {
+    profile.capability = apCfg.cloneCapability;
+    profile.privacy = apCfg.clonePrivacy;
+    profile.open = !apCfg.clonePrivacy;
+  }
   const uint8_t rates2[] = {0x82,0x84,0x8b,0x96,12,24,48,108};
   const uint8_t rates5[] = {0x8c,18,0x98,36,0xb0,72,96,108};
   memcpy(profile.rates, band24(channel) ? rates2 : rates5, 8);
-  memcpy(profile.bssid, own, 6);
+  memcpy(profile.bssid, bssid, 6);
   profile.ssidLength = (uint8_t)strlen(ssid); memcpy(profile.ssid, ssid, profile.ssidLength);
   int result = startApSession(&s, &profile, pmk);
+  if (!result && apCfg.cloneActive && apCfg.cloneUseSecurity && apCfg.cloneRsnLen &&
+      apCfg.cloneRsnLen <= sizeof(s.ap.rsn)) {
+    memcpy(s.ap.rsn, apCfg.cloneRsn, apCfg.cloneRsnLen);
+    s.ap.rsnLength = apCfg.cloneRsnLen;
+  }
   uint8_t *rxBuffer = NULL, txBuffer[4096], plain[4096], replyData[4096], destination[6];
   struct ApDrr drr;
   apDrrInit(&drr, AP_DRR_DEFAULT_QUANTUM);
