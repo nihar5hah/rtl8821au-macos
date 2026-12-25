@@ -722,6 +722,24 @@ class CommandArgs(unittest.TestCase):
                 ["wpa-test", "unused", "TestNet", "36", "--acs"],
                 ["wpa-test", "unused", "TestNet", "36", "--extra-ssid", "Guest"],
                 ["wpa-test", "unused", "TestNet", "36", "--sta-rate-limit", "100"],
+                ["ap-local", "unused", "OpenAp", "36", "--open", "--owe-transition", "HiddenOwe", "--hw-crypto"],
+                ["ap-local", "unused", "FtAp", "36", "--open", "--ft"],
+                ["ap-local", "unused", "FtAp", "36", "--owe", "--ft"],
+                ["ap-local", "unused", "FtAp", "36", "--wpa1", "--ft"],
+                ["p2p-go", "unused", "FtGo", "36", "--ft"],
+                ["ap-local", "unused", "WpsAp", "36", "--open", "--wps-registrar"],
+                ["ap-local", "unused", "WpsAp", "36", "--owe", "--wps-registrar"],
+                ["ap-local", "unused", "WpsAp", "36", "--wpa3", "--wps-registrar"],
+                ["ap-local", "unused", "WpsAp", "36", "--wpa1", "--wps-registrar"],
+                ["ap-share-test", "unused", "WpsAp", "36", "3", "--wps-registrar"],
+                ["p2p-go", "unused", "WpsGo", "36", "--wps-registrar"],
+                ["wpa-test", "unused", "WpsSta", "36", "--wps-registrar"],
+                ["ap-local", "unused", "WpsAp", "36", "--wps-registrar", "--wps-pbc"],
+                ["ap-local", "unused", "AnqpAp", "36", "--anqp-domain", ""],
+                ["ap-local", "unused", "AnqpAp", "36", "--anqp-domain", ".bad.org"],
+                ["ap-local", "unused", "AnqpAp", "36", "--anqp-domain", "bad..org"],
+                ["p2p-go", "unused", "AnqpGo", "36", "--anqp-domain", "lab.example.org"],
+                ["wpa-test", "unused", "AnqpSta", "36", "--anqp-domain", "lab.example.org"],
                 ["ap-local", "unused", "MyAP", "auto", "--ap-width", "80", "--csa", "10:52"],
             ):
                 result = subprocess.run([root / "build" / binary, *args],
@@ -733,12 +751,18 @@ class CommandArgs(unittest.TestCase):
                 ["ap-test", "unused", "OweAp", "36", "--owe"],
                 ["ap-local", "unused", "OweAp", "auto", "--owe", "--ap-width", "80"],
                 ["ap-local", "unused", "OpenAp", "36", "--open", "--owe-transition", "HiddenOwe"],
+                ["ap-local", "unused", "FtAp", "36", "--ft"],
+                ["ap-test", "unused", "FtAp", "36", "--wpa3", "--ft"],
+                ["ap-local", "unused", "WpsAp", "36", "--wps-registrar"],
+                ["ap-test", "unused", "WpsAp", "36", "--wps-registrar"],
+                ["ap-local", "unused", "AnqpAp", "36", "--open", "--anqp-domain", "lab.example.org"],
+                ["ap-test", "unused", "AnqpAp", "36", "--anqp-domain", "lab.example.org"],
                 ["ap-local", "unused", "MainAp", "36", "--open", "--extra-ssid", "GuestAp",
                  "--sta-rate-limit", "2048", "--wds", "--dhcp-range", "192.168.77.10-192.168.77.50",
                  "--dhcp-lease", "1200", "--dhcp-dns", "1.1.1.1", "--acs"],
             ):
                 result = subprocess.run([root / "build" / binary, *args],
-                    stdin=subprocess.DEVNULL, capture_output=True, timeout=3)
+                    stdin=subprocess.DEVNULL, capture_output=True, start_new_session=True, timeout=3)
                 self.assertNotEqual(result.returncode, 2, (binary, args, result.stderr))
                 self.assertNotIn(b"interface_claimed", result.stdout)
 
@@ -1082,7 +1106,7 @@ class CommandArgs(unittest.TestCase):
                 ["wpa-test", "unused", "Net", "36", "--ft", "--open"],
                 ["wpa-test", "unused", "Net", "36", "--ft", "--owe"],
                 ["probe", "--ft"],
-                ["ap-test", "unused", "Net", "36", "--ft"],
+                ["p2p-go", "unused", "Net", "36", "--ft"],
             ):
                 res = subprocess.run([root / "build" / binary, *args],
                     stdin=subprocess.DEVNULL, capture_output=True, timeout=3)
@@ -1100,6 +1124,24 @@ class CommandArgs(unittest.TestCase):
                     stdin=subprocess.DEVNULL, pass_fds=(rfd,), capture_output=True, timeout=5)
                 self.assertNotEqual(res.returncode, 2, (binary, res.stdout, res.stderr))
                 self.assertNotIn(b"interface_claimed", res.stdout)
+            finally:
+                if wfd >= 0:
+                    os.close(wfd)
+                os.close(rfd)
+
+            # Valid AP --wps-registrar --wps-pin-fd reads 8-digit PIN from pipe and stops at passphrase prompt (exit 1).
+            rfd, wfd = os.pipe()
+            try:
+                os.write(wfd, b"12345670\n")
+                os.close(wfd)
+                wfd = -1
+                res = subprocess.run(
+                    [root / "build" / binary, "ap-local", "unused", "WpsAp", "36",
+                     "--wps-registrar", "--wps-pin-fd", str(rfd)],
+                    stdin=subprocess.DEVNULL, pass_fds=(rfd,), capture_output=True, start_new_session=True, timeout=3)
+                self.assertEqual(res.returncode, 1, (binary, res.stderr))
+                self.assertNotIn(b"interface_claimed", res.stdout)
+                self.assertNotIn(b"not yet wired", res.stderr)
             finally:
                 if wfd >= 0:
                     os.close(wfd)

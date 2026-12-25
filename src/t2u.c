@@ -11815,15 +11815,60 @@ static size_t apProbeReplyEx(const struct Beacon *ap, const struct ApCsaState *c
   if (!ap || !request || !buffer || length < 26 || request[0] != 0x40 ||
       (request[1] & 0xc7) || (request[22] & 15) ||
       !unicastMac(request + 10) || !memcmp(request + 10, ap->bssid, 6) ||
-      (opts && opts->hasExtraBss && !memcmp(request + 10, opts->extraBssid, 6))) return 0;
+      (opts && opts->hasExtraBss && !memcmp(request + 10, opts->extraBssid, 6)) ||
+      (opts && opts->hasOweTrans && opts->oweRsnLen && !memcmp(request + 10, opts->oweTransBssid, 6)))
+    return 0;
+  struct ieee802_11_elems elems;
+  if (ieee802_11_parse_elems(request + 24, length - 24, &elems, 0) == ParseFailed || !elems.ssid)
+    return 0;
+  // Companion hidden OWE BSS: answer only directed Probe Requests for its SSID or BSSID.
+  if (opts && opts->hasOweTrans && opts->oweRsnLen) {
+    bool dstOwe = !memcmp(request + 4, opts->oweTransBssid, 6) ||
+                  !memcmp(request + 16, opts->oweTransBssid, 6);
+    bool daOweOk = is_broadcast_ether_addr(request + 4) || !memcmp(request + 4, opts->oweTransBssid, 6);
+    bool bssidOweOk = is_broadcast_ether_addr(request + 16) || !memcmp(request + 16, opts->oweTransBssid, 6);
+    bool matchOweSsid = elems.ssid_len == opts->oweTransSsidLen &&
+                        !memcmp(elems.ssid, opts->oweTransSsid, opts->oweTransSsidLen);
+    if (daOweOk && bssidOweOk && (matchOweSsid || (dstOwe && elems.ssid_len == 0))) {
+      struct Beacon virt = *ap;
+      memcpy(virt.bssid, opts->oweTransBssid, 6);
+      memcpy(virt.ssid, opts->oweTransSsid, opts->oweTransSsidLen);
+      virt.ssidLength = opts->oweTransSsidLen;
+      virt.open = false;
+      virt.privacy = true;
+      memcpy(virt.rsn, opts->oweRsn, opts->oweRsnLen);
+      virt.rsnLength = (uint16_t)opts->oweRsnLen;
+      struct ApBeaconOpts oweOpts = {
+        .isProbeResp = true,
+        .hasOweTrans = true,
+        .oweTransSsidLen = ap->ssidLength,
+        .hasTpc = opts->hasTpc,
+        .tpcPowerDbm = opts->tpcPowerDbm,
+        .hasAnqp = opts->hasAnqp
+      };
+      memcpy(oweOpts.oweTransBssid, ap->bssid, 6);
+      memcpy(oweOpts.oweTransSsid, ap->ssid, ap->ssidLength);
+      memset(buffer, 0, 4096);
+      uint8_t *frame = buffer + 40;
+      static const uint8_t zero[3] = {0};
+      size_t size = apBeaconTimExOpts(frame, &virt, 0, zero, NULL, csa, &oweOpts);
+      if (!size) return 0;
+      frame[0] = 0x50; memcpy(frame + 4, request + 10, 6);
+      for (size_t offset = 36; offset + 2 <= size; offset += frame[offset + 1] + 2) {
+        if (frame[offset] != 5) continue;
+        size_t tim = frame[offset + 1] + 2;
+        memmove(frame + offset, frame + offset + tim, size - offset - tim);
+        size -= tim; break; // Probe response has no TIM.
+      }
+      txDescriptor(buffer, size, ap->channel, 18);
+      return size + 40;
+    }
+  }
   bool daOk = is_broadcast_ether_addr(request + 4) || !memcmp(request + 4, ap->bssid, 6) ||
               (opts && opts->hasExtraBss && !memcmp(request + 4, opts->extraBssid, 6));
   bool bssidOk = is_broadcast_ether_addr(request + 16) || !memcmp(request + 16, ap->bssid, 6) ||
                  (opts && opts->hasExtraBss && !memcmp(request + 16, opts->extraBssid, 6));
   if (!daOk || !bssidOk) return 0;
-  struct ieee802_11_elems elems;
-  if (ieee802_11_parse_elems(request + 24, length - 24, &elems, 0) == ParseFailed || !elems.ssid)
-    return 0;
   bool matchPrimary = elems.ssid_len == ap->ssidLength && !memcmp(elems.ssid, ap->ssid, ap->ssidLength);
   bool matchExtra = opts && opts->hasExtraBss && elems.ssid_len == opts->extraSsidLen &&
                     !memcmp(elems.ssid, opts->extraSsid, opts->extraSsidLen);
@@ -12492,7 +12537,7 @@ static void printUsage(FILE *stream, const char *program) {
   fputs("Onboarding flags: --wps-pbc (WPS push-button), --wps-pin-fd N (read authorized 8-digit WPS PIN from fd >= 3), --dpp-uri URI (Wi-Fi Easy Connect DPP QR URI)\n", stream);
   fputs("PHY tuning flags: --tx-power-cap DBM (0..30, cap-down only), --rts-threshold N (0..2347), --cts-to-self, --retry-limit SHORT:LONG (1..63 each), --short-preamble, --tx-ldpc (gated on AP RX-LDPC), --obss-intolerant\n", stream);
   fputs("Sidecar flags (STA session commands only): --monitor-pcap PATH (DLT 127 Radiotap pcap of STA RX + EAPOL/SW TX, O_CREAT|O_TRUNC|O_NOFOLLOW 0600; never '-') and --keylog PATH (0600 Wireshark 80211_keys UAT file with own-session PMK)\n", stream);
-  fputs("AP flags (ap-local/ap-test/ap-share-test/p2p-go): --ap-width 20|40|40+|40-|80 (5G VHT80=433Mbps), --acs (or channel 'auto'), --open, --owe, --owe-transition HIDDEN_SSID, --extra-ssid NAME, --sta-rate-limit KBPS, --wds, --wpa3, --wpa2-wpa3, --pmf optional|required|off, --csa SECONDS:CHANNEL (announce IE 37 and switch), --dhcp-range START-END, --dhcp-lease SEC, --dhcp-dns IP, --hw-crypto, --mac\n", stream);
+  fputs("AP flags (ap-local/ap-test/ap-share-test/p2p-go): --ap-width 20|40|40+|40-|80 (5G VHT80=433Mbps), --acs (or channel 'auto'), --open, --owe, --owe-transition HIDDEN_SSID, --extra-ssid NAME, --ft (802.11r AP), --wps-registrar [--wps-pin-fd N] (ap-local/ap-test), --anqp-domain DOMAIN (802.11u ANQP), --sta-rate-limit KBPS, --wds, --wpa3, --wpa2-wpa3, --pmf optional|required|off, --csa SECONDS:CHANNEL (announce IE 37 and switch), --dhcp-range START-END, --dhcp-lease SEC, --dhcp-dns IP, --hw-crypto, --mac\n", stream);
   fputs("Association commands accept --bssid MAC, --open (open Wi-Fi), --wep (explicit legacy WEP-40/104 opt-in, SW crypto only, broken), --wpa1 (explicit legacy WPA1-TKIP opt-in, SW crypto only), --wpa3 (SAE), --owe (RFC 8110 Enhanced Open), --ft (802.11r Fast BSS Transition), --roam-rssi DBM (active 11k/11v roaming below threshold, -95..-20), --pmf optional|required|off, --hw-crypto (HW AES CAM), and 802.1X: --eap peap|ttls|tls|pwd|fast|teap --identity USER [--anon-identity ID] [--ca-cert PATH|--no-ca-verify] [--client-cert PATH --private-key PATH] [--pac-file PATH] [--phase2 STR]\n", stream);
   fputs("Tunnel/connect commands also accept --default-route (split /1 IPv4+IPv6 default route) and --dns auto|IP1[,IP2] (session-scoped macOS DNS)\n", stream);
   fputs("ibss FILE SSID CHANNEL [SECONDS]: start an IEEE 802.11 IBSS (Ad-Hoc) network (192.168.78.1 ARP/ICMP responder)\n", stream);
@@ -12590,6 +12635,13 @@ int main(int argc, char **argv) {
         if (i + 1 >= argc || !argv[i + 1][0] || strlen(argv[i + 1]) > 32) return 2;
         snprintf(apCfg.extraSsid, sizeof(apCfg.extraSsid), "%s", argv[i + 1]);
         i += 2;
+      } else if (!endFlags && !strcmp(argv[i], "--anqp-domain")) {
+        if (i + 1 >= argc || apCfg.anqpDomain[0] || !apValidAnqpDomain(argv[i + 1])) return 2;
+        snprintf(apCfg.anqpDomain, sizeof(apCfg.anqpDomain), "%s", argv[i + 1]);
+        i += 2;
+      } else if (!endFlags && !strcmp(argv[i], "--wps-registrar")) {
+        if (apCfg.wpsRegistrar) { wpsDppWipeConfig(&wpsDppCfg); return 2; }
+        apCfg.wpsRegistrar = true; i++;
       } else if (!endFlags && !strcmp(argv[i], "--sta-rate-limit")) {
         if (i + 1 >= argc || !argv[i + 1][0] || argv[i + 1][0] < '0' || argv[i + 1][0] > '9') return 2;
         char *end; unsigned long kbps = strtoul(argv[i + 1], &end, 10);
@@ -12843,6 +12895,9 @@ int main(int argc, char **argv) {
   }
   if ((wpsDppCfg.wpsPbc && wpsDppCfg.wpsPinSet) ||
       ((wpsDppCfg.wpsPbc || wpsDppCfg.wpsPinSet) && wpsDppCfg.dppUriSet) ||
+      (apCfg.wpsRegistrar && (wpsDppCfg.wpsPbc || wpsDppCfg.dppUriSet || secCfg.wpa3Mode ||
+                              secCfg.openMode || secCfg.oweMode || secCfg.wpa1Mode ||
+                              secCfg.eapMode != EAP_MODE_NONE)) ||
       ((wpsDppCfg.wpsPbc || wpsDppCfg.wpsPinSet) && (secCfg.wpa3Mode || ftOptIn)) ||
       ((wpsDppCfg.wpsPbc || wpsDppCfg.wpsPinSet || wpsDppCfg.dppUriSet) &&
        (secCfg.openMode || secCfg.oweMode || secCfg.eapMode != EAP_MODE_NONE))) {
@@ -12911,7 +12966,9 @@ int main(int argc, char **argv) {
       !strcmp(cmd, "data-test") || !strcmp(cmd, "wpa-test") || !strcmp(cmd, "renew-test") ||
       !strcmp(cmd, "reconnect-test") || !strcmp(cmd, "rekey-test") || !strcmp(cmd, "qos-test") ||
       !strcmp(cmd, "ht-test");
-    if (!staCmd) return 2;
+    bool apFtCmd = ftOptIn && !roamRssiEnabled &&
+      (!strcmp(cmd, "ap-local") || !strcmp(cmd, "ap-test") || !strcmp(cmd, "ap-share-test"));
+    if (!staCmd && !apFtCmd) return 2;
   }
   bool isRepeater = argc >= 2 && !strcmp(argv[1], "repeater");
   if ((repeaterCfg.apOpen || repeaterCfg.apPassphraseFd >= 3) && !isRepeater) return 2;
@@ -13262,19 +13319,28 @@ int main(int argc, char **argv) {
   if (monitoring && jsonOutput && !strcmp(argv[5], "-")) return 2; // Keep PCAP pipe binary-clean.
   bool anyAdvApFlag = apCfg.acsMode || apCfg.oweTransitionSsid[0] ||
                       apCfg.extraSsid[0] || apCfg.staRateLimitKbps ||
+                      apCfg.wpsRegistrar || apCfg.anqpDomain[0] ||
                       apCfg.dhcpStart || apCfg.dhcpEnd || apCfg.dhcpLeaseSec || apCfg.dhcpDns;
   bool anyDhcpFlag = apCfg.dhcpStart || apCfg.dhcpEnd || apCfg.dhcpLeaseSec || apCfg.dhcpDns;
   if (apTestMode) {
     apCfg.openMode = secCfg.openMode;
     apCfg.wpa3Mode = secCfg.wpa3Mode;
     apCfg.oweMode = secCfg.oweMode;
+    apCfg.ftMode = ftOptIn;
     if (apCfg.openMode && (apCfg.wpa3Mode || apCfg.transitionMode || apCfg.oweMode)) return 2;
     if (apCfg.openMode && secCfg.pmfExplicit && secCfg.pmfMode != PMF_OFF) return 2;
     if ((apCfg.wpa3Mode || apCfg.transitionMode || apCfg.oweMode) && secCfg.pmfExplicit && secCfg.pmfMode == PMF_OFF) return 2;
     if (apCfg.wpa3Mode && apCfg.transitionMode) return 2;
     if (apCfg.oweMode && (apCfg.wpa3Mode || apCfg.transitionMode)) return 2;
+    if (apCfg.ftMode && (modesCfg.p2pGo || apCfg.openMode || apCfg.oweMode || secCfg.wpa1Mode)) return 2;
+    if (apCfg.wpsRegistrar && (apShareMode || modesCfg.p2pGo || apCfg.openMode || apCfg.oweMode ||
+                               apCfg.wpa3Mode || secCfg.wpa1Mode)) {
+      wpsDppWipeConfig(&wpsDppCfg); return 2;
+    }
+    if (apCfg.anqpDomain[0] && modesCfg.p2pGo) return 2;
     if (apCfg.oweTransitionSsid[0] && !apCfg.openMode && !apCfg.oweMode) return 2;
     if (apCfg.oweTransitionSsid[0] && ssid && !strcmp(apCfg.oweTransitionSsid, ssid)) return 2;
+    if (apCfg.oweTransitionSsid[0] && hwCryptoCfg.enabled) return 2;
     if (apCfg.extraSsid[0] && ssid && !strcmp(apCfg.extraSsid, ssid)) return 2;
     if (apCfg.extraSsid[0] && hwCryptoCfg.enabled) return 2;
     if (apCfg.extraSsid[0] && apCfg.oweTransitionSsid[0]) return 2;
@@ -13307,7 +13373,8 @@ int main(int argc, char **argv) {
   if ((bssidSelected || anySecFlag) && ((!apTestMode && (directInject || monInject || modesCfg.ibss || meshCfg.active || modesCfg.p2pScan || anqpScanCmd || !calibrate || !ssid)) ||
       (apTestMode && (bssidSelected || secCfg.eapMode != EAP_MODE_NONE)))) return 2;
   if ((wpsDppCfg.wpsPbc || wpsDppCfg.wpsPinSet || wpsDppCfg.dppUriSet) &&
-      (!authenticate || apTestMode || repeaterCfg.active || !ssid)) {
+      (!authenticate || repeaterCfg.active || !ssid ||
+       (apTestMode && (!apCfg.wpsRegistrar || wpsDppCfg.wpsPbc || wpsDppCfg.dppUriSet)))) {
     wpsDppWipeConfig(&wpsDppCfg);
     return 2;
   }
@@ -13324,7 +13391,7 @@ int main(int argc, char **argv) {
     struct rlimit noCore = {0,0};
     if (setrlimit(RLIMIT_CORE, &noCore)) { perror("disable core dump"); wpsDppWipeConfig(&wpsDppCfg); return 1; }
   }
-  bool onboardingMode = wpsDppCfg.wpsPbc || wpsDppCfg.wpsPinSet || wpsDppCfg.dppUriSet;
+  bool onboardingMode = !apTestMode && (wpsDppCfg.wpsPbc || wpsDppCfg.wpsPinSet || wpsDppCfg.dppUriSet);
   if (secCfg.wpa1Mode && (apTestMode || isRepeater || modesCfg.ibss || modesCfg.p2pGo || meshCfg.active || onboardingMode)) {
     wpsDppWipeConfig(&wpsDppCfg);
     return 2;
