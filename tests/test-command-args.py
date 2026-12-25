@@ -917,17 +917,34 @@ class CommandArgs(unittest.TestCase):
                 self.assertEqual(res.returncode, 2, (binary, args, res.stderr))
                 self.assertNotIn(b"interface_claimed", res.stdout)
 
-            # Valid --wps-pbc with --monitor-pcap fails cleanly (not yet wired) WITHOUT creating the capture file.
+            # CLI conflict with --monitor-pcap exits 2 WITHOUT creating the capture file.
             with tempfile.TemporaryDirectory() as td:
                 pcap = Path(td) / "should_not_exist.pcap"
                 res = subprocess.run(
-                    [root / "build" / binary, "wpa-test", "unused", "Net", "36", "--wps-pbc", "--monitor-pcap", str(pcap)],
+                    [root / "build" / binary, "wpa-test", "unused", "Net", "36", "--wps-pbc", "--wpa3", "--monitor-pcap", str(pcap)],
                     stdin=subprocess.DEVNULL, capture_output=True, timeout=3)
-                self.assertEqual(res.returncode, 1, (binary, res.stderr))
-                self.assertIn(b"not yet wired", res.stderr)
-                self.assertFalse(pcap.exists(), (binary, "sidecar file must not be created"))
+                self.assertEqual(res.returncode, 2, (binary, res.stderr))
+                self.assertFalse(pcap.exists(), (binary, "sidecar file must not be created on CLI error"))
 
-            # Valid --wps-pin-fd reads 8-digit PIN from a pipe fd (never argv) and stops cleanly before USB.
+            # Valid --wps-pbc proceeds past CLI to libusb open (no early stub).
+            res = subprocess.run(
+                [root / "build" / binary, "wpa-test", "unused", "Net", "36", "--wps-pbc"],
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=3)
+            self.assertEqual(res.returncode, 1, (binary, res.stderr))
+            self.assertNotIn(b"not yet wired", res.stderr)
+            self.assertIn(b"LIBUSB_ERROR_NO_DEVICE", res.stderr)
+            self.assertNotIn(b"interface_claimed", res.stdout)
+
+            # Valid --dpp-uri proceeds past CLI to libusb open (no early stub).
+            res = subprocess.run(
+                [root / "build" / binary, "wpa-test", "unused", "Net", "36", "--dpp-uri", dpp_uri],
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=3)
+            self.assertEqual(res.returncode, 1, (binary, res.stderr))
+            self.assertNotIn(b"not yet wired", res.stderr)
+            self.assertIn(b"LIBUSB_ERROR_NO_DEVICE", res.stderr)
+            self.assertNotIn(b"interface_claimed", res.stdout)
+
+            # Valid --wps-pin-fd reads 8-digit PIN from a pipe fd (never argv) and proceeds to libusb open.
             rfd, wfd = os.pipe()
             try:
                 os.write(wfd, b"12345670\n")
@@ -937,7 +954,9 @@ class CommandArgs(unittest.TestCase):
                     [root / "build" / binary, "wpa-test", "unused", "Net", "36", "--wps-pin-fd", str(rfd)],
                     stdin=subprocess.DEVNULL, pass_fds=(rfd,), capture_output=True, timeout=3)
                 self.assertEqual(res.returncode, 1, (binary, res.stderr))
-                self.assertIn(b"not yet wired", res.stderr)
+                self.assertNotIn(b"not yet wired", res.stderr)
+                self.assertIn(b"LIBUSB_ERROR_NO_DEVICE", res.stderr)
+                self.assertNotIn(b"interface_claimed", res.stdout)
             finally:
                 if wfd >= 0:
                     os.close(wfd)

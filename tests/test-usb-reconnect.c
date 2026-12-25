@@ -75,6 +75,7 @@ static struct {
   unsigned lastAnswers; // Control requests that still succeed after 'U'.
   unsigned outFailAt;
   uint8_t expected[65], second[65], multicast[65], broadcast[2][65], inbound[6][65];
+  unsigned onbCase;
 } fake;
 static struct libusb_transfer *flying[32];
 static unsigned flyingCount, asyncCancels;
@@ -278,9 +279,293 @@ static int benchTransfer(unsigned char endpoint, unsigned char *data, int length
   return 0;
 }
 
+static struct {
+  struct WpsPeer reg;
+  bool regLive, regGotId, regGotStart, sawAuth, sawAssoc, sawWscIe, sawRsnIe, sawDeauth;
+  bool sawFragAck, sawWscDone, fragM8, sentM8Frag1, dropAfterId;
+  unsigned eapolRetries, authRespCount, assocRespCount, eapIdSeq;
+  uint8_t pendingFrag2[2048];
+  size_t pendingFrag2Len;
+  uint8_t m8OpCode, m8EapId;
+  bool regTurn;
+  uint8_t rxQueue[8][2200];
+  size_t rxQueueLen[8];
+  unsigned rxHead, rxTail;
+  uint8_t bssid[6], own[6], channel;
+  char ssid[33], key[65];
+  bool pbc;
+  char regPin[9];
+  // DPP responder mock
+  struct DppBootstrapPeer cfgBoot;
+  struct dpp_authentication *cfgAuth;
+  bool dppMode, dppDropAll, sawDppPa, sawDppAuthReq, sawDppAuthConf, sawDppGasReq;
+  char dppConfParams[256];
+} onbFake;
+
+static void onbEnqueueRx(const uint8_t *mpdu, size_t mpduLen) {
+  assert(onbFake.rxTail - onbFake.rxHead < COUNT(onbFake.rxQueue));
+  uint8_t withFcs[2160];
+  assert(mpduLen + 4 <= sizeof(withFcs));
+  memcpy(withFcs, mpdu, mpduLen);
+  WPA_PUT_LE32(withFcs + mpduLen, (uint32_t)crc32(0, withFcs, (uInt)mpduLen));
+  size_t idx = onbFake.rxTail % COUNT(onbFake.rxQueue);
+  size_t recLen = rxFixtureRecord(onbFake.rxQueue[idx], withFcs, mpduLen + 4);
+  assert(recLen > 0 && recLen <= sizeof(onbFake.rxQueue[idx]));
+  onbFake.rxQueueLen[idx] = recLen;
+  onbFake.rxTail++;
+}
+
+static void onbEnqueueBeacon(const char *ssid, const uint8_t bssid[6], uint8_t ch,
+                             bool pbc, bool pinActive) {
+  uint8_t mpdu[256] = {0};
+  mpdu[0] = 0x80;
+  memset(mpdu + 4, 0xff, 6);
+  memcpy(mpdu + 10, bssid, 6);
+  memcpy(mpdu + 16, bssid, 6);
+  WPA_PUT_LE16(mpdu + 34, 0x0411);
+  size_t p = 36;
+  size_t slen = strlen(ssid);
+  mpdu[p++] = 0; mpdu[p++] = (uint8_t)slen; memcpy(mpdu + p, ssid, slen); p += slen;
+  static const uint8_t rates5[] = {0x8c, 0x18, 0x24, 0x30, 0x48, 0x60, 0x6c};
+  static const uint8_t rates2[] = {0x82, 0x84, 0x8b, 0x96, 0x0c, 0x18, 0x30};
+  const uint8_t *rates = ch > 14 ? rates5 : rates2;
+  mpdu[p++] = 1; mpdu[p++] = 7; memcpy(mpdu + p, rates, 7); p += 7;
+  mpdu[p++] = 3; mpdu[p++] = 1; mpdu[p++] = ch;
+  uint8_t uuid[WPS_UUID_LEN] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+  uint8_t wpsIe[128]; size_t wpsIeLen = 0;
+  uint16_t pwId = pbc ? DEV_PW_PUSHBUTTON : DEV_PW_DEFAULT;
+  uint16_t methods = pbc ? WPS_CONFIG_PUSHBUTTON : (WPS_CONFIG_LABEL | WPS_CONFIG_DISPLAY);
+  assert(wpsBuildApIe(WPS_STATE_CONFIGURED, pbc || pinActive, pwId, methods, uuid,
+                      WPS_RF_24GHZ | WPS_RF_50GHZ, "MockWpsAp",
+                      wpsIe, sizeof(wpsIe), &wpsIeLen) == 0);
+  memcpy(mpdu + p, wpsIe, wpsIeLen); p += wpsIeLen;
+  onbEnqueueRx(mpdu, p);
+}
+
+static void onbEnqueueEapol(const uint8_t *eapol, size_t eapolLen) {
+  static const uint8_t snap[8] = {0xaa, 0xaa, 3, 0, 0, 0, 0x88, 0x8e};
+  uint8_t mpdu[2100] = {0};
+  mpdu[0] = 0x08; mpdu[1] = 0x02; // FromDS=1.
+  memcpy(mpdu + 4, onbFake.own, 6);
+  memcpy(mpdu + 10, onbFake.bssid, 6);
+  memcpy(mpdu + 16, onbFake.bssid, 6);
+  memcpy(mpdu + 24, snap, sizeof(snap));
+  memcpy(mpdu + 32, eapol, eapolLen);
+  onbEnqueueRx(mpdu, 32 + eapolLen);
+}
+
+static void onbEnqueueAction(const uint8_t *sa, const uint8_t *body, size_t bodyLen) {
+  uint8_t mpdu[2100] = {0};
+  mpdu[0] = 0xd0;
+  memcpy(mpdu + 4, onbFake.own, 6);
+  memcpy(mpdu + 10, sa, 6);
+  memcpy(mpdu + 16, sa, 6);
+  memcpy(mpdu + 24, body, bodyLen);
+  onbEnqueueRx(mpdu, 24 + bodyLen);
+}
+
+static int onbTransfer(unsigned char endpoint, unsigned char *data, int length,
+                       int *actual, unsigned timeout) {
+  (void)timeout;
+  *actual = 0;
+  if (!length && (endpoint == 0x08 || endpoint == 0x09)) return 0;
+  if (endpoint == 0x84) {
+    if (onbFake.rxHead < onbFake.rxTail) {
+      size_t idx = onbFake.rxHead % COUNT(onbFake.rxQueue);
+      size_t n = onbFake.rxQueueLen[idx];
+      assert((int)n <= length);
+      memcpy(data, onbFake.rxQueue[idx], n);
+      onbFake.rxHead++;
+      *actual = (int)n;
+      return 0;
+    }
+    usleep(5000);
+    return LIBUSB_ERROR_TIMEOUT;
+  }
+  assert(length >= 40);
+  size_t mpduLen = WPA_GET_LE16(data);
+  assert(40 + mpduLen == (size_t)length);
+  unsigned qsel = (WPA_GET_LE32(data + 4) >> 8) & 0x1f;
+  const uint8_t *mpdu = data + 40;
+  *actual = length;
+
+  if (onbFake.dppMode) {
+    assert(endpoint == 0x09 && qsel == 18 && mpdu[0] == 0xd0);
+    if (onbFake.dppDropAll) return 0;
+    const uint8_t *body = mpdu + 24;
+    size_t bodyLen = mpduLen - 24;
+    struct DppActionFrame af;
+    if (dppUnwrapActionFrame(body, bodyLen, &af) == 0) {
+      if (af.frameType == DPP_FRAME_PRESENCE_ANN) {
+        onbFake.sawDppPa = true;
+        return 0;
+      }
+      if (af.frameType == DPP_FRAME_AUTH_REQ) {
+        onbFake.sawDppAuthReq = true;
+        if (onbFake.cfgAuth) { dppAuthFreeClean(onbFake.cfgAuth); onbFake.cfgAuth = NULL; }
+        unsigned freq = dppChannelToFreq(onbFake.channel);
+        onbFake.cfgAuth = dpp_auth_req_rx(onbFake.cfgBoot.global, NULL,
+                                          DPP_CAPAB_CONFIGURATOR, 0, NULL,
+                                          onbFake.cfgBoot.bi, freq,
+                                          af.hdr6, af.attrs, af.attrsLen);
+        assert(onbFake.cfgAuth && onbFake.cfgAuth->resp_msg);
+        assert(dpp_set_configurator(onbFake.cfgAuth, onbFake.dppConfParams) == 0);
+        onbEnqueueAction(onbFake.bssid, wpabuf_head_u8(onbFake.cfgAuth->resp_msg),
+                         wpabuf_len(onbFake.cfgAuth->resp_msg));
+        return 0;
+      }
+      if (af.frameType == DPP_FRAME_AUTH_CONF) {
+        onbFake.sawDppAuthConf = true;
+        assert(onbFake.cfgAuth && dpp_auth_conf_rx(onbFake.cfgAuth, af.hdr6, af.attrs, af.attrsLen) == 0);
+        return 0;
+      }
+    }
+    uint8_t dtok = 0; const uint8_t *reqAttrs = NULL; size_t reqAttrsLen = 0;
+    if (dppUnwrapGasConfigReq(body, bodyLen, &dtok, &reqAttrs, &reqAttrsLen) == 0) {
+      onbFake.sawDppGasReq = true;
+      assert(onbFake.cfgAuth);
+      struct wpabuf *resp = dpp_conf_req_rx(onbFake.cfgAuth, reqAttrs, reqAttrsLen);
+      assert(resp);
+      uint8_t gasResp[2048]; size_t gasRespLen = 0;
+      assert(dppWrapGasConfigResp(dtok, 0, wpabuf_head_u8(resp), wpabuf_len(resp),
+                                  gasResp, sizeof(gasResp), &gasRespLen) == 0);
+      wpabuf_clear_free(resp);
+      onbEnqueueAction(onbFake.bssid, gasResp, gasRespLen);
+    }
+    return 0;
+  }
+
+  // WPS mode
+  if (endpoint == 0x09) {
+    assert(qsel == 18);
+    if (mpdu[0] == 0xb0) {
+      onbFake.sawAuth = true;
+      uint8_t resp[30] = {0};
+      resp[0] = 0xb0;
+      memcpy(resp + 4, onbFake.own, 6);
+      memcpy(resp + 10, onbFake.bssid, 6);
+      memcpy(resp + 16, onbFake.bssid, 6);
+      WPA_PUT_LE16(resp + 26, 2);
+      onbEnqueueRx(resp, sizeof(resp));
+      return 0;
+    }
+    if (mpdu[0] == 0x00) {
+      onbFake.sawAssoc = true;
+      // Verify WSC Request IE is present and NO RSN IE (48) is sent.
+      for (size_t off = 28; off + 2 <= mpduLen; ) {
+        uint8_t eid = mpdu[off], elen = mpdu[off + 1];
+        assert(off + 2 + elen <= mpduLen);
+        if (eid == 48) onbFake.sawRsnIe = true;
+        if (eid == WLAN_EID_VENDOR_SPECIFIC && elen >= 4 &&
+            mpdu[off + 2] == 0x00 && mpdu[off + 3] == 0x50 &&
+            mpdu[off + 4] == 0xf2 && mpdu[off + 5] == 0x04)
+          onbFake.sawWscIe = true;
+        off += 2 + elen;
+      }
+      uint8_t resp[36] = {0};
+      resp[0] = 0x10;
+      memcpy(resp + 4, onbFake.own, 6);
+      memcpy(resp + 10, onbFake.bssid, 6);
+      memcpy(resp + 16, onbFake.bssid, 6);
+      WPA_PUT_LE16(resp + 28, 0xc001); // AID=1.
+      onbEnqueueRx(resp, sizeof(resp));
+      return 0;
+    }
+    if (mpdu[0] == 0xc0) {
+      onbFake.sawDeauth = true;
+      return 0;
+    }
+    assert(!"unexpected mgmt subtype");
+  }
+
+  assert(endpoint == 0x08 && qsel == 0 && mpdu[0] == 0x08 && mpdu[1] == 0x01);
+  assert(mpduLen >= 36);
+  const uint8_t *eapol = mpdu + 32;
+  size_t eapolLen = mpduLen - 32;
+  if (eapolLen == 4 && eapol[1] == 1) { // EAPOL-Start.
+    onbFake.regGotStart = true;
+    onbFake.eapolRetries++;
+    if (onbFake.dropAfterId && onbFake.eapolRetries > 1) return 0;
+    uint8_t idReq[32]; size_t idLen = 0;
+    assert(wpsWrapEapolWscIdentity(WSC_EAP_CODE_REQUEST, ++onbFake.reg.eapId, NULL, 0,
+                                   idReq, sizeof(idReq), &idLen) == 0);
+    onbEnqueueEapol(idReq, idLen);
+    return 0;
+  }
+  struct EapWscFrame wf;
+  assert(wpsUnwrapEapolWsc(eapol, eapolLen, &wf) == 0);
+  if (wf.isIdentity) {
+    assert(wf.payloadLen == WSC_ID_ENROLLEE_LEN &&
+           memcmp(wf.payload, WSC_ID_ENROLLEE, WSC_ID_ENROLLEE_LEN) == 0);
+    onbFake.regGotId = true;
+    if (onbFake.dropAfterId) return 0;
+    assert(wpsProcessFrame(&onbFake.reg, eapol, eapolLen) == 0);
+    uint8_t startFrame[128]; size_t startLen = 0;
+    assert(wpsNextFrame(&onbFake.reg, startFrame, sizeof(startFrame), &startLen) == 1);
+    onbEnqueueEapol(startFrame, startLen);
+    return 0;
+  }
+  if (wf.opCode == WSC_FRAG_ACK) {
+    onbFake.sawFragAck = true;
+    assert(onbFake.pendingFrag2Len > 0);
+    onbEnqueueEapol(onbFake.pendingFrag2, onbFake.pendingFrag2Len);
+    onbFake.pendingFrag2Len = 0;
+    return 0;
+  }
+  if (wf.opCode == WSC_Done) {
+    onbFake.sawWscDone = true;
+    (void)wpsProcessFrame(&onbFake.reg, eapol, eapolLen);
+    return 0;
+  }
+  if (wpsProcessFrame(&onbFake.reg, eapol, eapolLen) != 0) return 0;
+  if (onbFake.reg.failed || onbFake.reg.done) return 0;
+  uint8_t nextFrame[2048]; size_t nextLen = 0;
+  if (wpsNextFrame(&onbFake.reg, nextFrame, sizeof(nextFrame), &nextLen) != 1) return 0;
+  struct EapWscFrame nwf;
+  assert(wpsUnwrapEapolWsc(nextFrame, nextLen, &nwf) == 0);
+  if (onbFake.fragM8 && !onbFake.sentM8Frag1 && onbFake.reg.wps && nwf.payloadLen > 120 &&
+      onbFake.reg.wps->state == RECV_DONE) {
+    // Split M8 across two fragments with MF|LF on fragment 1 to prove WSC_FRAG_ACK + reassembly.
+    size_t half = nwf.payloadLen / 2;
+    uint8_t f1[2048]; size_t f1Len = 0;
+    assert(wpsWrapEapolWsc(WSC_EAP_CODE_REQUEST, nwf.eapId, nwf.opCode,
+                           WSC_FLAGS_MF | WSC_FLAGS_LF, (uint16_t)nwf.payloadLen,
+                           nwf.payload, half, f1, sizeof(f1), &f1Len) == 0);
+    assert(wpsWrapEapolWsc(WSC_EAP_CODE_REQUEST, (uint8_t)(nwf.eapId + 1), nwf.opCode,
+                           0, 0, nwf.payload + half, nwf.payloadLen - half,
+                           onbFake.pendingFrag2, sizeof(onbFake.pendingFrag2),
+                           &onbFake.pendingFrag2Len) == 0);
+    onbFake.reg.eapId++;
+    onbFake.sentM8Frag1 = true;
+    onbEnqueueEapol(f1, f1Len);
+    return 0;
+  }
+  onbEnqueueEapol(nextFrame, nextLen);
+  return 0;
+}
+
+static void reset(void);
+static void onbFakeReset(bool dppMode, const uint8_t bssid[6], const uint8_t own[6], uint8_t ch) {
+  dppAuthFreeClean(onbFake.cfgAuth);
+  dppBootstrapDeinit(&onbFake.cfgBoot);
+  wpsPeerDeinit(&onbFake.reg);
+  memset(&onbFake, 0, sizeof(onbFake));
+  onbFake.dppMode = dppMode;
+  memcpy(onbFake.bssid, bssid, 6);
+  memcpy(onbFake.own, own, 6);
+  onbFake.channel = ch;
+  reset();
+  fake.registerIo = true;
+  fake.iqWidth = 20;
+  fake.registers[0x41a] = 0x30;
+  fake.registers[0x522] = 0xff;
+  fake.onbCase = 1;
+}
+
 int LIBUSB_CALL libusb_bulk_transfer(libusb_device_handle *usb, unsigned char endpoint,
                                     unsigned char *data, int length, int *actual,
                                     unsigned int timeout) {
+  if (fake.onbCase) return onbTransfer(endpoint, data, length, actual, timeout);
   if (fake.benchSocket) return benchTransfer(endpoint, data, length, actual, timeout);
   if (fake.ring) { // OUT with reads in flight: the failing one runs the next scripted step.
     assert(!usb && endpoint == 0x08 && timeout);
@@ -2144,6 +2429,162 @@ int main(int argc, char **argv) {
     unlink(pcapPath);
     unlink(keylogPath);
     puts("PASS: sidecar capture/keylog integration verified with verify-monitor.py and tcpdump");
+  }
+
+  // Fake-USB end-to-end WPS & DPP onboarding loops (Auth/Assoc/EAPOL M1-M8 + frag ACK,
+  // 64-hex PSK, authorized PIN, bad PIN/timeout secret wipe, DPP Auth+GAS passphrase/PSK, DFS guard).
+  {
+    uint8_t onbEfuse[512] = {0};
+    const uint8_t apBssid[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x11};
+    const uint8_t staMac[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+    memcpy(onbEfuse + 0x107, staMac, 6);
+    onbEfuse[0x22] = 28; // ch 36 5G PG base
+    onbEfuse[0x24] = 28; // ch 52 DFS PG base
+    onbEfuse[0x16] = 28; // ch 1 2.4G PG base
+    onbEfuse[0x18] = 28; // ch 6 2.4G PG base
+
+    unsigned savedStep = wpsDppStepTimeoutMs, savedTotal = wpsDppTotalTimeoutMs;
+    unsigned savedScan = wpsDppScanDwellMs, savedTarget = wpsDppTargetDwellMs;
+    unsigned savedDpp = dppDwellMs, savedRetries = wpsDppMaxRetries;
+    wpsDppStepTimeoutMs = 80; wpsDppTotalTimeoutMs = 400;
+    wpsDppScanDwellMs = 40; wpsDppTargetDwellMs = 80;
+    dppDwellMs = 120; wpsDppMaxRetries = 2;
+
+    // 1. WPS PBC full OTA with fragmented M8 (proves WSC_FRAG_ACK + no RSN IE + QSEL=18 + Deauth + PMK).
+    {
+      const char *ssid = "FakeWpsPbc", *pass = "FakeWpsPass2026";
+      onbFakeReset(false, apBssid, staMac, 36);
+      onbFake.fragM8 = true;
+      assert(wpsRegistrarInit(&onbFake.reg, apBssid, ssid, (const uint8_t *)pass,
+                              strlen(pass), true, NULL) == 0);
+      onbEnqueueBeacon(ssid, apBssid, 36, true, false);
+      struct WpsDppConfig cfg = {.wpsPbc = true};
+      struct WpsDppOnboardResult out;
+      assert(wpsOnboardRadio(NULL, onbEfuse, ssid, 36, &cfg, &out) == 0);
+      uint8_t expPmk[32]; assert(wifiPmk(ssid, pass, expPmk) == 0);
+      assert(!out.isDpp && out.channel == 36 && out.hasPassphrase &&
+             strcmp(out.ssid, ssid) == 0 && strcmp(out.passphrase, pass) == 0 &&
+             memcmp(out.pmk, expPmk, 32) == 0);
+      assert(onbFake.sawAuth && onbFake.sawAssoc && onbFake.sawWscIe && !onbFake.sawRsnIe &&
+             onbFake.regGotStart && onbFake.regGotId && onbFake.sawFragAck &&
+             onbFake.sawWscDone && onbFake.sawDeauth && fake.registers[0x522] == 0xff);
+      forced_memzero(&out, sizeof(out));
+    }
+    // 2. WPS 64-hex PSK credential (hasPassphrase == false, decoded PMK).
+    {
+      const char *ssid = "FakeWpsHex";
+      const char *hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+      uint8_t expPmk[32]; assert(hexstr2bin(hex, expPmk, 32) == 0);
+      onbFakeReset(false, apBssid, staMac, 36);
+      assert(wpsRegistrarInit(&onbFake.reg, apBssid, ssid, (const uint8_t *)hex,
+                              64, true, NULL) == 0);
+      onbEnqueueBeacon(ssid, apBssid, 36, true, false);
+      struct WpsDppConfig cfg = {.wpsPbc = true};
+      struct WpsDppOnboardResult out;
+      assert(wpsOnboardRadio(NULL, onbEfuse, ssid, 36, &cfg, &out) == 0);
+      assert(!out.hasPassphrase && strcmp(out.ssid, ssid) == 0 &&
+             memcmp(out.pmk, expPmk, 32) == 0 && fake.registers[0x522] == 0xff);
+      forced_memzero(&out, sizeof(out));
+    }
+    // 3. WPS authorized PIN succeeds; wrong PIN fails and wipes out + deauths.
+    {
+      const char *ssid = "FakeWpsPin", *pass = "PinSecretPass2026";
+      onbFakeReset(false, apBssid, staMac, 36);
+      assert(wpsRegistrarInit(&onbFake.reg, apBssid, ssid, (const uint8_t *)pass,
+                              strlen(pass), false, "12345670") == 0);
+      onbEnqueueBeacon(ssid, apBssid, 36, false, true);
+      struct WpsDppConfig cfg = {.wpsPinSet = true, .wpsPin = "12345670"};
+      struct WpsDppOnboardResult out;
+      assert(wpsOnboardRadio(NULL, onbEfuse, ssid, 36, &cfg, &out) == 0);
+      assert(out.hasPassphrase && strcmp(out.passphrase, pass) == 0 && onbFake.sawDeauth);
+      forced_memzero(&out, sizeof(out));
+
+      onbFakeReset(false, apBssid, staMac, 36);
+      assert(wpsRegistrarInit(&onbFake.reg, apBssid, ssid, (const uint8_t *)pass,
+                              strlen(pass), false, "87654325") == 0);
+      onbEnqueueBeacon(ssid, apBssid, 36, false, true);
+      memset(&out, 0xa5, sizeof(out));
+      assert(wpsOnboardRadio(NULL, onbEfuse, ssid, 36, &cfg, &out) < 0);
+      assert(wpsDppBufAllZero(&out, sizeof(out)) && onbFake.sawDeauth && fake.registers[0x522] == 0xff);
+    }
+    // 4. WPS timeout retries & wipes out; DFS channel rejected without --dfs-client.
+    {
+      const char *ssid = "FakeWpsTimeout";
+      onbFakeReset(false, apBssid, staMac, 36);
+      onbFake.dropAfterId = true;
+      onbEnqueueBeacon(ssid, apBssid, 36, true, false);
+      struct WpsDppConfig cfg = {.wpsPbc = true};
+      struct WpsDppOnboardResult out;
+      memset(&out, 0xa5, sizeof(out));
+      assert(wpsOnboardRadio(NULL, onbEfuse, ssid, 36, &cfg, &out) == LIBUSB_ERROR_TIMEOUT);
+      assert(wpsDppBufAllZero(&out, sizeof(out)) && onbFake.sawDeauth && fake.registers[0x522] == 0xff);
+
+      onbFakeReset(false, apBssid, staMac, 52);
+      dfsClientOptIn = false;
+      assert(wpsOnboardRadio(NULL, onbEfuse, ssid, 52, &cfg, &out) == LIBUSB_ERROR_NOT_SUPPORTED);
+      assert(!onbFake.sawAuth && !onbFake.sawAssoc);
+    }
+    // 5. DPP full OTA (Presence Announcement -> Auth Req -> Resp -> Conf -> GAS Req -> Resp) passphrase & raw PSK.
+    for (int mode = 0; mode < 2; mode++) {
+      const char *dppSsid = mode == 0 ? "FakeDppPass" : "FakeDppPsk";
+      const char *dppPass = "DppSecretPass2026";
+      const uint8_t rawPsk[32] = {
+        0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,0x19,0x1a,0x1b,0x1c,0x1d,0x1e,0x1f,
+        0x20,0x21,0x22,0x23,0x24,0x25,0x26,0x27,0x28,0x29,0x2a,0x2b,0x2c,0x2d,0x2e,0x2f
+      };
+      onbFakeReset(true, apBssid, staMac, 36);
+      assert(dppGenerateBootstrap(&onbFake.cfgBoot, apBssid, "115/36") == 0);
+      char sHex[65], vHex[65];
+      wpa_snprintf_hex(sHex, sizeof(sHex), (const u8 *)dppSsid, strlen(dppSsid));
+      if (mode == 0) {
+        wpa_snprintf_hex(vHex, sizeof(vHex), (const u8 *)dppPass, strlen(dppPass));
+        snprintf(onbFake.dppConfParams, sizeof(onbFake.dppConfParams),
+                 "conf=sta-psk ssid=%s pass=%s", sHex, vHex);
+      } else {
+        wpa_snprintf_hex(vHex, sizeof(vHex), rawPsk, 32);
+        snprintf(onbFake.dppConfParams, sizeof(onbFake.dppConfParams),
+                 "conf=sta-psk ssid=%s psk=%s", sHex, vHex);
+      }
+      struct WpsDppOnboardResult out;
+      assert(dppOnboardRadio(NULL, onbEfuse, onbFake.cfgBoot.uri, 36, &out) == 0);
+      assert(out.isDpp && out.channel == 36 && strcmp(out.ssid, dppSsid) == 0);
+      assert(onbFake.sawDppPa && onbFake.sawDppAuthReq &&
+             onbFake.sawDppAuthConf && onbFake.sawDppGasReq && fake.registers[0x522] == 0xff);
+      if (mode == 0) {
+        uint8_t expPmk[32]; assert(wifiPmk(dppSsid, dppPass, expPmk) == 0);
+        assert(out.hasPassphrase && strcmp(out.passphrase, dppPass) == 0 &&
+               memcmp(out.pmk, expPmk, 32) == 0);
+      } else {
+        assert(!out.hasPassphrase && memcmp(out.pmk, rawPsk, 32) == 0);
+      }
+      forced_memzero(&out, sizeof(out));
+    }
+    // 6. DPP DFS-only URI rejected before TX; DPP timeout wipes out.
+    {
+      onbFakeReset(true, apBssid, staMac, 52);
+      assert(dppGenerateBootstrap(&onbFake.cfgBoot, apBssid, "118/52") == 0);
+      struct WpsDppOnboardResult out;
+      memset(&out, 0xa5, sizeof(out));
+      assert(dppOnboardRadio(NULL, onbEfuse, onbFake.cfgBoot.uri, 0, &out) == LIBUSB_ERROR_NOT_SUPPORTED);
+      assert(wpsDppBufAllZero(&out, sizeof(out)) && !onbFake.sawDppPa);
+
+      onbFakeReset(true, apBssid, staMac, 36);
+      onbFake.dppDropAll = true;
+      assert(dppGenerateBootstrap(&onbFake.cfgBoot, apBssid, "115/36") == 0);
+      memset(&out, 0xa5, sizeof(out));
+      assert(dppOnboardRadio(NULL, onbEfuse, onbFake.cfgBoot.uri, 36, &out) == LIBUSB_ERROR_TIMEOUT);
+      assert(wpsDppBufAllZero(&out, sizeof(out)) && fake.registers[0x522] == 0xff);
+    }
+
+    dppAuthFreeClean(onbFake.cfgAuth);
+    dppBootstrapDeinit(&onbFake.cfgBoot);
+    wpsPeerDeinit(&onbFake.reg);
+    memset(&onbFake, 0, sizeof(onbFake));
+    wpsDppStepTimeoutMs = savedStep; wpsDppTotalTimeoutMs = savedTotal;
+    wpsDppScanDwellMs = savedScan; wpsDppTargetDwellMs = savedTarget;
+    dppDwellMs = savedDpp; wpsDppMaxRetries = savedRetries;
+    reset();
+    puts("PASS: fake-USB WPS (PBC+fragM8+hex+PIN+badPIN+timeout+DFS) and DPP (Auth+GAS+PSK+timeout+DFS) onboarding");
   }
   return 0;
 }

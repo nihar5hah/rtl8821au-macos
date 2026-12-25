@@ -11566,6 +11566,10 @@ static size_t apProbeReply(const struct Beacon *ap, const struct ApCsaState *csa
 #include "t2u_mesh.h"
 #undef T2U_MESH_RADIO
 
+#define T2U_WPS_DPP_RADIO
+#include "t2u_wps_dpp.h"
+#undef T2U_WPS_DPP_RADIO
+
 static bool anqpScanCmd;
 static uint8_t anqpScanBssid[6];
 
@@ -11629,6 +11633,27 @@ static int radioTest(libusb_device_handle *usb, const uint8_t efuse[512], const 
   if (monitor) return monitorRadio(usb, efuse, monitor);
   if (injection.direct) return injectRadio(usb, efuse, calibrationChannel);
   if (anqpScanCmd) return anqpScanRadio(usb, efuse, calibrationChannel, anqpScanBssid);
+  if (wpsDppCfg.wpsPbc || wpsDppCfg.wpsPinSet || wpsDppCfg.dppUriSet) {
+    struct WpsDppOnboardResult onb;
+    int onbRc = wpsDppCfg.dppUriSet
+      ? dppOnboardRadio(usb, efuse, wpsDppCfg.dppUri, calibrationChannel, &onb)
+      : wpsOnboardRadio(usb, efuse, ssid, calibrationChannel, &wpsDppCfg, &onb);
+    wpsDppWipeConfig(&wpsDppCfg);
+    if (onbRc < 0) {
+      forced_memzero(&onb, sizeof(onb));
+      return onbRc;
+    }
+    printf("PASS: %s onboarding provisioned SSID=\"%s\" (channel=%u)\n",
+           onb.isDpp ? "DPP" : "WPS", onb.ssid, onb.channel);
+    if (onb.hasPassphrase) {
+      snprintf(secCfg.passphrase, sizeof(secCfg.passphrase), "%s", onb.passphrase);
+      secCfg.hasPassphrase = true;
+    }
+    int rc = radioTest(usb, efuse, onb.ssid, onb.isDpp ? 0 : onb.channel,
+                       associate, onb.pmk, dataMode, monitor);
+    forced_memzero(&onb, sizeof(onb));
+    return rc;
+  }
   puts("radio initialized; all TX queues paused; beginning passive beacon scan");
   struct Beacon seen[128];
   unsigned seenCount = 0, printed = 0, frames = 0, bad = 0, events = 0;
@@ -12186,6 +12211,7 @@ static void printUsage(FILE *stream, const char *program) {
 }
 
 int main(int argc, char **argv) {
+  atexit(wpsDppWipeGlobal);
   setvbuf(stdout, NULL, _IOLBF, 0);
   signal(SIGINT, interruptTest);
   signal(SIGTERM, interruptTest);
@@ -13048,11 +13074,6 @@ int main(int argc, char **argv) {
   int result = 0;
   bool openCapture = monitoring || (monInject && strcmp(monTxConfig.outPath, "none") != 0); // survey writes NDJSON, never a pcap
   bool sidecarOpened = false;
-  if (onboardingMode) {
-    fputs("WPS/DPP: CLI validated; live over-the-air USB onboarding loop is not yet wired\n", stderr);
-    result = LIBUSB_ERROR_NOT_SUPPORTED;
-    goto done;
-  }
   if (sidecarPcapPath[0] && sidecarKeylogPath[0]) {
     struct stat lsPcap, lsKey;
     if (lstat(sidecarPcapPath, &lsPcap) == 0 && lstat(sidecarKeylogPath, &lsKey) == 0 &&
@@ -13131,7 +13152,7 @@ int main(int argc, char **argv) {
         result = afterCancellation(result, interrupted);
         if (attempts < UINT_MAX) attempts++;
         if (result == 0 && successes < UINT_MAX) successes++;
-        if (autoTest && !interrupted && autoFallback(result, poweredDown, monotonicMs())) {
+        if (autoTest && !onboardingMode && !interrupted && autoFallback(result, poweredDown, monotonicMs())) {
           puts("connect: setup failed; trying again with a simpler mode or another access point");
           continue;
         }
