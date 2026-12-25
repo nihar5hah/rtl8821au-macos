@@ -14,6 +14,7 @@ static int observedGetsockopt(int fd, int level, int option, void *value, sockle
 #undef send
 #undef getsockopt
 #include <assert.h>
+#include "crypto/aes_siv.h"
 
 static int largestPollTimeout;
 static int apNativePeer = -1;
@@ -307,7 +308,7 @@ static struct {
   // DPP responder mock
   struct DppBootstrapPeer cfgBoot;
   struct dpp_authentication *cfgAuth;
-  bool dppMode, dppDropAll, sawDppPa, sawDppAuthReq, sawDppAuthConf, sawDppGasReq;
+  bool dppMode, dppDropAll, dppCorruptRAuth, sawDppPa, sawDppAuthReq, sawDppAuthConf, sawDppGasReq;
   char dppConfParams[256];
 } onbFake;
 
@@ -418,14 +419,40 @@ static int onbTransfer(unsigned char endpoint, unsigned char *data, int length,
                                           onbFake.cfgBoot.bi, freq,
                                           af.hdr6, af.attrs, af.attrsLen);
         assert(onbFake.cfgAuth && onbFake.cfgAuth->resp_msg);
-        assert(dpp_set_configurator(onbFake.cfgAuth, onbFake.dppConfParams) == 0);
+        if (onbFake.dppCorruptRAuth) {
+          struct dpp_authentication *a = onbFake.cfgAuth;
+          size_t hlen = a->curve->hash_len;
+          u8 *hdr = wpabuf_mhead_u8(a->resp_msg);
+          size_t mlen = wpabuf_len(a->resp_msg);
+          u16 wlen = 0, w2len = 0;
+          const u8 *wc = dpp_get_attr(hdr + 8, mlen - 8, DPP_ATTR_WRAPPED_DATA, &wlen);
+          assert(wc && wlen > 16 && wlen <= 512);
+          const u8 *ad[2] = {hdr + 2, hdr + 8};
+          size_t adl[2] = {6, (size_t)((wc - 4) - (hdr + 8))};
+          u8 clear[512], clear2[128];
+          size_t clen = wlen - 16;
+          assert(aes_siv_decrypt(a->k2, hlen, wc, wlen, 2, ad, adl, clear) == 0);
+          const u8 *w2c = dpp_get_attr(clear, clen, DPP_ATTR_WRAPPED_DATA, &w2len);
+          assert(w2c && w2len > 16 && w2len <= sizeof(clear2));
+          size_t c2len = w2len - 16;
+          assert(aes_siv_decrypt(a->ke, hlen, w2c, w2len, 0, NULL, NULL, clear2) == 0);
+          assert(c2len >= 4 + hlen);
+          clear2[4] ^= 1; // Corrupt R-auth tag while keeping outer/inner AES-SIV valid.
+          assert(aes_siv_encrypt(a->ke, hlen, clear2, c2len, 0, NULL, NULL,
+                                 clear + (size_t)(w2c - clear)) == 0);
+          assert(aes_siv_encrypt(a->k2, hlen, clear, clen, 2, ad, adl,
+                                 hdr + (size_t)(wc - hdr)) == 0);
+        } else {
+          assert(dpp_set_configurator(onbFake.cfgAuth, onbFake.dppConfParams) == 0);
+        }
         onbEnqueueAction(onbFake.bssid, wpabuf_head_u8(onbFake.cfgAuth->resp_msg),
                          wpabuf_len(onbFake.cfgAuth->resp_msg));
         return 0;
       }
       if (af.frameType == DPP_FRAME_AUTH_CONF) {
         onbFake.sawDppAuthConf = true;
-        assert(onbFake.cfgAuth && dpp_auth_conf_rx(onbFake.cfgAuth, af.hdr6, af.attrs, af.attrsLen) == 0);
+        if (!onbFake.dppCorruptRAuth)
+          assert(onbFake.cfgAuth && dpp_auth_conf_rx(onbFake.cfgAuth, af.hdr6, af.attrs, af.attrsLen) == 0);
         return 0;
       }
     }
@@ -2717,6 +2744,33 @@ int main(int argc, char **argv) {
       assert(wpsOnboardRadio(NULL, onbEfuse, ssid, 52, &cfg, &out) == LIBUSB_ERROR_NOT_SUPPORTED);
       assert(!onbFake.sawAuth && !onbFake.sawAssoc);
     }
+    // 4b. WPS rejects unsupported credential auth/encr (WPA1+TKIP, WPA2+TKIP) before handoff.
+    for (int mode = 0; mode < 2; mode++) {
+      const char *ssid = mode == 0 ? "FakeWpsWpa1" : "FakeWpsTkip";
+      const char *pass = "LegacyPass2026";
+      onbFakeReset(false, apBssid, staMac, 36);
+      assert(wpsRegistrarInit(&onbFake.reg, apBssid, ssid, (const uint8_t *)pass,
+                              strlen(pass), true, NULL) == 0);
+      if (mode == 0) {
+        onbFake.reg.ctx.ap_auth_type = WPS_AUTH_WPAPSK;
+        onbFake.reg.ctx.ap_encr_type = WPS_ENCR_TKIP;
+        onbFake.reg.ctx.auth_types = WPS_AUTH_WPAPSK;
+        onbFake.reg.ctx.encr_types = WPS_ENCR_TKIP;
+        onbFake.reg.ctx.encr_types_wpa = WPS_ENCR_TKIP;
+      } else {
+        onbFake.reg.ctx.ap_auth_type = WPS_AUTH_WPA2PSK;
+        onbFake.reg.ctx.ap_encr_type = WPS_ENCR_TKIP;
+        onbFake.reg.ctx.encr_types = WPS_ENCR_TKIP;
+        onbFake.reg.ctx.encr_types_rsn = WPS_ENCR_TKIP;
+      }
+      onbEnqueueBeacon(ssid, apBssid, 36, true, false);
+      struct WpsDppConfig cfg = {.wpsPbc = true};
+      struct WpsDppOnboardResult out;
+      memset(&out, 0xa5, sizeof(out));
+      assert(wpsOnboardRadio(NULL, onbEfuse, ssid, 36, &cfg, &out) == LIBUSB_ERROR_ACCESS);
+      assert(onbFake.sawWscDone && wpsDppBufAllZero(&out, sizeof(out)) &&
+             onbFake.sawDeauth && fake.registers[0x522] == 0xff);
+    }
     // 5. DPP full OTA (Presence Announcement -> Auth Req -> Resp -> Conf -> GAS Req -> Resp) passphrase & raw PSK.
     for (int mode = 0; mode < 2; mode++) {
       const char *dppSsid = mode == 0 ? "FakeDppPass" : "FakeDppPsk";
@@ -2766,6 +2820,16 @@ int main(int argc, char **argv) {
       assert(dppGenerateBootstrap(&onbFake.cfgBoot, apBssid, "115/36") == 0);
       memset(&out, 0xa5, sizeof(out));
       assert(dppOnboardRadio(NULL, onbEfuse, onbFake.cfgBoot.uri, 36, &out) == LIBUSB_ERROR_TIMEOUT);
+      assert(wpsDppBufAllZero(&out, sizeof(out)) && fake.registers[0x522] == 0xff);
+
+      // Auth failure (bad R-auth -> remove_on_tx_status / DPP_STATUS_AUTH_FAILURE)
+      // sends Confirm but MUST NOT send GAS Config Req.
+      onbFakeReset(true, apBssid, staMac, 36);
+      onbFake.dppCorruptRAuth = true;
+      assert(dppGenerateBootstrap(&onbFake.cfgBoot, apBssid, "115/36") == 0);
+      memset(&out, 0xa5, sizeof(out));
+      assert(dppOnboardRadio(NULL, onbEfuse, onbFake.cfgBoot.uri, 36, &out) == LIBUSB_ERROR_ACCESS);
+      assert(onbFake.sawDppAuthReq && onbFake.sawDppAuthConf && !onbFake.sawDppGasReq);
       assert(wpsDppBufAllZero(&out, sizeof(out)) && fake.registers[0x522] == 0xff);
     }
 

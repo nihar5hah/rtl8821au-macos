@@ -731,6 +731,12 @@ class CommandArgs(unittest.TestCase):
                 ["ap-local", "unused", "WpsAp", "36", "--owe", "--wps-registrar"],
                 ["ap-local", "unused", "WpsAp", "36", "--wpa3", "--wps-registrar"],
                 ["ap-local", "unused", "WpsAp", "36", "--wpa1", "--wps-registrar"],
+                ["ap-local", "unused", "WpsAp", "36", "--wep", "--wps-registrar"],
+                ["ap-local", "unused", "WpsAp", "36", "--wpa2-wpa3", "--wps-registrar"],
+                ["ap-local", "unused", "WpsAp", "36", "--ft", "--wps-registrar"],
+                ["ap-local", "unused", "WpsAp", "36", "--pmf", "required", "--wps-registrar"],
+                ["ap-local", "unused", "WpsAp", "36", "--extra-ssid", "Guest", "--wps-registrar"],
+                ["ap-local", "unused", "OweAp", "36", "--owe", "--owe-transition", "OpenName"],
                 ["ap-share-test", "unused", "WpsAp", "36", "3", "--wps-registrar"],
                 ["p2p-go", "unused", "WpsGo", "36", "--wps-registrar"],
                 ["wpa-test", "unused", "WpsSta", "36", "--wps-registrar"],
@@ -942,10 +948,21 @@ class CommandArgs(unittest.TestCase):
                 ["mesh", "unused", "MyMesh", "6", "--wep"],
                 ["p2p-go", "unused", "OldGo", "6", "--wep"],
                 ["wpa-test", "unused", "Corp", "36", "--eap", "fast"],
+                ["wpa-test", "unused", "Corp", "36", "--eap", "fast", "--identity", "alice"],
                 ["wpa-test", "unused", "Corp", "36", "--eap", "teap"],
                 ["wpa-test", "unused", "Corp", "36", "--eap", "peap", "--identity", "alice", "--pac-file", "/tmp/x.pac"],
+                ["wpa-test", "unused", "Corp", "36", "--eap", "teap", "--identity", "alice", "--pac-file", "/tmp/x.pac"],
                 ["wpa-test", "unused", "Corp", "36", "--eap", "fast", "--identity", "alice", "--pac-file"],
                 ["wpa-test", "unused", "Corp", "36", "--eap", "fast", "--identity", "alice", "--pac-file", ""],
+                ["wpa-test", "unused", "Corp", "36", "--eap", "fast", "--identity", "alice", "--pac-file", "-"],
+                ["wpa-test", "unused", "Corp", "36", "--eap", "fast", "--identity", "alice", "--pac-file", "blob://foo"],
+                ["wpa-test", "unused", "Corp", "36", "--eap", "fast", "--identity", "alice", "--pac-file", "/tmp/a.pac", "--pac-file", "/tmp/b.pac"],
+                ["wpa-test", "unused", "OldNet", "6", "--wep", "--tdls-peer", "02:11:22:33:44:55"],
+                ["wpa-test", "unused", "OldNet", "6", "--wpa1", "--tdls-peer", "02:11:22:33:44:55"],
+                ["wpa-test", "unused", "OldNet", "6", "--wep", "--roam-rssi", "-70"],
+                ["wpa-test", "unused", "OldNet", "6", "--wpa1", "--roam-rssi", "-70"],
+                ["wpa-test", "unused", "OldNet", "6", "--wep", "--wds"],
+                ["wpa-test", "unused", "OldNet", "6", "--wep", "--keylog", "/tmp/wep.keylog"],
             ):
                 res = subprocess.run([root / "build" / binary, *args],
                     stdin=subprocess.DEVNULL, capture_output=True, timeout=3)
@@ -980,12 +997,11 @@ class CommandArgs(unittest.TestCase):
 
             # Expanded 802.1X CLI options stop cleanly at the hidden password prompt (exit 1).
             for args in (
-                ["wpa-test", "unused", "Corp", "36", "--eap", "fast", "--identity", "alice"],
                 ["wpa-test", "unused", "Corp", "36", "--eap", "fast", "--identity", "alice",
                  "--pac-file", "/tmp/test.pac", "--phase2", "auth=MSCHAPV2"],
                 ["wpa-test", "unused", "Corp", "36", "--eap", "teap", "--identity", "alice"],
                 ["wpa-test", "unused", "Corp", "36", "--eap", "teap", "--identity", "alice",
-                 "--pac-file", "/tmp/test.pac", "--phase2", "auth=MSCHAPV2"],
+                 "--phase2", "auth=MSCHAPV2"],
             ):
                 res = subprocess.run([root / "build" / binary, *args],
                     stdin=subprocess.DEVNULL, capture_output=True, start_new_session=True, timeout=3)
@@ -1002,6 +1018,30 @@ class CommandArgs(unittest.TestCase):
             dpp_uri = next((ln.strip() for ln in boot.stdout.splitlines() if ln.strip().startswith("DPP:")), "")
             self.assertTrue(dpp_uri.startswith("DPP:") and dpp_uri.endswith(";;"), (binary, boot.stdout))
 
+            # Symlink --pac-file is refused before libusb open.
+            with tempfile.TemporaryDirectory() as td:
+                target = Path(td) / "real.pac"
+                target.write_text("existing")
+                link = Path(td) / "link.pac"
+                link.symlink_to(target)
+                rfd, wfd = os.pipe()
+                try:
+                    os.write(wfd, b"secret123\n")
+                    os.close(wfd)
+                    wfd = -1
+                    res = subprocess.run(
+                        [root / "build" / binary, "--passphrase-fd", str(rfd),
+                         "wpa-test", "unused", "Corp", "36", "--eap", "fast",
+                         "--identity", "alice", "--pac-file", str(link)],
+                        stdin=subprocess.DEVNULL, pass_fds=(rfd,), capture_output=True, timeout=3)
+                    self.assertEqual(res.returncode, 1, (binary, res.stderr))
+                    self.assertIn(b"--pac-file", res.stderr)
+                    self.assertNotIn(b"interface_claimed", res.stdout)
+                finally:
+                    if wfd >= 0:
+                        os.close(wfd)
+                    os.close(rfd)
+
             # Conflict & invalid onboarding flags return exit 2.
             for args in (
                 ["wpa-test", "unused", "Net", "36", "--wps-pbc", "--wps-pbc"],
@@ -1010,9 +1050,25 @@ class CommandArgs(unittest.TestCase):
                 ["wpa-test", "unused", "Net", "36", "--wps-pbc", "--wpa3"],
                 ["wpa-test", "unused", "Net", "36", "--wps-pbc", "--ft"],
                 ["wpa-test", "unused", "Net", "36", "--wps-pbc", "--wpa1"],
+                ["wpa-test", "unused", "Net", "36", "--wps-pbc", "--pmf", "required"],
+                ["wpa-test", "unused", "Net", "36", "--wps-pbc", "--hw-crypto"],
+                ["wpa-test", "unused", "Net", "36", "--wps-pbc", "--bssid", "02:11:22:33:44:55"],
+                ["wpa-test", "unused", "Net", "36", "--wps-pbc", "--passphrase-fd", "3"],
+                ["wpa-test", "unused", "Net", "36", "--wps-pin-fd", "3", "--pmf", "required"],
+                ["wpa-test", "unused", "Net", "36", "--wps-pin-fd", "3", "--hw-crypto"],
+                ["wpa-test", "unused", "Net", "36", "--wps-pin-fd", "3", "--bssid", "02:11:22:33:44:55"],
+                ["wpa-test", "unused", "Net", "36", "--wps-pin-fd", "3", "--passphrase-fd", "4"],
+                ["wpa-test", "unused", "Net", "36", "--wps-pin-fd", "3", "--passphrase-fd", "3"],
+                ["ap-local", "unused", "WpsAp", "36", "--wps-registrar", "--wps-pin-fd", "3", "--passphrase-fd", "3"],
                 ["ap-test", "unused", "Net", "36", "--wps-pbc"],
                 ["ap-test", "unused", "Net", "36", "--dpp-uri", dpp_uri],
                 ["wpa-test", "unused", "Net", "36", "--dpp-uri", dpp_uri, "--dpp-uri", dpp_uri],
+                ["wpa-test", "unused", "Net", "36", "--dpp-uri", dpp_uri, "--wpa3"],
+                ["wpa-test", "unused", "Net", "36", "--dpp-uri", dpp_uri, "--ft"],
+                ["wpa-test", "unused", "Net", "36", "--dpp-uri", dpp_uri, "--pmf", "off"],
+                ["wpa-test", "unused", "Net", "36", "--dpp-uri", dpp_uri, "--hw-crypto"],
+                ["wpa-test", "unused", "Net", "36", "--dpp-uri", dpp_uri, "--bssid", "02:11:22:33:44:55"],
+                ["wpa-test", "unused", "Net", "36", "--dpp-uri", dpp_uri, "--passphrase-fd", "3"],
                 ["wpa-test", "unused", "Net", "36", "--wps-pbc", "--dpp-uri", dpp_uri],
                 ["dpp-bootstrap", "36", "--wps-pbc"],
             ):

@@ -887,6 +887,37 @@ static void eapolPortCb(void *ctx, int authorized) {
   }
 }
 
+// Create or open a regular EAP-FAST PAC file with mode 0600, refusing symlinks,
+// non-regular files (FIFOs/devices/dirs), "-", and "blob://" without truncating.
+static int validateAndPreparePacFile(const char *path) {
+  if (!path || !path[0] || !strcmp(path, "-") || !strncmp(path, "blob://", 7)) {
+    errno = EINVAL;
+    return -1;
+  }
+  int fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
+  if (fd < 0) return -1;
+  struct stat st;
+  if (fstat(fd, &st)) {
+    int savedErrno = errno;
+    close(fd);
+    errno = savedErrno;
+    return -1;
+  }
+  if (!S_ISREG(st.st_mode)) {
+    close(fd);
+    errno = EINVAL;
+    return -1;
+  }
+  if (fchmod(fd, 0600)) {
+    int savedErrno = errno;
+    close(fd);
+    errno = savedErrno;
+    return -1;
+  }
+  close(fd);
+  return 0;
+}
+
 static int startEapolSupplicant(struct WpaSession *w) {
   if (!w || !w->sm || secCfg.eapMode == EAP_MODE_NONE) return 0;
   ensureEapProvidersRegistered();
@@ -926,16 +957,14 @@ static int startEapolSupplicant(struct WpaSession *w) {
     w->eapPeerCfg.password_len = strlen(secCfg.eapPassword);
     w->eapPeerCfg.phase2 = (char *)(secCfg.eapPhase2[0] ? secCfg.eapPhase2 : "auth=MSCHAPV2");
     if (secCfg.eapMode == EAP_MODE_FAST) {
-      if (!secCfg.eapPacFile[0]) {
-        fputs("EAP-FAST requires --pac-file PATH\n", stderr);
+      if (validateAndPreparePacFile(secCfg.eapPacFile) != 0) {
+        fprintf(stderr, "EAP-FAST requires a regular --pac-file PATH: %s\n", strerror(errno));
         eapol_sm_deinit(w->eapol);
         w->eapol = NULL;
         return -1;
       }
       w->eapPeerCfg.pac_file = secCfg.eapPacFile;
-      w->eapPeerCfg.phase1 = "fast_provisioning=1";
-    } else if (secCfg.eapMode == EAP_MODE_TEAP && secCfg.eapPacFile[0]) {
-      w->eapPeerCfg.pac_file = secCfg.eapPacFile;
+      w->eapPeerCfg.phase1 = "fast_provisioning=2";
     }
   } else {
     w->eapPeerCfg.cert.client_cert = secCfg.eapClientCert[0] ? secCfg.eapClientCert : NULL;
@@ -1165,6 +1194,8 @@ static int securitySelftest(void) {
     struct WpaSession xW = {0};
     bool ok = false;
     if (supportedTarget(&eapAp) && !startWpa(&xW, &eapAp, own, NULL, 1000) && xW.eapol &&
+        (mode != EAP_MODE_FAST ||
+         (xW.eapPeerCfg.phase1 && !strcmp(xW.eapPeerCfg.phase1, "fast_provisioning=2"))) &&
         eap_peer_get_eap_method(EAP_VENDOR_IETF, eapType) != NULL) {
       const uint8_t reqId[] = {2, 0, 0, 5, 1, 7, 0, 5, 1};
       eapol_sm_rx_eapol(xW.eapol, bssid, reqId, sizeof(reqId), FRAME_NOT_ENCRYPTED);
@@ -1195,6 +1226,39 @@ static int securitySelftest(void) {
       eloop_destroy();
       secCfg = savedCfg;
       return 1;
+    }
+  }
+  {
+    char dirTmpl[] = "/tmp/t2u-pac-test-XXXXXX";
+    if (!mkdtemp(dirTmpl)) { eloop_destroy(); secCfg = savedCfg; return 1; }
+    char regPath[PATH_MAX], linkPath[PATH_MAX], dangPath[PATH_MAX], fifoPath[PATH_MAX];
+    snprintf(regPath, sizeof(regPath), "%s/pac", dirTmpl);
+    snprintf(linkPath, sizeof(linkPath), "%s/link", dirTmpl);
+    snprintf(dangPath, sizeof(dangPath), "%s/dang", dirTmpl);
+    snprintf(fifoPath, sizeof(fifoPath), "%s/fifo", dirTmpl);
+    bool pacOk = false;
+    if (validateAndPreparePacFile("") != 0 &&
+        validateAndPreparePacFile("-") != 0 &&
+        validateAndPreparePacFile("blob://x") != 0 &&
+        validateAndPreparePacFile(dirTmpl) != 0 &&
+        validateAndPreparePacFile(regPath) == 0) {
+      struct stat st;
+      if (chmod(regPath, 0644) == 0 &&
+          symlink(regPath, linkPath) == 0 &&
+          symlink("/tmp/t2u-nonexistent-pac-target", dangPath) == 0 &&
+          mkfifo(fifoPath, 0600) == 0 &&
+          validateAndPreparePacFile(linkPath) != 0 && errno == ELOOP &&
+          validateAndPreparePacFile(dangPath) != 0 && errno == ELOOP &&
+          validateAndPreparePacFile(fifoPath) != 0 &&
+          validateAndPreparePacFile(regPath) == 0 &&
+          stat(regPath, &st) == 0 && (st.st_mode & 0777) == 0600) {
+        pacOk = true;
+      }
+    }
+    unlink(fifoPath); unlink(dangPath); unlink(linkPath); unlink(regPath); rmdir(dirTmpl);
+    if (!pacOk) {
+      fputs("securitySelftest: PAC file validation failed\n", stderr);
+      eloop_destroy(); secCfg = savedCfg; return 1;
     }
   }
 
