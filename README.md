@@ -43,14 +43,19 @@ flowchart LR
 | Internet-Sharing Hotspot (`ap-share-test`, `vmnet` IPv4+IPv6 NAT) | **Broker & host forwarding verified** | Broker NAT/DNS and sysctl restoration verified; end-to-end phone internet through radio pending. |
 | Concurrent same-channel Repeater (`repeater`, dual-port MAC `0x610`/`0x700`, NAT + proxy-ARP + DHCP or L2 `--wds`) | **Offline verified** | Dual-port MAC register sequence verified against upstream `rtw88`; NAT/ARP/DHCP/WDS verified offline; live RF verification pending. |
 | Ad-Hoc IBSS (`ibss`), IEEE 802.11s Mesh (`mesh`, MPM + self-initiated HWMP PREQ/PREP/PERR + 4-addr QoS data), & Wi-Fi Direct (`p2p-scan`, `p2p-go`) | **Live `ibss`/`p2p-scan` verified; `mesh`/`p2p-go` offline verified** | Mesh enforces non-DFS channels and handles peering, self-initiated PREQ discovery with pending-TX queue, local ARP/ICMP, and multi-hop relay. |
-| Companion Python tools: `t2u-pcap-analyze.py`, `t2u-pcap-merge.py`, `t2u-remote-pcap.py` (Wireshark/Kismet TCP), `t2u-pcapng-dsb.py`, `t2u-gps-wardrive.py`, `t2u-dashboard.py` (`127.0.0.1` SSE UI), `t2u-conformance-audit.py` | **Offline verified** | Verified with unit suites (`make check`) and `/usr/sbin/tcpdump`; `t2u-pcap-analyze.py` also verified bit-for-bit on a 20,851-frame live 80 MHz capture. |
+| Companion Python tools: `t2u-pcap-analyze.py` (+ `--devices-json`), `t2u-pcap-merge.py`, `t2u-remote-pcap.py` (Wireshark/Kismet TCP), `t2u-pcapng-dsb.py`, `t2u-gps-wardrive.py`, `t2u-dashboard.py` (`127.0.0.1` SSE UI), `t2u-conformance-audit.py` | **Offline verified** | Verified with unit suites (`make check`) and `/usr/sbin/tcpdump`; `t2u-pcap-analyze.py` also verified bit-for-bit on a 20,851-frame live 80 MHz capture. |
+| Frame-level lab TX tooling: `deauth`/`teardown`, `nav-test`, `beacon-gen`, `auth-stress`, `btm-steer`, `eapol-logoff`, `inject`/`inject-test` `--set-ta/--set-ra/--set-bssid/--set-addr4/--set-seq/--set-frag/--set-duration` (+ `--set-seq-fixed`), `karma` probe responder, `lookalike-ap` + `ap-local --clone-pcap/--clone-hex/--clone-ssid/--clone-bssid/--clone-security/--clone-channel/--ap-bssid` | **Offline verified** | Pure frame-builder/parser selftests (`labSelftest`, `responderSelftest`, `karmaSelftest`), CLI arg tests and fake-USB-free validation; live over-the-air TX/RX and peer behaviour pending. Default channels stay non-DFS unless `--force-dfs-tx` is set. |
+| Section 8 lab override switches: `--force-dfs-tx` (TX on DFS `52–144`, ch % 4 == 0, conservative DFS power caps), `--tx-power-override DBM` (0..63 dBm fixed TXAGC index, conflicts with `--tx-power-cap`), `--inject-any-addr` (skips inject-test SSID/BSSID scan filters and own-MAC/address restrictions) | **Offline verified** | `labOverrideSelftest` + CLI tests prove defaults stay non-DFS/EFUSE-capped/address-filtered and each opt-in changes only the intended gates; live hardware behaviour pending. |
+| Python lab tools: `t2u-eapol-tool.py` (EAPOL M1–M4/PMKID extraction → hashcat 22000 + offline PMK/PTK/MIC verify), `t2u-wps-toolkit.py` (WSC parse/build M1–M8, PIN checksum, Pixie Dust checks), `t2u-krack-test.py` (key-reinstall state-model + replay emitter), `t2u-sae-audit.py`, `t2u-pmf-probe.py`, `t2u-frag-audit.py`, `t2u-fuzzer.py`, `t2u-netsim.py` (HTTP/HTTPS/DNS/DHCP/lease logs), `t2u-lab.py` (unified console + REPL) | **Offline verified** | Unit suites in `make check`; active/inject modes tested with fake injectors; live RF tests pending. |
 | Native macOS menu bar app (`T2U Wi-Fi.app`), USB hotplug LaunchAgent, Keychain, `0600` SavedProfiles, sleep/wake auto-resume, captive portal detection, live dashboard & PHY controls | **Base app verified live; Wave-3 UI/lifecycle offline verified** | Zero-warning Swift 6.3 build + `test-swift-parse.py`; live macOS sleep/wake cycle test pending. |
 
 ### Honest Hardware & macOS Limits
 - **Not in Apple's native Wi-Fi menu:** macOS `NetworkingDriverKit` is Ethernet-only, and Apple provides no public Wi-Fi driver API. Use `T2U Wi-Fi.app` in the menu bar or the `t2u` CLI.
 - **1T1R 802.11ac silicon ceiling:** single spatial stream only (up to 433 Mbps VHT80 PHY on 5 GHz; USB 2.0 High-Speed). Supports TX LDPC (gated on AP RX-LDPC) and 1SS RX STBC, but **not** RX LDPC (`rx_ldpc=false`), TX STBC, 2×2+ streams, 160 MHz, Wi-Fi 6/6E/7 (HE/EHT), FTM/802.11mc RTT, CSI, or wideband SDR spectrum analysis.
-- **No DFS master radar detection or WoWLAN:** DFS channels (`52–64`, `100–144`) have no radar pulse detector (CAC), so AP/IBSS/Mesh/Repeater/inject TX is restricted to non-DFS channels (`1–13`, `36–48`, `149–165`) within calibrated EFUSE/regional TX power caps. Opt-in `--dfs-client` listens for an AP beacon before transmitting and honors CSA. Userspace USB drivers cannot participate in macOS Wake-on-WLAN.
-- **Legitimate standards only:** no DFS regulatory bypass, no TX power overdrive past calibrated caps, and no offensive attack/impersonation tools.
+- **Remaining PHY items are unsupported on RTL8821A:** 5/10 MHz narrow channels, VHT beamformee/NDP feedback, and Realtek manufacturing/RF test modes are not exposed by the 88xxA PHY or mainline rtw88 ops/firmware. See [PHY-REMAINING-REPORT.md](PHY-REMAINING-REPORT.md) for rtw88 file:line evidence; no fake capability bits or register guesses were added.
+- **No DFS master radar detection or WoWLAN:** DFS channels (`52–64`, `100–144`) have no radar pulse detector (CAC). By default AP/IBSS/Mesh/Repeater/inject/STA TX stays on non-DFS channels (`1–13`, `36–48`, `149–165`) within calibrated EFUSE/regional TX power caps. Opt-in `--dfs-client` listens for an AP beacon before transmitting and honors CSA. The explicit lab switch `--force-dfs-tx` allows DFS TX without CAC/radar detection; `--tx-power-override DBM` bypasses EFUSE/regional/`--tx-power-cap` caps; `--inject-any-addr` relaxes injection address filters. These overrides are off by default. Userspace USB drivers cannot participate in macOS Wake-on-WLAN.
+- **AP security scope:** AP supports WPA2-PSK, WPA3-SAE, WPA2/WPA3 transition, OWE/OWE-transition, PMF, FT, WPS Registrar and 802.11u ANQP; WPA3-Enterprise AP (802.1X EAP authenticator) is not implemented (the station 802.1X client supports PEAP/TTLS/TLS/PWD/FAST/TEAP).
+- **Lab tooling notice:** frame-level tooling (`deauth`, `karma`, `lookalike-ap`, fuzzers, handshake/WPS/SAE/PMF tools) and the Section 8 overrides are intended for networks and hardware you own or are explicitly authorized to test. Default operation remains non-DFS within calibrated/regional caps and address filters.
 
 ---
 
@@ -152,6 +157,30 @@ FW=references/rtw88/firmware/rtw8821a_fw.bin
 ./build/t2u mesh $FW T2U-Mesh 36 0 --mesh-ip 192.168.80.1
 ./build/t2u p2p-scan $FW 6
 ./build/t2u p2p-go $FW MacGO 6
+
+# Frame-level lab tooling (own-network / authorized lab use; defaults stay non-DFS)
+./build/t2u deauth $FW 6 AA:BB:CC:DD:EE:FF 02:11:22:33:44:55 7 5 100 --disassoc
+./build/t2u nav-test $FW 6 1000 5 50 --type rts
+./build/t2u beacon-gen $FW LabNet 6 100 50 --privacy --rsn
+./build/t2u auth-stress $FW 02:11:22:33:44:55 6 50 20 --rotate-mac
+./build/t2u btm-steer $FW 6 02:11:22:33:44:55 AA:BB:CC:DD:EE:FF 5 100 --candidate 02:de:ad:be:ef:01,36
+./build/t2u eapol-logoff $FW 6 AA:BB:CC:DD:EE:FF 02:11:22:33:44:55 1
+./build/t2u karma $FW 6 30 --ssid LabNet --json
+./build/t2u lookalike-ap $FW target-beacon.pcap 6
+./build/t2u inject $FW 6 frame.bin 4 1 0 20 --set-ta 02:aa:bb:cc:dd:ee --set-seq 100
+./build/t2u --force-dfs-tx --tx-power-override 20 inject $FW 52 frame.bin 4 1
+
+# Lab analysis / simulation tools (stdlib Python 3)
+python3 scripts/t2u-eapol-tool.py extract capture.pcap --out hs.22000
+python3 scripts/t2u-eapol-tool.py verify capture.pcap --essid LabNet --passphrase-fd 3
+python3 scripts/t2u-wps-toolkit.py parse capture.pcap
+python3 scripts/t2u-sae-audit.py capture.pcap --json
+python3 scripts/t2u-pmf-probe.py capture.pcap
+python3 scripts/t2u-frag-audit.py analyze capture.pcap
+python3 scripts/t2u-fuzzer.py --out corpus --dry-run
+python3 scripts/t2u-netsim.py http --port 8080 --captive-portal
+python3 scripts/t2u-lab.py help
+python3 scripts/t2u-lab.py --dry-run deauth IFACE 6 BSSID TARGET
 
 # Companion offline & live tools (stdlib Python 3)
 python3 scripts/t2u-pcap-analyze.py capture.pcap
