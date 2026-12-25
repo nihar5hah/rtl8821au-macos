@@ -1162,7 +1162,7 @@ static void testApMaxFeatures(void) {
   WPA_PUT_LE16(saeCommitFrame + 24, 3); WPA_PUT_LE16(saeCommitFrame + 26, 1); WPA_PUT_LE16(saeCommitFrame + 28, 0);
   memcpy(saeCommitFrame + 30, wpabuf_head(cBuf), wpabuf_len(cBuf));
   uint8_t apReply[512];
-  size_t apReplyLen = apHandleSaeAuth(&saeSess, saeCommitFrame, 30 + wpabuf_len(cBuf), apReply);
+  size_t apReplyLen = apHandleSaeAuth(&saeSess, saeCommitFrame, 30 + wpabuf_len(cBuf), 0, apReply);
   assert(apReplyLen > 40 + 30);
   assert(WPA_GET_LE16(apReply + 40 + 24) == 3 && WPA_GET_LE16(apReply + 40 + 26) == 1 && WPA_GET_LE16(apReply + 40 + 28) == 0);
   int allowed[2] = {19, 0}; const u8 *tok = NULL; size_t tokLen = 0;
@@ -1174,7 +1174,7 @@ static void testApMaxFeatures(void) {
   memcpy(saeConfirmFrame + 4, bssid, 6); memcpy(saeConfirmFrame + 10, peer, 6); memcpy(saeConfirmFrame + 16, bssid, 6);
   WPA_PUT_LE16(saeConfirmFrame + 24, 3); WPA_PUT_LE16(saeConfirmFrame + 26, 2); WPA_PUT_LE16(saeConfirmFrame + 28, 0);
   memcpy(saeConfirmFrame + 30, wpabuf_head(confBuf), wpabuf_len(confBuf));
-  size_t apConfLen = apHandleSaeAuth(&saeSess, saeConfirmFrame, 30 + wpabuf_len(confBuf), apReply);
+  size_t apConfLen = apHandleSaeAuth(&saeSess, saeConfirmFrame, 30 + wpabuf_len(confBuf), 0, apReply);
   assert(apConfLen > 40 + 30);
   assert(WPA_GET_LE16(apReply + 40 + 26) == 2 && WPA_GET_LE16(apReply + 40 + 28) == 0);
   assert(!sae_check_confirm(&peerSae, apReply + 40 + 30, apConfLen - 40 - 30, NULL));
@@ -1483,7 +1483,57 @@ static void testApAdvancedFeatures(void) {
       if (c2.state == WPA_COMPLETED && s2->authorized && s2->pairwise == 2) break;
     }
     assert(c2.state == WPA_COMPLETED && s2->authorized && s2->pairwise == 2);
+    // Group/broadcast traffic for bssIndex=1 uses extraBssid, extraGtk, extraGroupIndex, extraGroupTxPn.
+    {
+      const uint8_t bcast[6] = {0xff,0xff,0xff,0xff,0xff,0xff};
+      const uint8_t gmsg[] = {0xaa,0xaa,3,0,0,0,8,0,1,2,3,4};
+      uint8_t gbuf[4096], gdec[4096];
+      uint64_t p0Before = ms.groupTxPn, p1Before = ms.extraGroupTxPn;
+      assert(s1->authorized == false);
+      assert(!apEncryptEx(&ms, bssid, bcast, gmsg, sizeof(gmsg), gbuf, false, false, 0));
+      assert(ms.groupTxPn == p0Before);
+      size_t g1Len = apEncryptEx(&ms, ms.extraBssid, bcast, gmsg, sizeof(gmsg), gbuf, false, false, 1);
+      assert(g1Len && ms.groupTxPn == p0Before && ms.extraGroupTxPn == p1Before + 1);
+      assert(!memcmp(gbuf + 40 + 10, ms.extraBssid, 6));
+      assert((gbuf[40 + 27] >> 6) == ms.extraGroupIndex);
+      assert(ccmpDecrypt(&c2, gbuf + 40, g1Len - 40 + 4, gdec) == sizeof(gmsg));
+      assert(!memcmp(gdec, gmsg, sizeof(gmsg)));
+      // Authorized PMF STA must not be reset by unauthenticated Open Auth Req.
+      s2->pmfActive = true;
+      assert(apOpenAuthBlocked(s2));
+      s2->pmfActive = false;
+      assert(!apOpenAuthBlocked(s2));
+    }
     stopWpa(&c1); stopWpa(&c2); stopApSession(&ms);
+    // Combining --extra-ssid with --owe-transition or --hw-crypto is refused.
+    snprintf(apCfg.oweTransitionSsid, sizeof(apCfg.oweTransitionSsid), "%s", "HiddenOweNet");
+    assert(startApSession(&ms, &mainAp, pmk) == LIBUSB_ERROR_INVALID_PARAM);
+    apCfg.oweTransitionSsid[0] = 0;
+    hwCryptoCfg.enabled = true;
+    assert(startApSession(&ms, &mainAp, pmk) == LIBUSB_ERROR_INVALID_PARAM);
+    hwCryptoCfg.enabled = false;
+    // SAE Auth with bssIndex=1 uses extraBssid.
+    apCfg.wpa3Mode = true;
+    secCfg.hasPassphrase = true;
+    snprintf(secCfg.passphrase, sizeof(secCfg.passphrase), "%s", "sae-extra-passphrase");
+    assert(!startApSession(&ms, &mainAp, pmk));
+    struct sae_data extraPeer = {0};
+    assert(!sae_set_group(&extraPeer, 19));
+    assert(!sae_prepare_commit(peer2, ms.extraBssid, (const u8 *)"sae-extra-passphrase", 20, &extraPeer));
+    struct wpabuf *ec = wpabuf_alloc(256); assert(ec);
+    assert(!sae_write_commit(&extraPeer, ec, NULL, NULL, 0));
+    uint8_t ecFrame[320] = {0xb0, 0}, ecReply[512];
+    memcpy(ecFrame + 4, ms.extraBssid, 6); memcpy(ecFrame + 10, peer2, 6); memcpy(ecFrame + 16, ms.extraBssid, 6);
+    WPA_PUT_LE16(ecFrame + 24, 3); WPA_PUT_LE16(ecFrame + 26, 1); WPA_PUT_LE16(ecFrame + 28, 0);
+    memcpy(ecFrame + 30, wpabuf_head(ec), wpabuf_len(ec));
+    size_t ecLen = apHandleSaeAuth(&ms, ecFrame, 30 + wpabuf_len(ec), 1, ecReply);
+    assert(ecLen > 40 + 30 && !memcmp(ecReply + 40 + 10, ms.extraBssid, 6) &&
+           !memcmp(ecReply + 40 + 16, ms.extraBssid, 6));
+    wpabuf_free(ec);
+    stopApSession(&ms);
+    apCfg.wpa3Mode = false;
+    secCfg.hasPassphrase = false;
+    apCfg.extraSsid[0] = 0;
   }
   puts("PASS: Multi-SSID / Multiple BSSID IE 71, extra-SSID ProbeResp, per-STA BSS tracking, and 5 GHz TPC IE 35");
 

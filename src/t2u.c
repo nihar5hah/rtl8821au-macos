@@ -2093,7 +2093,7 @@ static size_t managementFrame(uint8_t buffer[512], const struct Beacon *ap,
     }
     if (qosTest) {
       if (!ap->hasWmm) return 0;
-      static const uint8_t wmmInfo[] = {221,7,0,0x50,0xf2,2,0,1,0};
+      uint8_t wmmInfo[] = {221,7,0,0x50,0xf2,2,0,1, psDefragCfg.uapsd ? 0x0f : 0x00};
       memcpy(frame + length, wmmInfo, sizeof(wmmInfo)); length += sizeof(wmmInfo);
     }
     if (htTest) {
@@ -2454,6 +2454,10 @@ static void wpaState(void *ctx, enum wpa_states state) {
     forced_memzero(w->saQueryReply, sizeof(w->saQueryReply)); w->saQueryReplyLen = 0;
     forced_memzero(w->rxPn, sizeof(w->rxPn)); w->txPn = 0;
     forced_memzero(&w->previousPairwise, sizeof(w->previousPairwise));
+    tdlsClearPeer(&w->tdls);
+    forced_memzero(w->ftPendingIes, sizeof(w->ftPendingIes)); w->ftPendingIesLen = 0;
+    forced_memzero(w->tpcReply, sizeof(w->tpcReply)); w->tpcReplyLen = 0;
+    forced_memzero(w->btmRespRaw, sizeof(w->btmRespRaw)); w->btmRespRawLen = 0;
     rxFragFlush(&w->rxFrag);
   }
 }
@@ -3054,10 +3058,15 @@ static size_t ccmpDecrypt(struct WpaSession *w, const uint8_t *frame, size_t len
   if (pn > w->rxPn[slot][tid] &&
       (!isFrag || rxFragCanAcceptNext(&w->rxFrag, frame + 10, frame + 4, tid, seqNum,
                                       fragNum, moreFrags, qos, isAmsdu, true,
-                                      (uint8_t)slot, pn, now))) {
+                                      (uint8_t)slot, pn, now, payloadLength))) {
     uint8_t scratch[4096], *dest = isFrag ? scratch : plain;
     memcpy(tag, frame + length - 12, 8);
     if (!ccm(false, w->keys[slot], nonce, aad, aadLength, iv + 8, payloadLength, dest, tag)) {
+      if (isFrag && rxFragRejectsEapol(&w->rxFrag, frame + 10, frame + 4, tid, seqNum,
+                                       fragNum, dest, payloadLength)) {
+        forced_memzero(scratch, payloadLength);
+        return 0;
+      }
       w->rxPn[slot][tid] = pn; // Advance only after authentication succeeds.
       if (!group) forced_memzero(&w->previousPairwise, sizeof(w->previousPairwise));
       if (!isFrag) {
@@ -3075,11 +3084,16 @@ static size_t ccmpDecrypt(struct WpaSession *w, const uint8_t *frame, size_t len
       pn > w->previousPairwise.rxPn[tid] &&
       (!isFrag || rxFragCanAcceptNext(&w->rxFrag, frame + 10, frame + 4, tid, seqNum,
                                       fragNum, moreFrags, qos, isAmsdu, true,
-                                      RX_FRAG_SLOT_PREV_PTK, pn, now))) {
+                                      RX_FRAG_SLOT_PREV_PTK, pn, now, payloadLength))) {
     uint8_t scratch[4096], *dest = isFrag ? scratch : plain;
     memcpy(tag, frame + length - 12, 8);
     if (!ccm(false, w->previousPairwise.key, nonce, aad, aadLength,
              iv + 8, payloadLength, dest, tag)) {
+      if (isFrag && rxFragRejectsEapol(&w->rxFrag, frame + 10, frame + 4, tid, seqNum,
+                                       fragNum, dest, payloadLength)) {
+        forced_memzero(scratch, payloadLength);
+        return 0;
+      }
       w->previousPairwise.rxPn[tid] = pn;
       if (!isFrag) {
         rxFragClearMatch(&w->rxFrag, frame + 10, frame + 4, tid, seqNum);
@@ -3876,7 +3890,7 @@ static int ccmpSelftest(void) {
       if (!ccmpEncrypt(&qos, ap.bssid, input, 31, tid, qosBuffer) ||
           WPA_GET_LE32(qosBuffer + 12) != (tid < 0 ? 0x500u : rts ? 0x1000u : 0u) ||
           WPA_GET_LE32(qosBuffer + 16) >> 24 != (rts ? 4u : 0u) ||
-          WPA_GET_LE32(qosBuffer + 20) != ((tid >= 0 && ap.ht40 ? 0x20u : 0u) | (rts ? 0x1000u : 0u)) ||
+          WPA_GET_LE32(qosBuffer + 20) != (tid >= 0 && ap.ht40 ? 0x20u : 0u) ||
           (WPA_GET_LE32(qosBuffer + 4) & 127) ||
           (WPA_GET_LE32(qosBuffer + 8) & (1u << 19))) return 1;
       uint16_t checksum = 0;
@@ -4267,7 +4281,7 @@ static int throughputSelftest(void) {
   // Beacon HT protection adds RTS at 6M to VHT QoS frames too.
   w.activeProtection = 1;
   if (!ccmpEncrypt(&w, peer, input, 31, 0, tx) || !(WPA_GET_LE32(tx + 12) & 1u << 12) ||
-      (WPA_GET_LE32(tx + 16) >> 24) != 4 || !(WPA_GET_LE32(tx + 20) & 1u << 12)) return 1;
+      (WPA_GET_LE32(tx + 16) >> 24) != 4 || (WPA_GET_LE32(tx + 20) & 1u << 12)) return 1;
   w.activeProtection = 0;
   // Hardware AES offload frames the same VHT80 MPDU without the 8-byte MIC.
   w.hwCryptoActive = true;
@@ -4295,7 +4309,7 @@ static int throughputSelftest(void) {
   if (ccmpEncryptAmsdu(&q, &pending, amsduFrame) != 40 + 26 + 16 + 48 || q.txSeq[0] != 1 ||
       amsduFrame[40 + 24] != 0x80 || (WPA_GET_LE32(amsduFrame + 4) >> 16 & 31) != 10 ||
       WPA_GET_LE32(amsduFrame + 8) != 0x1000 || WPA_GET_LE32(amsduFrame + 12) != 0x00081000 ||
-      WPA_GET_LE32(amsduFrame + 16) != 0x04001f35 || WPA_GET_LE32(amsduFrame + 20) != 0x1040) return 1;
+      WPA_GET_LE32(amsduFrame + 16) != 0x04001f35 || WPA_GET_LE32(amsduFrame + 20) != 0x40) return 1;
   memset(aad, 0, sizeof(aad)); aad[0] = 0x88; aad[1] = 0x41;
   memcpy(aad + 2, ap.bssid, 6); memcpy(aad + 8, own, 6); memcpy(aad + 14, peer, 6);
   nonce[0] = 0; memcpy(nonce + 1, own, 6); nonce[12] = (uint8_t)q.txPn; // A-MSDU Present bit is not authenticated.
@@ -6406,7 +6420,7 @@ static int txBlockAckSelftest(void) {
         WPA_GET_LE32(tx + 8) != (tid ? 0 : 0x00501000u) ||
         WPA_GET_LE32(tx + 12) != (tid < 0 ? 0x500u : tid ? 0 : 0x002a1000u) ||
         WPA_GET_LE32(tx + 16) != (tid < 0 ? 0x1f04u : tid ? 0x1f13u : 0x04001f13u) || // Firmware RA starts at MCS7.
-        WPA_GET_LE32(tx + 20) != (tid ? 0 : 0x1000u)) return 1;
+        WPA_GET_LE32(tx + 20) != 0u) return 1;
     uint16_t sum = 0;
     for (unsigned i = 0; i < 32; i += 2) sum ^= WPA_GET_LE16(tx + i);
     if (sum) return 1;
@@ -9809,6 +9823,14 @@ rxWait:
         uint8_t rssiRaw = w->rssiValid ? (uint8_t)(w->rssiAverage >> 10) : 35u;
         (void)phyDmTick(usb, &activePhyDm, w->ap->channel, true, rssiRaw, true, leaseTime);
       }
+      if ((result = serviceStaRoam(usb, w, leaseTime)) < 0) goto done;
+      if (w->roamRequested && autoTest && tunnel.reuse) {
+        memcpy(roamHint.bssid, w->roamTargetBssid, 6);
+        roamHint.channel = w->roamTargetChannel;
+        roamHint.valid = true;
+        result = SESSION_ROAM_REQUESTED;
+        goto done;
+      }
       if (jsonOutput && leaseTime >= lastJsonMs + 1000) {
         lastJsonMs = leaseTime;
         printf("{\"type\":\"status\",\"state\":\"%s\",\"channel\":%u,\"width\":%u,\"rssi_raw\":%d,\"ra_rate\":%d,\"ra_sgi\":%u,\"tx_packets\":%llu,\"rx_packets\":%llu,\"dropped\":%llu,\"igi\":%u,\"fa\":%u,\"thermal\":%u}\n",
@@ -10639,7 +10661,11 @@ static int joinTest(libusb_device_handle *usb, const uint8_t efuse[512], const s
   oweClearPending();
   ap->hasCachedPmkid = false;
   lastAssocRespIesLen = 0;
-  ftCacheClear(&activeFtCache);
+  if (activeFtCache.valid &&
+      (activeFtCache.ssidLen != ap->ssidLength ||
+       memcmp(activeFtCache.ssid, ap->ssid, ap->ssidLength) != 0 ||
+       activeFtCache.akm != ap->selectedKeyMgmt))
+    ftCacheClear(&activeFtCache);
   if (!ap->open && pmksaCacheLookup(ap->bssid, ap->ssid, ap->ssidLength,
                                     ap->selectedKeyMgmt, cachedPmk, cachedPmkid, monotonicMs())) {
     if (ap->selectedKeyMgmt == WPA_KEY_MGMT_PSK || ap->selectedKeyMgmt == WPA_KEY_MGMT_PSK_SHA256) {
@@ -10661,7 +10687,9 @@ static int joinTest(libusb_device_handle *usb, const uint8_t efuse[512], const s
     forced_memzero(cachedPmk, sizeof(cachedPmk));
   }
   int result = 0;
-  if (!ap->open && ap->selectedKeyMgmt == WPA_KEY_MGMT_SAE && !usedCachedPmksa) {
+  if (!ap->open &&
+      (ap->selectedKeyMgmt == WPA_KEY_MGMT_SAE || ap->selectedKeyMgmt == WPA_KEY_MGMT_FT_SAE) &&
+      !usedCachedPmksa) {
     if (!secCfg.hasPassphrase) return LIBUSB_ERROR_INVALID_PARAM;
     result = saeAuthenticate(usb, ap, own, secCfg.passphrase, saePmk, pendingSaePmkid, &saePwe);
     if (result == 0) {
@@ -10675,9 +10703,11 @@ static int joinTest(libusb_device_handle *usb, const uint8_t efuse[512], const s
   }
   if (result == 0) {
     result = exchangeManagement(usb, ap, own, true);
+    const uint8_t *ftKey = (ap->selectedKeyMgmt == WPA_KEY_MGMT_FT_SAE)
+                             ? (pmk == saePmk ? saePmk : NULL) : pmk;
     if (result == 0 && !ap->open && ap->hasMdie &&
-        ftAkmSupported(ap->selectedKeyMgmt) && pmk && lastAssocRespIesLen) {
-      if (ftCacheDeriveInitial(&activeFtCache, pmk, 32, ap->ssid, ap->ssidLength,
+        ftAkmSupported(ap->selectedKeyMgmt) && ftKey && lastAssocRespIesLen) {
+      if (ftCacheDeriveInitial(&activeFtCache, ftKey, 32, ap->ssid, ap->ssidLength,
                                own, ap->bssid, ap->selectedKeyMgmt,
                                lastAssocRespIes, lastAssocRespIesLen) == 0)
         printf("PASS: 802.11r FT mobility domain cached (%s)\n",
@@ -10761,7 +10791,8 @@ static int joinTest(libusb_device_handle *usb, const uint8_t efuse[512], const s
       pmksaCacheRemove(ap->bssid, ap->ssid, ap->ssidLength, ap->selectedKeyMgmt,
                        ap->hasCachedPmkid ? ap->cachedPmkid : NULL);
     oweClearPending();
-    ftCacheClear(&activeFtCache);
+    if (result != SESSION_ROAM_REQUESTED)
+      ftCacheClear(&activeFtCache);
     forced_memzero(lastAssocRespIes, sizeof(lastAssocRespIes));
     lastAssocRespIesLen = 0;
     forced_memzero(saePmk, sizeof(saePmk));
@@ -12518,7 +12549,8 @@ int main(int argc, char **argv) {
   if (isRepeater) {
     if (argc != 5 && argc != 6) return 2;
     if (!argv[3][0] || strlen(argv[3]) > 32 || !argv[4][0] || strlen(argv[4]) > 32) return 2;
-    if (secCfg.eapMode != EAP_MODE_NONE || apCfg.transitionMode || apCfg.csaAfter || apCfg.csaChannel)
+    if (secCfg.eapMode != EAP_MODE_NONE || secCfg.oweMode || secCfg.wpa3Mode ||
+        apCfg.transitionMode || apCfg.csaAfter || apCfg.csaChannel)
       return 2;
     repeaterCfg.active = true;
     snprintf(repeaterCfg.localSsid, sizeof(repeaterCfg.localSsid), "%s", argv[4]);
@@ -12856,6 +12888,8 @@ int main(int argc, char **argv) {
     if (apCfg.oweTransitionSsid[0] && !apCfg.openMode && !apCfg.oweMode) return 2;
     if (apCfg.oweTransitionSsid[0] && ssid && !strcmp(apCfg.oweTransitionSsid, ssid)) return 2;
     if (apCfg.extraSsid[0] && ssid && !strcmp(apCfg.extraSsid, ssid)) return 2;
+    if (apCfg.extraSsid[0] && hwCryptoCfg.enabled) return 2;
+    if (apCfg.extraSsid[0] && apCfg.oweTransitionSsid[0]) return 2;
     if (anyDhcpFlag && apShareMode) return 2;
     if (apCfg.width == 80 && calibrationChannel && band24(calibrationChannel)) return 2;
     if (apCfg.width > 20 && calibrationChannel) {

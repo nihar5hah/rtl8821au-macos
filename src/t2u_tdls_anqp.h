@@ -286,14 +286,16 @@ static int anqpParseGasResponse(const uint8_t *frame, size_t lenWithFcs,
   out->queryLen = WPA_GET_LE16(frame + off); off += 2;
   if (out->queryLen > end - off) return -1;
   out->query = frame + off;
-  out->needComeback = (action == WLAN_PA_GAS_INITIAL_RESP && out->comebackDelay > 0 && out->queryLen == 0);
+  out->needComeback = ((action == WLAN_PA_GAS_INITIAL_RESP ||
+                        action == WLAN_PA_GAS_COMEBACK_RESP) &&
+                       out->comebackDelay > 0 && out->queryLen == 0);
   return 0;
 }
 
 static int anqpGasBufferAppend(struct AnqpGasBuffer *buf, const struct GasResponse *resp) {
   if (!buf || !resp || (resp->queryLen && !resp->query)) return -1;
   if (resp->action == WLAN_PA_GAS_COMEBACK_RESP) {
-    if (resp->fragId != buf->nextFrag) return -1;
+    if (buf->nextFrag >= 127 || resp->fragId != buf->nextFrag) return -1;
     buf->nextFrag++;
   }
   if (resp->queryLen > sizeof(buf->data) - buf->len) return -1;
@@ -524,6 +526,12 @@ static void anqpPrintOiHex(const uint8_t *oi, uint8_t len) {
   for (uint8_t i = 0; i < len; i++) printf("%02x", oi[i]);
 }
 
+static void anqpPrintSanitized(const char *s) {
+  if (!s) return;
+  for (const unsigned char *p = (const unsigned char *)s; *p; p++)
+    putchar((*p >= 0x20 && *p < 0x7f) ? *p : '?');
+}
+
 static void anqpPrintSummary(const uint8_t bssid[6], const struct AnqpBeaconInfo *bi,
                              const struct AnqpResult *r) {
   printf("anqp bssid=%02x:%02x:%02x:%02x:%02x:%02x", bssid[0], bssid[1], bssid[2],
@@ -549,14 +557,19 @@ static void anqpPrintSummary(const uint8_t bssid[6], const struct AnqpBeaconInfo
   if (!r) return;
   if (r->hasVenueName) {
     printf("  venue group=%u type=%u", r->venueGroup, r->venueType);
-    for (unsigned i = 0; i < r->venueCount; i++)
-      printf(" [%s]=\"%s\"", r->venues[i].lang, r->venues[i].name);
+    for (unsigned i = 0; i < r->venueCount; i++) {
+      fputs(" [", stdout); anqpPrintSanitized(r->venues[i].lang);
+      fputs("]=\"", stdout); anqpPrintSanitized(r->venues[i].name);
+      putchar('"');
+    }
     putchar('\n');
   }
   if (r->hasNetworkAuth) {
-    for (unsigned i = 0; i < r->authCount; i++)
-      printf("  auth type=%s url=\"%s\"\n", anqpAuthTypeName(r->authTypes[i].indicator),
-             r->authTypes[i].url);
+    for (unsigned i = 0; i < r->authCount; i++) {
+      printf("  auth type=%s url=\"", anqpAuthTypeName(r->authTypes[i].indicator));
+      anqpPrintSanitized(r->authTypes[i].url);
+      puts("\"");
+    }
   }
   if (r->hasRoaming && r->oiCount) {
     fputs("  roaming_consortium=", stdout);
@@ -570,7 +583,9 @@ static void anqpPrintSummary(const uint8_t bssid[6], const struct AnqpBeaconInfo
     printf("  ip_availability ipv4=%s ipv6=%s\n", anqpIpv4Name(r->ipv4Avail), anqpIpv6Name(r->ipv6Avail));
   if (r->hasNaiRealm && r->realmCount) {
     for (unsigned i = 0; i < r->realmCount; i++) {
-      printf("  nai_realm=\"%s\" eap=", r->realms[i].name);
+      fputs("  nai_realm=\"", stdout);
+      anqpPrintSanitized(r->realms[i].name);
+      fputs("\" eap=", stdout);
       for (unsigned e = 0; e < r->realms[i].eapCount; e++)
         printf("%s%u", e ? "," : "", r->realms[i].eapMethods[e]);
       putchar('\n');
@@ -578,14 +593,20 @@ static void anqpPrintSummary(const uint8_t bssid[6], const struct AnqpBeaconInfo
   }
   if (r->has3gpp && r->plmnCount) {
     fputs("  3gpp_plmns=", stdout);
-    for (unsigned i = 0; i < r->plmnCount; i++)
-      printf("%s%s-%s", i ? "," : "", r->plmns[i].mcc, r->plmns[i].mnc);
+    for (unsigned i = 0; i < r->plmnCount; i++) {
+      if (i) putchar(',');
+      anqpPrintSanitized(r->plmns[i].mcc);
+      putchar('-');
+      anqpPrintSanitized(r->plmns[i].mnc);
+    }
     putchar('\n');
   }
   if (r->hasDomain && r->domainCount) {
     fputs("  domains=", stdout);
-    for (unsigned i = 0; i < r->domainCount; i++)
-      printf("%s%s", i ? "," : "", r->domains[i]);
+    for (unsigned i = 0; i < r->domainCount; i++) {
+      if (i) putchar(',');
+      anqpPrintSanitized(r->domains[i]);
+    }
     putchar('\n');
   }
 }
@@ -917,9 +938,37 @@ static size_t tdlsBuildSetupResp(struct TdlsPeer *p, uint16_t statusCode, uint8_
   return off;
 }
 
+// Require RSN IE carrying CCMP-128 pairwise cipher and TPK Handshake AKM.
+static bool tdlsValidRsnIe(const uint8_t *rsn, size_t len) {
+  static const uint8_t ccmp[4] = {0x00, 0x0f, 0xac, 0x04};
+  static const uint8_t tpkAkm[4] = {0x00, 0x0f, 0xac, 0x07};
+  if (!rsn || len < 22 || len > TDLS_MAX_IE_LEN || rsn[0] != WLAN_EID_RSN ||
+      rsn[1] != len - 2 || WPA_GET_LE16(rsn + 2) != 1)
+    return false;
+  size_t off = 8; // ID(1) + len(1) + version(2) + group(4)
+  if (off + 2 > len) return false;
+  uint16_t pwCount = WPA_GET_LE16(rsn + off); off += 2;
+  if (!pwCount || pwCount > (len - off) / 4) return false;
+  bool hasCcmp = false;
+  for (uint16_t i = 0; i < pwCount; i++, off += 4)
+    if (!memcmp(rsn + off, ccmp, 4)) hasCcmp = true;
+  if (!hasCcmp || off + 2 > len) return false;
+  uint16_t akmCount = WPA_GET_LE16(rsn + off); off += 2;
+  if (!akmCount || akmCount > (len - off) / 4) return false;
+  bool hasTpk = false;
+  for (uint16_t i = 0; i < akmCount; i++, off += 4)
+    if (!memcmp(rsn + off, tpkAkm, 4)) hasTpk = true;
+  return hasTpk;
+}
+
 static size_t tdlsBuildSetupConfirm(struct TdlsPeer *p, uint16_t statusCode, uint8_t *out, size_t cap) {
-  const size_t total = 8u + 3u + 2u + 1u + 22u + 84u + 7u + 20u;
-  if (!p || !out || cap < total || (statusCode == 0 && !p->tpkSet)) return 0;
+  if (!p || !out || (statusCode == 0 && !p->tpkSet)) return 0;
+  if (!p->ownRsnLen) p->ownRsnLen = tdlsBuildRsnIe(p->ownRsn);
+  const uint8_t *rsn = p->peerRsnLen ? p->peerRsn : p->ownRsn;
+  size_t rsnLen = p->peerRsnLen ? p->peerRsnLen : p->ownRsnLen;
+  if (!rsnLen || rsnLen > TDLS_MAX_IE_LEN) return 0;
+  const size_t total = 8u + 3u + 2u + 1u + rsnLen + 84u + 7u + 20u;
+  if (cap < total) return 0;
   size_t off = 0;
   memcpy(out + off, tdlsSnapHdr, 8); off += 8;
   out[off++] = TDLS_RFTYPE;
@@ -928,8 +977,7 @@ static size_t tdlsBuildSetupConfirm(struct TdlsPeer *p, uint16_t statusCode, uin
   WPA_PUT_LE16(out + off, statusCode); off += 2;
   out[off++] = p->dialogToken;
   size_t rsnOff = off;
-  if (!p->ownRsnLen) p->ownRsnLen = tdlsBuildRsnIe(p->ownRsn);
-  memcpy(out + off, p->ownRsn, p->ownRsnLen); off += p->ownRsnLen;
+  memcpy(out + off, rsn, rsnLen); off += rsnLen;
   size_t ftieOff = off;
   off += tdlsBuildFtie(p->rnonce, p->inonce, out + off);
   size_t tmoOff = off;
@@ -937,8 +985,7 @@ static size_t tdlsBuildSetupConfirm(struct TdlsPeer *p, uint16_t statusCode, uin
   size_t lnkOff = off;
   off += tdlsBuildLinkIdIe(p->bssid, p->ownMac, p->peerMac, out + off);
   if (statusCode == 0 &&
-      tdlsFtMic(p->tpk.kck, 3, out + lnkOff, p->peerRsnLen ? p->peerRsn : out + rsnOff,
-                p->peerRsnLen ? p->peerRsnLen : p->ownRsnLen,
+      tdlsFtMic(p->tpk.kck, 3, out + lnkOff, out + rsnOff, rsnLen,
                 out + tmoOff, out + ftieOff, 84, out + ftieOff + 4))
     return 0;
   return off;
@@ -1062,7 +1109,8 @@ static int tdlsProcessEncapFrame(struct TdlsPeer *p, const uint8_t *srcMac,
     return 1;
   }
   if (f.action == WLAN_TDLS_SETUP_REQUEST) {
-    if (!f.rsnIe || f.rsnLen > TDLS_MAX_IE_LEN || !f.ftie || f.ftieLen < 84 ||
+    if (p->state == TDLS_ACTIVE) return 0;
+    if (!tdlsValidRsnIe(f.rsnIe, f.rsnLen) || !f.ftie || f.ftieLen < 84 ||
         !f.timeoutIe || f.timeoutLen != 7 ||
         !tdlsLinkIdMatches(f.linkIdIe, f.linkIdLen, p->bssid, p->peerMac, p->ownMac))
       return 0;
@@ -1084,7 +1132,7 @@ static int tdlsProcessEncapFrame(struct TdlsPeer *p, const uint8_t *srcMac,
   if (f.action == WLAN_TDLS_SETUP_RESPONSE) {
     if (p->state != TDLS_SETUP_SENT || f.dialogToken != p->dialogToken) return 0;
     if (f.statusOrReason != 0) { p->state = TDLS_IDLE; return 0; }
-    if (!f.rsnIe || f.rsnLen > TDLS_MAX_IE_LEN || !f.ftie || f.ftieLen < 84 ||
+    if (!tdlsValidRsnIe(f.rsnIe, f.rsnLen) || !f.ftie || f.ftieLen < 84 ||
         !f.timeoutIe || f.timeoutLen != 7 ||
         !tdlsLinkIdMatches(f.linkIdIe, f.linkIdLen, p->bssid, p->ownMac, p->peerMac))
       return 0;
@@ -1125,13 +1173,15 @@ static int tdlsProcessEncapFrame(struct TdlsPeer *p, const uint8_t *srcMac,
     if (p->state != TDLS_SETUP_RESP_SENT || !p->tpkSet || f.dialogToken != p->dialogToken ||
         f.statusOrReason != 0)
       return 0;
-    if (!f.ftie || f.ftieLen < 84 || !f.timeoutIe || f.timeoutLen != 7 ||
+    if (!f.rsnIe || !p->ownRsnLen || f.rsnLen != p->ownRsnLen ||
+        memcmp(f.rsnIe, p->ownRsn, p->ownRsnLen) ||
+        !f.ftie || f.ftieLen < 84 || !f.timeoutIe || f.timeoutLen != 7 ||
         !tdlsLinkIdMatches(f.linkIdIe, f.linkIdLen, p->bssid, p->peerMac, p->ownMac))
       return 0;
+    if (memcmp(f.ftie + 20, p->rnonce, 32) || memcmp(f.ftie + 52, p->inonce, 32))
+      return 0;
     uint8_t mic[TDLS_MIC_LEN];
-    const uint8_t *rsn = f.rsnIe ? f.rsnIe : p->ownRsn;
-    size_t rsnLen = f.rsnIe ? f.rsnLen : p->ownRsnLen;
-    bool ok = !tdlsFtMic(p->tpk.kck, 3, f.linkIdIe, rsn, rsnLen,
+    bool ok = !tdlsFtMic(p->tpk.kck, 3, f.linkIdIe, f.rsnIe, f.rsnLen,
                          f.timeoutIe, f.ftie, f.ftieLen, mic) &&
               tdlsMicEqual(mic, f.ftie + 4);
     forced_memzero(mic, sizeof(mic));
@@ -1225,7 +1275,7 @@ static size_t tdlsDecryptDirect(struct WpaSession *w, struct TdlsPeer *peer,
                                 const uint8_t *frame, size_t length, uint8_t plain[4096]) {
   if (!w || !peer || !peer->active || !peer->tpkSet || w->open ||
       !frame || length < 47 || length > 4096 ||
-      frame[0] != 0x88 || (frame[1] & 0x47) != 0x40 ||
+      frame[0] != 0x88 || (frame[1] & 0xc7) != 0x40 || (frame[22] & 0x0f) ||
       memcmp(frame + 4, w->own, 6) || memcmp(frame + 10, peer->peerMac, 6) ||
       memcmp(frame + 16, w->ap->bssid, 6))
     return 0;
@@ -1488,6 +1538,105 @@ static int tdlsAnqpSelftest(void) {
   // Tampered BSSID (A3) rejected.
   wire[16] ^= 1;
   if (tdlsDecryptDirect(&wResp, &respP, wire, mpduLen + 4, plain)) return 1;
+  wire[16] ^= 1;
+  // Order/HTC bit (0x80) and non-zero fragNum (0x0f) rejected.
+  wire[1] |= 0x80;
+  if (tdlsDecryptDirect(&wResp, &respP, wire, mpduLen + 4, plain)) return 1;
+  wire[1] &= 0x7f;
+  wire[22] |= 0x01;
+  if (tdlsDecryptDirect(&wResp, &respP, wire, mpduLen + 4, plain)) return 1;
+  wire[22] &= 0xf0;
+
+  // Unsolicited Setup Request while TDLS_ACTIVE must be ignored (TPK preserved).
+  {
+    uint8_t savedTk[16]; memcpy(savedTk, respP.tpk.tk, 16);
+    if (tdlsProcessEncapFrame(&respP, own, f1, s1Len) || !respP.active ||
+        memcmp(respP.tpk.tk, savedTk, 16))
+      return 1;
+  }
+
+  // Setup Confirm must carry peerRsn (not ownRsn); responder rejects missing/bad RSN or nonces.
+  {
+    struct TdlsPeer ci = {0}, cr = {0};
+    memcpy(ci.bssid, bssid, 6); memcpy(ci.ownMac, own, 6); memcpy(ci.peerMac, peerMac, 6);
+    memcpy(cr.bssid, bssid, 6); memcpy(cr.ownMac, peerMac, 6); memcpy(cr.peerMac, own, 6);
+    ci.dialogToken = 9; ci.lifetimeSec = 3600; cr.lifetimeSec = 3600;
+    memset(ci.inonce, 0x22, 32);
+    uint8_t s1[256], badRsn[22];
+    size_t l1 = tdlsBuildSetupReq(&ci, s1, sizeof(s1));
+    if (!l1 || !tdlsProcessEncapFrame(&cr, own, s1, l1)) return 1;
+    // Corrupt RSN AKM in Setup Resp -> initiator MUST reject.
+    uint8_t badResp[512]; memcpy(badResp, cr.pendingTx, cr.pendingTxLen);
+    struct TdlsParsedFrame brp;
+    if (tdlsParseEncapFrame(badResp, cr.pendingTxLen, &brp) || !brp.rsnIe || brp.rsnLen != 22) return 1;
+    badResp[(size_t)(brp.rsnIe - badResp) + 19] = 2; // PSK AKM instead of TPK.
+    if (tdlsProcessEncapFrame(&ci, peerMac, badResp, cr.pendingTxLen) || ci.active) return 1;
+    // Distinct responder RSN (same CCMP+TPK, different RSN cap bit) -> Confirm must serialize peerRsn.
+    cr.ownRsnLen = tdlsBuildRsnIe(cr.ownRsn);
+    cr.ownRsn[20] |= 0x01; // Distinct RSN cap byte.
+    memcpy(badRsn, cr.ownRsn, 22);
+    if (!memcmp(cr.ownRsn, ci.ownRsn, 22)) return 1;
+    struct TdlsPeer ci2 = {0}, cr2 = {0};
+    memcpy(ci2.bssid, bssid, 6); memcpy(ci2.ownMac, own, 6); memcpy(ci2.peerMac, peerMac, 6);
+    memcpy(cr2.bssid, bssid, 6); memcpy(cr2.ownMac, peerMac, 6); memcpy(cr2.peerMac, own, 6);
+    ci2.dialogToken = 10; ci2.lifetimeSec = 3600; cr2.lifetimeSec = 3600;
+    memset(ci2.inonce, 0x33, 32);
+    l1 = tdlsBuildSetupReq(&ci2, s1, sizeof(s1));
+    if (!l1 || !tdlsProcessEncapFrame(&cr2, own, s1, l1)) return 1;
+    // Set distinct peerRsn on initiator + ownRsn on responder and rebuild Setup Confirm.
+    memcpy(ci2.peerRsn, badRsn, 22); ci2.peerRsnLen = 22;
+    memcpy(cr2.ownRsn, badRsn, 22); cr2.ownRsnLen = 22;
+    ci2.tpkSet = true; memcpy(ci2.tpk.kck, cr2.tpk.kck, 16);
+    memcpy(ci2.rnonce, cr2.rnonce, 32);
+    uint8_t m3[256];
+    size_t m3Len = tdlsBuildSetupConfirm(&ci2, 0, m3, sizeof(m3));
+    struct TdlsParsedFrame m3p;
+    if (!m3Len || tdlsParseEncapFrame(m3, m3Len, &m3p) || !m3p.rsnIe ||
+        m3p.rsnLen != 22 || memcmp(m3p.rsnIe, badRsn, 22)) return 1;
+    // Corrupt ANonce in Setup Confirm -> rejected.
+    uint8_t m3Bad[256]; memcpy(m3Bad, m3, m3Len);
+    m3Bad[(size_t)(m3p.ftie - m3) + 20] ^= 1;
+    if (tdlsProcessEncapFrame(&cr2, own, m3Bad, m3Len) || cr2.active) return 1;
+    // Corrupt SNonce in Setup Confirm -> rejected.
+    memcpy(m3Bad, m3, m3Len);
+    m3Bad[(size_t)(m3p.ftie - m3) + 52] ^= 1;
+    if (tdlsProcessEncapFrame(&cr2, own, m3Bad, m3Len) || cr2.active) return 1;
+    // Valid Setup Confirm carrying peerRsn -> accepted.
+    if (!tdlsProcessEncapFrame(&cr2, own, m3, m3Len) || !cr2.active) return 1;
+    // Missing RSN IE in Setup Confirm -> rejected.
+    {
+      struct TdlsPeer cr3 = {0};
+      memcpy(cr3.bssid, bssid, 6); memcpy(cr3.ownMac, peerMac, 6); memcpy(cr3.peerMac, own, 6);
+      cr3.state = TDLS_SETUP_RESP_SENT; cr3.tpkSet = true; cr3.dialogToken = 10;
+      memcpy(cr3.tpk.kck, cr2.tpk.kck, 16);
+      memcpy(cr3.rnonce, cr2.rnonce, 32); memcpy(cr3.inonce, cr2.inonce, 32);
+      cr3.ownRsnLen = tdlsBuildRsnIe(cr3.ownRsn);
+      size_t preRsn = (size_t)(m3p.rsnIe - m3), postRsn = preRsn + m3p.rsnLen;
+      uint8_t noRsn[256];
+      memcpy(noRsn, m3, preRsn);
+      memcpy(noRsn + preRsn, m3 + postRsn, m3Len - postRsn);
+      if (tdlsProcessEncapFrame(&cr3, own, noRsn, m3Len - m3p.rsnLen) || cr3.active) return 1;
+    }
+    tdlsClearPeer(&ci); tdlsClearPeer(&cr); tdlsClearPeer(&ci2); tdlsClearPeer(&cr2);
+  }
+
+  // Deferred GAS Comeback Response sets needComeback and nextFrag >= 127 fails.
+  {
+    uint8_t cbFrame[64] = {0xd0, 0};
+    memcpy(cbFrame + 4, own, 6); memcpy(cbFrame + 10, bssid, 6); memcpy(cbFrame + 16, bssid, 6);
+    cbFrame[24] = WLAN_ACTION_PUBLIC; cbFrame[25] = WLAN_PA_GAS_COMEBACK_RESP; cbFrame[26] = 5;
+    WPA_PUT_LE16(cbFrame + 27, 0); // status
+    cbFrame[29] = 0;               // fragId 0
+    WPA_PUT_LE16(cbFrame + 30, 50);// comebackDelay > 0
+    cbFrame[32] = WLAN_EID_ADV_PROTO; cbFrame[33] = 2; cbFrame[34] = 0; cbFrame[35] = 0;
+    WPA_PUT_LE16(cbFrame + 36, 0); // queryLen == 0
+    struct GasResponse cgr;
+    if (anqpParseGasResponse(cbFrame, 38 + 4, own, bssid, 5, false, &cgr) || !cgr.needComeback)
+      return 1;
+    struct AnqpGasBuffer capGb = {.nextFrag = 127};
+    cgr.fragId = 127;
+    if (!anqpGasBufferAppend(&capGb, &cgr)) return 1;
+  }
 
   // 5. Authenticated TDLS Teardown zeros TPK and transitions back to IDLE.
   uint8_t tdBuf[256];
@@ -1584,15 +1733,17 @@ static int anqpQueryAp(libusb_device_handle *usb, const uint8_t efuse[512],
   if (res < 0) goto out;
   struct AnqpGasBuffer gb = {0};
   bool done = false, sendComeback = false;
-  uint64_t deadline = monotonicMs() + 2500;
+  unsigned comebacks = 0;
+  uint64_t deadline = monotonicMs() + 6000;
   while (!interrupted && !done && monotonicMs() < deadline) {
     if (sendComeback) {
+      if (comebacks >= 8) { res = LIBUSB_ERROR_TIMEOUT; goto out; }
       size_t cbLen = anqpBuildGasComebackReq(own, ap->bssid, token, req, sizeof(req));
       if (!cbLen) { res = LIBUSB_ERROR_OTHER; goto out; }
       res = anqpSendAction(usb, ap->channel, req, cbLen);
       if (res < 0) goto out;
+      comebacks++;
       sendComeback = false;
-      deadline = monotonicMs() + 2500;
     }
     int received = 0;
     res = libusb_bulk_transfer(usb, 0x84, rxBuf, sizeof(rxBuf), &received, 100);
@@ -1611,8 +1762,12 @@ static int anqpQueryAp(libusb_device_handle *usb, const uint8_t efuse[512],
         goto out;
       }
       if (gr.needComeback) {
+        if (comebacks >= 8) { res = LIBUSB_ERROR_TIMEOUT; goto out; }
         unsigned delayMs = (unsigned)(((uint32_t)gr.comebackDelay * 1024u + 999u) / 1000u);
         if (delayMs > 2000) delayMs = 2000;
+        uint64_t now = monotonicMs();
+        if (now >= deadline) { res = LIBUSB_ERROR_TIMEOUT; goto out; }
+        if (delayMs > deadline - now) delayMs = (unsigned)(deadline - now);
         for (unsigned waited = 0; waited < delayMs && !interrupted; waited += 20)
           usleep(20000);
         sendComeback = true;

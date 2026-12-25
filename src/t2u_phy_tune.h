@@ -138,8 +138,8 @@ static void phyTuneApplyProtection(uint8_t desc[40], bool needProt, bool ctsToSe
   uint32_t w3 = WPA_GET_LE32(desc + 12) & ~((1u << 11) | (1u << 12));
   w3 |= ctsToSelf ? (1u << 11) : (1u << 12); // CTS2SELF (bit 11) or USE_RTS (bit 12).
   WPA_PUT_LE32(desc + 12, w3);
-  WPA_PUT_LE32(desc + 16, WPA_GET_LE32(desc + 16) | (4u << 24)); // 6M protection rate.
-  WPA_PUT_LE32(desc + 20, WPA_GET_LE32(desc + 20) | (1u << 12)); // DATA_RTS_SHORT.
+  WPA_PUT_LE32(desc + 16, (WPA_GET_LE32(desc + 16) & ~(0x1fu << 24)) | (4u << 24)); // 6M OFDM protection rate.
+  WPA_PUT_LE32(desc + 20, WPA_GET_LE32(desc + 20) & ~(1u << 12)); // Never DATA_RTS_SHORT for OFDM.
 }
 
 // 2.4 GHz CCK short preamble (rates 1..3 = 2M/5.5M/11M; never 1M rate 0 or OFDM/5 GHz).
@@ -593,9 +593,11 @@ static int phyTuneSelftest(void) {
       !phyTuneNeedsRts(0, 100, true) || phyTuneNeedsRts(500, 500, true) ||
       !phyTuneNeedsRts(500, 501, true)) PT_FAIL();
   uint8_t protDesc[40] = {0};
+  WPA_PUT_LE32(protDesc + 16, 0x1fu << 24);
+  WPA_PUT_LE32(protDesc + 20, 1u << 12);
   phyTuneApplyProtection(protDesc, true, false);
   if ((WPA_GET_LE32(protDesc + 12) & ((1u << 11) | (1u << 12))) != (1u << 12) ||
-      (WPA_GET_LE32(protDesc + 16) >> 24) != 4u || !(WPA_GET_LE32(protDesc + 20) & (1u << 12))) PT_FAIL();
+      (WPA_GET_LE32(protDesc + 16) >> 24) != 4u || (WPA_GET_LE32(protDesc + 20) & (1u << 12))) PT_FAIL();
   phyTuneApplyProtection(protDesc, true, true);
   if ((WPA_GET_LE32(protDesc + 12) & ((1u << 11) | (1u << 12))) != (1u << 11)) PT_FAIL();
 

@@ -371,8 +371,9 @@ static void rxFragClearMatch(struct RxFragCache *c, const uint8_t ta[6],
 static bool rxFragCanAcceptNext(struct RxFragCache *c, const uint8_t ta[6], const uint8_t ra[6],
                                 uint8_t tid, uint16_t seqNum, uint8_t fragNum, bool moreFrags,
                                 bool qos, bool isAmsdu, bool protectedFrame, uint8_t keySlot,
-                                uint64_t pn, uint64_t now) {
-  if (!c || isAmsdu || (ra[0] & 1u) || (fragNum == 15u && moreFrags)) {
+                                uint64_t pn, uint64_t now, size_t fragLen) {
+  if (!c || isAmsdu || (ra[0] & 1u) || (fragNum == 15u && moreFrags) ||
+      !fragLen || fragLen > RX_FRAG_MAX_PAYLOAD) {
     if (c) c->securityRejects++;
     return false;
   }
@@ -385,7 +386,7 @@ static bool rxFragCanAcceptNext(struct RxFragCache *c, const uint8_t ta[6], cons
   }
   if (e->protectedFrame != protectedFrame || e->qos != qos ||
       e->keySlot != keySlot || e->keyGen != c->keyGen ||
-      fragNum != e->expectedFrag) {
+      fragNum != e->expectedFrag || fragLen > RX_FRAG_MAX_PAYLOAD - e->length) {
     c->securityRejects++;
     return false;
   }
@@ -394,6 +395,36 @@ static bool rxFragCanAcceptNext(struct RxFragCache *c, const uint8_t ta[6], cons
     return false;
   }
   return true;
+}
+
+// Reject fragmented EAPOL (including SNAP prefix split across frag 0/1) before advancing rxPn.
+static bool rxFragRejectsEapol(struct RxFragCache *c, const uint8_t ta[6], const uint8_t ra[6],
+                               uint8_t tid, uint16_t seqNum, uint8_t fragNum,
+                               const uint8_t *fragData, size_t fragLen) {
+  static const uint8_t eapolSnap[8] = {0xaa,0xaa,3,0,0,0,0x88,0x8e};
+  if (!c || !fragData) return true;
+  uint8_t head[8];
+  size_t have = 0;
+  if (fragNum == 0) {
+    have = fragLen < 8u ? fragLen : 8u;
+    memcpy(head, fragData, have);
+  } else {
+    struct RxFragEntry *e = rxFragFind(c, ta, ra, tid, seqNum);
+    if (!e) return false;
+    have = e->length < 8u ? e->length : 8u;
+    memcpy(head, e->data, have);
+    if (have < 8u) {
+      size_t take = fragLen < (8u - have) ? fragLen : (8u - have);
+      memcpy(head + have, fragData, take);
+      have += take;
+    }
+  }
+  if (have == 8u && !memcmp(head, eapolSnap, sizeof(eapolSnap))) {
+    if (fragNum > 0) rxFragClearMatch(c, ta, ra, tid, seqNum);
+    c->securityRejects++;
+    return true;
+  }
+  return false;
 }
 
 // Feed an already-authenticated fragment payload into the bounded 4-slot reassembly cache.
@@ -594,7 +625,9 @@ static size_t ccmpHwDecryptDefrag(struct WpaSession *w, const uint8_t *frame, si
   if (!size || size > 4096u) return 0;
   uint64_t now = monotonicMs();
   if (!rxFragCanAcceptNext(&w->rxFrag, frame + 10, frame + 4, tid, seqNum, fragNum,
-                           moreFrags, qos, false, true, (uint8_t)slot, pn, now))
+                           moreFrags, qos, false, true, (uint8_t)slot, pn, now, size) ||
+      rxFragRejectsEapol(&w->rxFrag, frame + 10, frame + 4, tid, seqNum, fragNum,
+                         iv + 8, size))
     return 0;
   w->rxPn[slot][tid] = pn;
   return rxFragFeed(&w->rxFrag, frame + 10, frame + 4, tid, seqNum, fragNum,
@@ -691,6 +724,8 @@ static size_t ccmpEncryptOneFrag(struct WpaSession *w, const uint8_t dest[6],
                                         vhtRates(w->ap) - 1u : 7u) :
                    (w->ap->htAdaptive ? w->rateMcs : w->ap->htTxMcs);
     WPA_PUT_LE32(buffer + 4, (WPA_GET_LE32(buffer + 4) & ~(31u << 16)) | (rateId << 16));
+    if (w->ap->htFirmware)
+      WPA_PUT_LE32(buffer + 12, WPA_GET_LE32(buffer + 12) & ~0x500u); // Clear USE_RATE | DISDATAFB.
     WPA_PUT_LE32(buffer + 16, 0x1f00u | ((w->ap->vht && !band24(w->ap->channel) ? 44u : 12u) + mcs));
     WPA_PUT_LE32(buffer + 8, WPA_GET_LE32(buffer + 8) & ~(1u << 12)); // Ensure AGG_EN=0.
   }
@@ -977,6 +1012,21 @@ static int psDefragSelftest(void) {
     PSD_CHECK(ccmpHwDecryptDefrag(&hw, h1, 26 + 8 + sizeof(p1) + 4, false, plain) == 0 && hw.rxPn[4][0] == 60);
     h1[26] = 61;
     PSD_CHECK(ccmpHwDecryptDefrag(&hw, h1, 26 + 8 + sizeof(p1) + 4, false, plain) == sizeof(p0) + sizeof(p1));
+    // Fragmented EAPOL (including split SNAP across frag 0/1) must NOT advance rxPn.
+    uint8_t he0[64] = {0x88, 0x46}, he1[64] = {0x88, 0x42};
+    memcpy(he0 + 4, own, 6); memcpy(he0 + 10, bssid, 6); memcpy(he0 + 16, peer, 6);
+    WPA_PUT_LE16(he0 + 22, (201u << 4) | 0u); he0[26] = 70; he0[29] = 0x20;
+    memcpy(he0 + 34, "\xaa\xaa\x03\x00\x00\x00\x88\x8e\x01\x00", 10);
+    PSD_CHECK(ccmpHwDecryptDefrag(&hw, he0, 26 + 8 + 10 + 4, false, plain) == 0 && hw.rxPn[4][0] == 61);
+    WPA_PUT_LE16(he0 + 22, (202u << 4) | 0u); he0[26] = 71;
+    memcpy(he0 + 34, "\xaa\xaa\x03\x00", 4);
+    memcpy(he1 + 4, own, 6); memcpy(he1 + 10, bssid, 6); memcpy(he1 + 16, peer, 6);
+    WPA_PUT_LE16(he1 + 22, (202u << 4) | 1u); he1[26] = 72; he1[29] = 0x20;
+    memcpy(he1 + 34, "\x00\x00\x88\x8e", 4);
+    PSD_CHECK(ccmpHwDecryptDefrag(&hw, he0, 26 + 8 + 4 + 4, false, plain) == 0 && hw.rxPn[4][0] == 71);
+    PSD_CHECK(ccmpHwDecryptDefrag(&hw, he1, 26 + 8 + 4 + 4, false, plain) == 0 && hw.rxPn[4][0] == 71);
+    // Overflow fragLen must fail rxFragCanAcceptNext without advancing rxPn.
+    PSD_CHECK(!rxFragCanAcceptNext(&hw.rxFrag, bssid, own, 0, 203, 0, true, true, false, true, 4, 80, 1000, RX_FRAG_MAX_PAYLOAD + 1u));
   }
 
   // 6. TX fragmentation threshold validation + round-trip through ccmpDecrypt (QoS & non-QoS & open).
@@ -1015,6 +1065,7 @@ static int psDefragSelftest(void) {
       size_t txLen = ccmpEncryptOneFrag(&tx, ap.bssid, msg, sizeof(msg), 0, seq, i, maxPay, more, txBuf);
       PSD_CHECK(txLen > 40u);
       PSD_CHECK(!(WPA_GET_LE32(txBuf) & (1u << 31)));          // SW_SEQ enabled
+      PSD_CHECK(!(WPA_GET_LE32(txBuf + 12) & 0x500u));         // htFirmware clears USE_RATE|DISDATAFB
       PSD_CHECK(!(WPA_GET_LE32(txBuf + 8) & (1u << 12)));      // AGG_EN == 0 (no A-MPDU)
       PSD_CHECK((txBuf[40 + 24] & 0x80u) == 0u);               // A-MSDU == 0
       PSD_CHECK(((txBuf[41] & 0x04u) != 0) == more);           // More Fragments bit
@@ -1080,7 +1131,7 @@ static int staPsSendFrame(libusb_device_handle *usb, struct WpaSession *w, bool 
   if (!w || !w->ap || w->csaPaused || w->bgScan.active || w->dfsBeaconWait) return 0;
   uint8_t buf[66];
   size_t len = 0;
-  if (w->ps.uapsd && w->ap->qosEnabled) {
+  if (w->ps.uapsd && w->ap->qosEnabled && (w->ap->wmmQosInfo & 0x80u)) {
     uint16_t seq = w->txSeq[0];
     w->txSeq[0] = (uint16_t)((seq + 1u) & 0x0fffu);
     len = staBuildQosNull(w->ap->bssid, w->own, w->ap->channel, 0, seq, pm, buf);
@@ -1124,7 +1175,7 @@ static int serviceStaPs(libusb_device_handle *usb, struct WpaSession *w, uint64_
     if (res < 0) return res;
     w->ps.lastPollMs = now;
     w->ps.pollPending = false;
-    if (w->ps.uapsd && w->ap->qosEnabled) w->ps.triggersSent++;
+    if (w->ps.uapsd && w->ap->qosEnabled && (w->ap->wmmQosInfo & 0x80u)) w->ps.triggersSent++;
     else w->ps.pollsSent++;
   }
   return 0;
