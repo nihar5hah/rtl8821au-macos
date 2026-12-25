@@ -17,7 +17,20 @@ struct NeighborInfo {
   uint8_t bssid[6];
   uint32_t bssidInfo;
   uint8_t opClass, channel, phyType;
+  uint8_t preference;
+  bool hasPreference;
   bool inconsistent;
+};
+
+struct RoamCandidate {
+  uint8_t bssid[6];
+  uint8_t channel, opClass, width;
+  int8_t rssiDbm;
+  bool hasSignal;
+  uint8_t btmPref;
+  bool hasBtmPref;
+  bool fromBtm, abridged, preferred, inconsistent;
+  uint32_t bssidInfo;
 };
 
 struct BtmInfo {
@@ -60,8 +73,145 @@ unsigned kvrParseNeighborIe(const uint8_t *body, size_t len,
   out->opClass = body[10];
   out->channel = body[11];
   out->phyType = body[12];
+  out->preference = 0;
+  out->hasPreference = false;
   out->inconsistent = kvrNeighborInconsistent(out->opClass, out->channel);
+  const uint8_t *sub = body + 13;
+  size_t rem = len - 13;
+  while (rem >= 2) {
+    uint8_t subId = sub[0], subLen = sub[1];
+    sub += 2; rem -= 2;
+    if (subLen > rem) break;
+    // IEEE 802.11v BSS Transition Candidate Preference subelement (ID 3, len 1).
+    if (subId == 3 && subLen == 1) {
+      out->preference = sub[0];
+      out->hasPreference = true;
+    }
+    sub += subLen; rem -= subLen;
+  }
   return 1;
+}
+
+static bool kvrValidUnicastMac(const uint8_t mac[6]) {
+  static const uint8_t zero[6] = {0};
+  return mac && !(mac[0] & 1) && memcmp(mac, zero, 6) != 0;
+}
+
+static size_t kvrPutActionHdr(uint8_t *buf, size_t cap, const uint8_t own[6],
+                              const uint8_t bssid[6], uint8_t cat, uint8_t act) {
+  if (!buf || !own || !bssid || cap < 26) return 0;
+  memset(buf, 0, 24);
+  buf[0] = 0xd0;
+  memcpy(buf + 4, bssid, 6);
+  memcpy(buf + 10, own, 6);
+  memcpy(buf + 16, bssid, 6);
+  buf[24] = cat;
+  buf[25] = act;
+  return 26;
+}
+
+// Build unprotected 802.11k Neighbor Report Request (Cat 5, Act 4) without FCS.
+// Caller wraps with ccmpMgmtEncrypt when PMF is active.
+size_t kvrBuildNeighborReq(uint8_t *buf, size_t cap, const uint8_t own[6],
+                           const uint8_t bssid[6], uint8_t dialogToken,
+                           const uint8_t *ssid, size_t ssidLen) {
+  if ((ssidLen && !ssid) || ssidLen > 32) return 0;
+  size_t need = 27 + (ssidLen ? 2 + ssidLen : 0);
+  if (cap < need || !kvrPutActionHdr(buf, cap, own, bssid,
+                                     WLAN_ACTION_RADIO_MEASUREMENT,
+                                     WLAN_RRM_NEIGHBOR_REPORT_REQUEST))
+    return 0;
+  buf[26] = dialogToken;
+  if (ssidLen) {
+    buf[27] = WLAN_EID_SSID;
+    buf[28] = (uint8_t)ssidLen;
+    memcpy(buf + 29, ssid, ssidLen);
+  }
+  return need;
+}
+
+// Build unprotected 802.11v BTM Query (Cat 10, Act 6) without FCS.
+size_t kvrBuildBtmQuery(uint8_t *buf, size_t cap, const uint8_t own[6],
+                        const uint8_t bssid[6], uint8_t dialogToken,
+                        uint8_t reason) {
+  if (cap < 28 || !kvrPutActionHdr(buf, cap, own, bssid, WLAN_ACTION_WNM,
+                                   WNM_BSS_TRANS_MGMT_QUERY))
+    return 0;
+  buf[26] = dialogToken;
+  buf[27] = reason;
+  return 28;
+}
+
+// Build unprotected 802.11v BTM Response (Cat 10, Act 8) without FCS.
+// Target BSSID (6B) is included only when status == WNM_BSS_TM_ACCEPT (0).
+size_t kvrBuildBtmResponse(uint8_t *buf, size_t cap, const uint8_t own[6],
+                           const uint8_t bssid[6], uint8_t dialogToken,
+                           uint8_t status, uint8_t termDelay,
+                           const uint8_t *targetBssid) {
+  bool withTarget = (status == WNM_BSS_TM_ACCEPT && targetBssid != NULL);
+  if (withTarget && !kvrValidUnicastMac(targetBssid)) return 0;
+  size_t need = 29 + (withTarget ? 6 : 0);
+  if (cap < need || !kvrPutActionHdr(buf, cap, own, bssid, WLAN_ACTION_WNM,
+                                     WNM_BSS_TRANS_MGMT_RESP))
+    return 0;
+  buf[26] = dialogToken;
+  buf[27] = status;
+  buf[28] = termDelay;
+  if (withTarget) memcpy(buf + 29, targetBssid, 6);
+  return need;
+}
+
+// Score roam candidates combining BTM preference, signal strength, band/width,
+// and non-abridged/preferred flags. Excludes current/invalid/inconsistent BSSIDs
+// and BTM preference 0 (explicitly excluded by AP). Returns best index or -1.
+int kvrSelectRoamTarget(const uint8_t currentBssid[6],
+                        const struct RoamCandidate *cands, size_t count,
+                        int currentRssiDbm, int *outScore) {
+  if (outScore) *outScore = 0;
+  if (!cands || !count) return -1;
+  (void)currentRssiDbm;
+  int bestIdx = -1, bestScore = INT32_MIN;
+  for (size_t i = 0; i < count; i++) {
+    const struct RoamCandidate *c = &cands[i];
+    if (!kvrValidUnicastMac(c->bssid)) continue;
+    if (currentBssid && !memcmp(c->bssid, currentBssid, 6)) continue;
+    if (c->inconsistent || !c->channel) continue;
+    if (c->hasBtmPref && c->btmPref == 0) continue;
+    if (c->hasSignal && c->rssiDbm <= -95) continue;
+    int score = c->hasSignal ? (int)c->rssiDbm : -85;
+    if (c->channel >= 32) score += 15; // Prefer 5 GHz over 2.4 GHz.
+    if (c->width >= 80) score += 8;
+    else if (c->width >= 40) score += 4;
+    if (c->hasBtmPref) score += (int)c->btmPref / 4; // 0..63
+    if (c->preferred) score += 6;
+    if (c->fromBtm && !c->abridged) score += 3;
+    if (bestIdx < 0 || score > bestScore) {
+      bestIdx = (int)i;
+      bestScore = score;
+    }
+  }
+  if (bestIdx >= 0 && outScore) *outScore = bestScore;
+  return bestIdx;
+}
+
+static void kvrPrintMac(const uint8_t mac[6]);
+
+void kvrPrintRoamCandidateJson(const struct RoamCandidate *c, int score,
+                               int currentRssiDbm, const char *reason) {
+  if (!c) return;
+  printf("{\"type\":\"roam_candidate\",\"bssid\":\"");
+  kvrPrintMac(c->bssid);
+  printf("\",\"channel\":%u,\"width\":%u,\"rssi_dbm\":%d,\"has_signal\":%s,"
+         "\"btm_pref\":%d,\"from_btm\":%s,\"preferred\":%s,\"abridged\":%s,"
+         "\"score\":%d,\"current_rssi_dbm\":%d,\"reason\":\"%s\"}\n",
+         (unsigned)c->channel, (unsigned)c->width,
+         c->hasSignal ? (int)c->rssiDbm : -100,
+         c->hasSignal ? "true" : "false",
+         c->hasBtmPref ? (int)c->btmPref : -1,
+         c->fromBtm ? "true" : "false",
+         c->preferred ? "true" : "false",
+         c->abridged ? "true" : "false",
+         score, currentRssiDbm, reason ? reason : "roam");
 }
 
 // Parse unprotected Neighbor Report Response (category 5, action 5) IEs.
@@ -465,6 +615,87 @@ int kvrSelftest(void) {
     }
   }
   puts("PASS: kvr 10,000-iteration deterministic fuzz across all parsers");
+
+  // Active 11k Neighbor Report Request & 11v BTM Query/Response builders + pref subelem.
+  uint8_t tx[96];
+  const uint8_t ssid[] = "CorpWiFi";
+  KVR_TEST_CHECK(kvrBuildNeighborReq(tx, sizeof(tx), own, ap, 11, NULL, 0) == 27);
+  KVR_TEST_CHECK(tx[0] == 0xd0 && !memcmp(tx + 4, ap, 6) && !memcmp(tx + 10, own, 6) &&
+                 !memcmp(tx + 16, ap, 6) && tx[24] == WLAN_ACTION_RADIO_MEASUREMENT &&
+                 tx[25] == WLAN_RRM_NEIGHBOR_REPORT_REQUEST && tx[26] == 11);
+  KVR_TEST_CHECK(kvrBuildNeighborReq(tx, sizeof(tx), own, ap, 12, ssid, 8) == 37);
+  KVR_TEST_CHECK(tx[27] == WLAN_EID_SSID && tx[28] == 8 && !memcmp(tx + 29, ssid, 8));
+  uint8_t longSsid[33] = {0};
+  KVR_TEST_CHECK(kvrBuildNeighborReq(tx, sizeof(tx), own, ap, 12, longSsid, 32) == 61);
+  KVR_TEST_CHECK(kvrBuildNeighborReq(tx, sizeof(tx), own, ap, 12, longSsid, 33) == 0);
+  KVR_TEST_CHECK(kvrBuildNeighborReq(tx, 36, own, ap, 12, ssid, 8) == 0);
+  KVR_TEST_CHECK(kvrBuildNeighborReq(tx, 26, own, ap, 12, NULL, 0) == 0);
+  KVR_TEST_CHECK(kvrBuildNeighborReq(tx, sizeof(tx), own, ap, 12, NULL, 4) == 0);
+  KVR_TEST_CHECK(kvrBuildNeighborReq(NULL, sizeof(tx), own, ap, 12, NULL, 0) == 0);
+
+  KVR_TEST_CHECK(kvrBuildBtmQuery(tx, sizeof(tx), own, ap, 21, 1) == 28);
+  KVR_TEST_CHECK(tx[0] == 0xd0 && tx[24] == WLAN_ACTION_WNM &&
+                 tx[25] == WNM_BSS_TRANS_MGMT_QUERY && tx[26] == 21 && tx[27] == 1);
+  KVR_TEST_CHECK(kvrBuildBtmQuery(tx, 27, own, ap, 21, 1) == 0);
+  KVR_TEST_CHECK(kvrBuildBtmQuery(NULL, sizeof(tx), own, ap, 21, 1) == 0);
+
+  const uint8_t target[6] = {0x02, 0x22, 0x33, 0x44, 0x55, 0x66};
+  const uint8_t mcast[6] = {0x01, 0x22, 0x33, 0x44, 0x55, 0x66};
+  const uint8_t zeroMac[6] = {0};
+  KVR_TEST_CHECK(kvrBuildBtmResponse(tx, sizeof(tx), own, ap, 31, WNM_BSS_TM_ACCEPT, 0, target) == 35);
+  KVR_TEST_CHECK(tx[0] == 0xd0 && tx[24] == WLAN_ACTION_WNM &&
+                 tx[25] == WNM_BSS_TRANS_MGMT_RESP && tx[26] == 31 &&
+                 tx[27] == 0 && tx[28] == 0 && !memcmp(tx + 29, target, 6));
+  KVR_TEST_CHECK(kvrBuildBtmResponse(tx, 34, own, ap, 31, WNM_BSS_TM_ACCEPT, 0, target) == 0);
+  KVR_TEST_CHECK(kvrBuildBtmResponse(tx, sizeof(tx), own, ap, 31, WNM_BSS_TM_ACCEPT, 0, mcast) == 0);
+  KVR_TEST_CHECK(kvrBuildBtmResponse(tx, sizeof(tx), own, ap, 31, WNM_BSS_TM_ACCEPT, 0, zeroMac) == 0);
+  KVR_TEST_CHECK(kvrBuildBtmResponse(tx, sizeof(tx), own, ap, 32, WNM_BSS_TM_ACCEPT, 5, NULL) == 29);
+  KVR_TEST_CHECK(kvrBuildBtmResponse(tx, sizeof(tx), own, ap, 33, WNM_BSS_TM_REJECT_UNSPECIFIED, 0, target) == 29);
+  KVR_TEST_CHECK(kvrBuildBtmResponse(tx, sizeof(tx), own, ap, 34, WNM_BSS_TM_REJECT_NO_SUITABLE_CANDIDATES, 2, target) == 29);
+  KVR_TEST_CHECK(tx[27] == WNM_BSS_TM_REJECT_NO_SUITABLE_CANDIDATES && tx[28] == 2);
+  KVR_TEST_CHECK(kvrBuildBtmResponse(tx, 28, own, ap, 34, WNM_BSS_TM_REJECT_UNSPECIFIED, 0, NULL) == 0);
+
+  // Neighbor preference subelement (ID 3, len 1) parsing vs non-1-byte ignored.
+  uint8_t prefIe[16] = {0};
+  kvrTestPutNeighbor(prefIe, 2, 115, 36);
+  prefIe[13] = 3; prefIe[14] = 1; prefIe[15] = 200;
+  KVR_TEST_CHECK(kvrParseNeighborIe(prefIe, 16, &ni) == 1 && ni.hasPreference && ni.preference == 200);
+  prefIe[14] = 2;
+  KVR_TEST_CHECK(kvrParseNeighborIe(prefIe, 16, &ni) == 1 && !ni.hasPreference);
+
+  // Roam candidate scoring & exclusions.
+  struct RoamCandidate cands[6] = {0};
+  // 0: current AP (excluded despite high signal & pref)
+  memcpy(cands[0].bssid, ap, 6); cands[0].channel = 36; cands[0].width = 80;
+  cands[0].rssiDbm = -40; cands[0].hasSignal = true; cands[0].hasBtmPref = true; cands[0].btmPref = 255;
+  // 1: multicast BSSID (excluded)
+  memcpy(cands[1].bssid, mcast, 6); cands[1].channel = 36; cands[1].rssiDbm = -45; cands[1].hasSignal = true;
+  // 2: BTM preference 0 (excluded)
+  memcpy(cands[2].bssid, (const uint8_t[6]){2,1,1,1,1,2}, 6); cands[2].channel = 36;
+  cands[2].rssiDbm = -50; cands[2].hasSignal = true; cands[2].hasBtmPref = true; cands[2].btmPref = 0;
+  // 3: inconsistent candidate (excluded)
+  memcpy(cands[3].bssid, (const uint8_t[6]){2,1,1,1,1,3}, 6); cands[3].channel = 36; cands[3].inconsistent = true;
+  // 4: 2.4 GHz 20 MHz, -68 dBm, abridged BTM pref 80
+  memcpy(cands[4].bssid, (const uint8_t[6]){2,1,1,1,1,4}, 6); cands[4].channel = 6; cands[4].width = 20;
+  cands[4].rssiDbm = -68; cands[4].hasSignal = true; cands[4].fromBtm = true; cands[4].abridged = true;
+  cands[4].hasBtmPref = true; cands[4].btmPref = 80;
+  // 5: 5 GHz 80 MHz, -70 dBm, non-abridged preferred BTM pref 160 -> must win
+  memcpy(cands[5].bssid, target, 6); cands[5].channel = 36; cands[5].width = 80;
+  cands[5].rssiDbm = -70; cands[5].hasSignal = true; cands[5].fromBtm = true; cands[5].abridged = false;
+  cands[5].preferred = true; cands[5].hasBtmPref = true; cands[5].btmPref = 160;
+  int bestScore = 0;
+  KVR_TEST_CHECK(kvrSelectRoamTarget(ap, NULL, 0, -78, &bestScore) == -1);
+  KVR_TEST_CHECK(kvrSelectRoamTarget(ap, cands, 4, -78, &bestScore) == -1);
+  KVR_TEST_CHECK(kvrSelectRoamTarget(ap, cands, 6, -78, &bestScore) == 5 && bestScore > 0);
+  // Abridged vs non-abridged tiebreak with equal signal/band/width/pref.
+  cands[4] = cands[5];
+  memcpy(cands[4].bssid, (const uint8_t[6]){2,1,1,1,1,4}, 6);
+  cands[4].abridged = true;
+  int s4 = 0, s5 = 0;
+  KVR_TEST_CHECK(kvrSelectRoamTarget(ap, &cands[4], 1, -78, &s4) == 0);
+  KVR_TEST_CHECK(kvrSelectRoamTarget(ap, &cands[5], 1, -78, &s5) == 0);
+  KVR_TEST_CHECK(s5 > s4);
+  puts("PASS: kvr active 11k Req, 11v Query/Resp builders, preference subelem and roam candidate scoring");
   return 0;
 }
 

@@ -46,6 +46,7 @@
 #include "rtl8821a-tables.h"
 #include "t2u_kvr.h"
 #include "t2u_csa.h"
+#include "t2u_ft.h"
 
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 static volatile sig_atomic_t interrupted;
@@ -63,6 +64,13 @@ static bool ht40Test;
 static bool vhtTest, vht80Test; // vht40-* and vht80-* commands: fw40-* plus these.
 static bool autoTest; // connect and auto-bench: radioTest picks the access point and its mode.
 static bool dfsClientOptIn; // --dfs-client: STA join on DFS 5 GHz after hearing beacons (no-IR join).
+static bool roamRssiEnabled; // --roam-rssi DBM: active 11k/11v roaming below threshold.
+static int roamRssiThreshold;
+static bool ftOptIn; // --ft: require IEEE 802.11r FT AKM + MDIE.
+static struct { bool valid; uint8_t bssid[6]; unsigned channel; } roamHint;
+static struct FtCache activeFtCache;
+static uint8_t lastAssocRespIes[FT_MAX_IES_LEN];
+static size_t lastAssocRespIesLen;
 static uint64_t sessionReadyAt; // When this session's tunnel opened; 0 before that.
 static bool pairwiseRekeyTest;
 static bool qosReportTest;
@@ -136,7 +144,7 @@ static uint64_t monotonicMs(void) {
 }
 
 enum { SESSION_LINK_LOST = -1000, SESSION_CLEANUP_FAILED = -1001, SESSION_LEASE_LOST = -1002,
-       SESSION_SETUP_FAILED = -1003 };
+       SESSION_SETUP_FAILED = -1003, SESSION_ROAM_REQUESTED = -1004 };
 static int afterCleanup(int result, int cleanup) {
   if (cleanup >= 0) return result;
   // A teardown timeout/IO error must not become a retryable session failure.
@@ -1395,6 +1403,8 @@ struct Beacon {
   uint32_t vhtCapabilities;
   uint8_t htAmpdu, htMcs[16], htOperation[22], vhtOperation[5], wmmAc[4][4], wmmQosInfo;
   bool privacy, open, saeH2e, hasCachedPmkid, hasHt, hasHtOperation, hasVht, hasVhtOperation, hasWmm, qosEnabled, htEnabled;
+  bool hasMdie;
+  uint8_t mdid[MOBILITY_DOMAIN_ID_LEN], ftCapab;
   uint8_t cachedPmkid[16];
   int selectedKeyMgmt;
   unsigned selectedMfp;
@@ -1617,6 +1627,11 @@ static int decodeBeacon(const uint8_t *frame, size_t size, struct Beacon *beacon
         memcpy(beacon->rsnxe, frame + p, n + 2);
         beacon->rsnxeLength = (uint8_t)(n + 2);
       }
+    } else if (id == WLAN_EID_MOBILITY_DOMAIN) {
+      if (beacon->hasMdie || n != FT_MDIE_BODY_LEN) return -1;
+      beacon->hasMdie = true;
+      memcpy(beacon->mdid, frame + p + 2, MOBILITY_DOMAIN_ID_LEN);
+      beacon->ftCapab = frame[p + 4];
     } else if (id == 45 || id == 191 || id == 192) {
       if (decodeHt(id, frame + p + 2, n, beacon)) return -1;
     } else if (id == 221) {
@@ -1740,12 +1755,82 @@ static int ratePower(const struct Beacon *ap, unsigned rate, int index) {
 }
 
 static bool selectApSecurity(const struct Beacon *ap, int *outAkm, unsigned *outMfp, bool *outH2e);
+static uint8_t tdLookup(const uint8_t *ssid, uint8_t ssidLen);
 static size_t buildAssocRsnIe(const struct Beacon *ap, uint8_t out[64],
                               uint8_t rsnxeOut[8], size_t *rsnxeLen);
 static size_t oweAppendAssocReqIe(uint8_t *out, size_t cap);
 
+// Select AP security including IEEE 802.11r FT AKMs when MDIE is present (or required by --ft).
+static bool selectTargetSecurity(const struct Beacon *ap, int *outAkm, unsigned *outMfp, bool *outH2e) {
+  if (outAkm) *outAkm = 0;
+  if (outMfp) *outMfp = 0;
+  if (outH2e) *outH2e = false;
+  if (!ap) return false;
+  if (ap->hasMdie && !secCfg.openMode && !secCfg.oweMode && ap->privacy &&
+      ap->rsnLength && ap->rsnLength <= sizeof(ap->rsn) &&
+      (ap->capability & 1) && !(ap->bssid[0] & 1) &&
+      memcmp(ap->bssid, "\0\0\0\0\0\0", 6) && ap->rateCount &&
+      ap->rateCount <= sizeof(ap->rates) && ap->ssidLength <= sizeof(ap->ssid)) {
+    struct wpa_ie_data sec;
+    if (!wpa_parse_wpa_ie_rsn(ap->rsn, ap->rsnLength, &sec) &&
+        (sec.group_cipher & WPA_CIPHER_CCMP) &&
+        (sec.pairwise_cipher & WPA_CIPHER_CCMP)) {
+      bool apMfpr = (sec.capabilities & WPA_CAPABILITY_MFPR) != 0;
+      bool apMfpc = (sec.capabilities & WPA_CAPABILITY_MFPC) != 0;
+      bool pmfCompat = !(apMfpr && secCfg.pmfMode == PMF_OFF) &&
+                       !(secCfg.pmfMode == PMF_REQUIRED && !apMfpc && !apMfpr);
+      uint8_t td = tdLookup(ap->ssid, ap->ssidLength);
+      int ftAkm = pmfCompat ? ftSelectAkm(sec.key_mgmt, secCfg.hasPassphrase,
+                                          secCfg.eapMode != EAP_MODE_NONE,
+                                          secCfg.wpa3Mode, secCfg.openMode,
+                                          secCfg.oweMode, ap->hasMdie,
+                                          apMfpc, apMfpr, td) : 0;
+      if (ftAkm) {
+        unsigned mfp = 0;
+        if (ftAkm == WPA_KEY_MGMT_FT_SAE) {
+          if (secCfg.pmfMode == PMF_OFF || (!apMfpc && !apMfpr)) ftAkm = 0;
+          else mfp = 2;
+        } else if (ftAkm == WPA_KEY_MGMT_FT_IEEE8021X &&
+                   (td & TRANSITION_DISABLE_WPA3_ENTERPRISE)) {
+          if (secCfg.pmfMode == PMF_OFF || (!apMfpc && !apMfpr)) ftAkm = 0;
+          else mfp = 2;
+        } else if (secCfg.pmfMode == PMF_REQUIRED || apMfpr) {
+          mfp = 2;
+        } else if (secCfg.pmfMode == PMF_OPTIONAL && apMfpc) {
+          mfp = 1;
+        }
+        if (ftAkm && mfp && sec.mgmt_group_cipher &&
+            !(sec.mgmt_group_cipher & WPA_CIPHER_AES_128_CMAC))
+          ftAkm = 0;
+        if (ftAkm) {
+          bool h2e = (ftAkm == WPA_KEY_MGMT_FT_SAE) && (ap->rsnxeLength >= 3) &&
+                     ((ap->rsnxe[2] & 0x20) != 0);
+          if (outAkm) *outAkm = ftAkm;
+          if (outMfp) *outMfp = mfp;
+          if (outH2e) *outH2e = h2e;
+          return true;
+        }
+      }
+    }
+  }
+  if (ftOptIn) return false;
+  return selectApSecurity(ap, outAkm, outMfp, outH2e);
+}
+
+static size_t buildTargetRsnIe(const struct Beacon *ap, uint8_t out[64],
+                               uint8_t rsnxeOut[8], size_t *rsnxeLen) {
+  int akm = ap->selectedKeyMgmt;
+  unsigned mfp = ap->selectedMfp;
+  bool h2e = ap->saeH2e;
+  if (!akm && !selectTargetSecurity(ap, &akm, &mfp, &h2e)) return 0;
+  if (ftAkmSupported(akm))
+    return ftBuildRsnIe(akm, mfp, ap->hasCachedPmkid ? ap->cachedPmkid : NULL,
+                        h2e, out, rsnxeOut, rsnxeLen);
+  return buildAssocRsnIe(ap, out, rsnxeOut, rsnxeLen);
+}
+
 static bool supportedTarget(const struct Beacon *ap) {
-  if (!selectApSecurity(ap, NULL, NULL, NULL)) return false;
+  if (!selectTargetSecurity(ap, NULL, NULL, NULL)) return false;
   const uint8_t legacy[] = {2,4,11,22,12,18,24,36,48,72,96,108};
   bool lowest = false;
   for (unsigned i = 0; i < ap->rateCount; i++) {
@@ -1939,13 +2024,18 @@ static size_t managementFrame(uint8_t buffer[512], const struct Beacon *ap,
     if (!ap->open && !secCfg.openMode) {
       uint8_t rsn[64], rsnxe[8];
       size_t rsnxeLen = 0;
-      size_t rsnLen = buildAssocRsnIe(ap, rsn, rsnxe, &rsnxeLen);
+      size_t rsnLen = buildTargetRsnIe(ap, rsn, rsnxe, &rsnxeLen);
       if (!rsnLen || length + rsnLen + rsnxeLen > 460) return 0;
       memcpy(frame + length, rsn, rsnLen); length += rsnLen;
       if (rsnxeLen) { memcpy(frame + length, rsnxe, rsnxeLen); length += rsnxeLen; }
-      int oweAkm = ap->selectedKeyMgmt;
-      if (!oweAkm) (void)selectApSecurity(ap, &oweAkm, NULL, NULL);
-      if (oweAkm == WPA_KEY_MGMT_OWE) {
+      int targetAkm = ap->selectedKeyMgmt;
+      if (!targetAkm) (void)selectTargetSecurity(ap, &targetAkm, NULL, NULL);
+      if (ap->hasMdie && ftAkmSupported(targetAkm)) {
+        size_t mdLen = ftAppendMdie(frame + length, 460 - length, ap->mdid, ap->ftCapab);
+        if (!mdLen) return 0;
+        length += mdLen;
+      }
+      if (targetAkm == WPA_KEY_MGMT_OWE) {
         size_t oweLen = oweAppendAssocReqIe(frame + length, 460 - length);
         if (!oweLen) return 0;
         length += oweLen;
@@ -2168,7 +2258,17 @@ struct WpaSession {
   unsigned *firmwareBox;
   unsigned rssiAverage, rssiReports;
   uint64_t rssiSampledAt, rssiReportedAt;
-  bool rssiValid;
+  bool rssiValid, hasLastSignal;
+  int8_t lastSignalDbm;
+  struct RoamCandidate roamCands[16];
+  unsigned roamCandCount;
+  uint8_t roamDialogToken, roamTargetBssid[6], btmRespRaw[40];
+  unsigned roamTargetChannel;
+  uint64_t roamLastReqMs;
+  size_t btmRespRawLen;
+  bool roamRequested;
+  uint8_t ftPendingIes[FT_MAX_IES_LEN], ftPendingMd[MOBILITY_DOMAIN_ID_LEN];
+  size_t ftPendingIesLen;
   uint16_t activeCapability;
   uint8_t activeWmmAc[4][4];
   uint8_t activeProtection; // HT protection mode from the latest beacon.
@@ -2195,9 +2295,11 @@ struct WpaSession {
 };
 static void observePeerSignal(struct WpaSession *w, const struct RxRecord *rx,
                               bool accepted, uint64_t now) {
-  if (!w->ap->htFirmware || !accepted || rx->bad || rx->c2h || !rx->hasSignal ||
-      rx->signalDbm < -110 || rx->signalDbm >= 20 || now == UINT64_MAX ||
-      (w->rssiValid && now < w->rssiSampledAt)) return;
+  if (!accepted || rx->bad || rx->c2h || !rx->hasSignal ||
+      rx->signalDbm < -110 || rx->signalDbm >= 20 || now == UINT64_MAX) return;
+  w->lastSignalDbm = rx->signalDbm;
+  w->hasLastSignal = true;
+  if (!w->ap->htFirmware || (w->rssiValid && now < w->rssiSampledAt)) return;
   // Single-path normalized estimate, not calibrated dBm or a multi-path power sum.
   int value = 100 + rx->signalDbm;
   unsigned sample = (unsigned)(value < 1 ? 1 : value > 96 ? 96 : value) << 10;
@@ -2449,6 +2551,20 @@ static int wpaRemovePmkid(void *ctx, void *network, const uint8_t *bssid,
 static int startEapolSupplicant(struct WpaSession *w);
 static void stopEapolSupplicant(struct WpaSession *w);
 
+static int wpaUpdateFtIes(void *ctx, const uint8_t *md, const uint8_t *ies, size_t len) {
+  struct WpaSession *w = ctx;
+  if (!w || !md || (!ies && len) || len > sizeof(w->ftPendingIes)) return -1;
+  memcpy(w->ftPendingMd, md, MOBILITY_DOMAIN_ID_LEN);
+  if (len) memcpy(w->ftPendingIes, ies, len);
+  w->ftPendingIesLen = len;
+  return 0;
+}
+
+static int wpaMarkAuthenticated(void *ctx, const uint8_t *targetAp) {
+  (void)ctx; (void)targetAp;
+  return 0;
+}
+
 static int startWpa(struct WpaSession *w, const struct Beacon *ap, const uint8_t own[6],
                     const uint8_t pmk[32], uint64_t now) {
   if (!supportedTarget(ap)) return -1;
@@ -2466,7 +2582,7 @@ static int startWpa(struct WpaSession *w, const struct Beacon *ap, const uint8_t
   int akm = ap->selectedKeyMgmt;
   unsigned mfp = ap->selectedMfp;
   bool h2e = ap->saeH2e;
-  if (!akm && !selectApSecurity(ap, &akm, &mfp, &h2e)) return -1;
+  if (!akm && !selectTargetSecurity(ap, &akm, &mfp, &h2e)) return -1;
   w->pmfActive = mfp > 0;
   struct wpa_sm_ctx *ctx = calloc(1, sizeof(*ctx));
   if (!ctx) return -1;
@@ -2476,7 +2592,8 @@ static int startWpa(struct WpaSession *w, const struct Beacon *ap, const uint8_t
     .get_beacon_ie=wpaBeaconIe, .cancel_auth_timeout=wpaCancelTimeout,
     .alloc_eapol=wpaAllocEapol, .mlme_setprotection=wpaProtect,
     .add_pmkid=wpaAddPmkid, .remove_pmkid=wpaRemovePmkid,
-    .transition_disable=wpaTransitionDisable};
+    .transition_disable=wpaTransitionDisable,
+    .update_ft_ies=wpaUpdateFtIes, .mark_authenticated=wpaMarkAuthenticated};
   w->sm = wpa_sm_init(ctx);
   if (!w->sm) { free(ctx); return -1; }
   const struct {enum wpa_sm_conf_params key; unsigned value;} params[] = {
@@ -2507,11 +2624,14 @@ static int startWpa(struct WpaSession *w, const struct Beacon *ap, const uint8_t
     }
   }
   uint8_t rsn[64], rsnxe[8]; size_t rsnxeLen = 0;
-  size_t rsnLen = buildAssocRsnIe(ap, rsn, rsnxe, &rsnxeLen);
+  size_t rsnLen = buildTargetRsnIe(ap, rsn, rsnxe, &rsnxeLen);
   if (wpaBeaconIe(w) || !rsnLen || wpa_sm_set_assoc_wpa_ie(w->sm, rsn, rsnLen)) goto fail;
   if (ap->rsnxeLength && wpa_sm_set_ap_rsnxe(w->sm, ap->rsnxe, ap->rsnxeLength)) goto fail;
   if (rsnxeLen && wpa_sm_set_assoc_rsnxe(w->sm, rsnxe, rsnxeLen)) goto fail;
-  if ((akm == WPA_KEY_MGMT_IEEE8021X || akm == WPA_KEY_MGMT_IEEE8021X_SHA256) &&
+  if (ftAkmSupported(akm) && lastAssocRespIesLen)
+    (void)wpa_sm_set_ft_params(w->sm, lastAssocRespIes, lastAssocRespIesLen);
+  if ((akm == WPA_KEY_MGMT_IEEE8021X || akm == WPA_KEY_MGMT_IEEE8021X_SHA256 ||
+       akm == WPA_KEY_MGMT_FT_IEEE8021X) &&
       !(pmk && ap->hasCachedPmkid) && startEapolSupplicant(w)) goto fail;
   wpa_sm_notify_assoc(w->sm, ap->bssid);
   return 0;
@@ -2999,21 +3119,147 @@ static void baSummary(const struct WpaSession *w, char text[480]) {
 static bool bipVerify(struct WpaSession *w, const uint8_t *frame, size_t length);
 static size_t ccmpMgmtDecrypt(struct WpaSession *w, const uint8_t *frame,
                               size_t length, uint8_t out[4096]);
+static bool ccmpMgmtHeader(const uint8_t *frame, size_t length, uint64_t pn,
+                           uint8_t aad[22], uint8_t nonce[13]);
 static size_t ccmpMgmtEncrypt(struct WpaSession *w, const uint8_t *mgmtNoFcs,
                               size_t mgmtLen, uint8_t buffer[4096], unsigned queue);
 static bool isRobustActionCategory(uint8_t cat);
 static bool queueSaQueryResponse(struct WpaSession *w, const uint8_t *plainMgmt, size_t lenWithFcs);
 
-static void receiveKvrAction(const struct WpaSession *w, const uint8_t *frame, size_t length) {
-  if (!w || !w->ap || !jsonOutput) return;
+static void kvrUpsertCandidate(struct WpaSession *w, const struct NeighborInfo *n,
+                               bool fromBtm, bool abridged, bool preferred) {
+  if (!w || !n || n->inconsistent || !n->channel) return;
+  if (w->ap && !memcmp(n->bssid, w->ap->bssid, 6)) return;
+  struct RoamCandidate *slot = NULL;
+  for (unsigned i = 0; i < w->roamCandCount; i++) {
+    if (!memcmp(w->roamCands[i].bssid, n->bssid, 6)) { slot = &w->roamCands[i]; break; }
+  }
+  if (!slot) {
+    if (w->roamCandCount >= COUNT(w->roamCands)) return;
+    slot = &w->roamCands[w->roamCandCount++];
+    memset(slot, 0, sizeof(*slot));
+    memcpy(slot->bssid, n->bssid, 6);
+  }
+  slot->channel = n->channel;
+  slot->opClass = n->opClass;
+  slot->bssidInfo = n->bssidInfo;
+  slot->inconsistent = n->inconsistent;
+  if (n->hasPreference) { slot->btmPref = n->preference; slot->hasBtmPref = true; }
+  if (fromBtm) {
+    slot->fromBtm = true;
+    slot->abridged = abridged;
+    slot->preferred = preferred;
+  }
+}
+
+static size_t kvrPrepareMgmtTx(struct WpaSession *w, const uint8_t *raw, size_t rawLen,
+                               uint8_t out[4096]) {
+  if (!w || !w->ap || !raw || rawLen < 26 || rawLen > 3900) return 0;
+  if (w->pmfActive && w->keySet[4])
+    return ccmpMgmtEncrypt(w, raw, rawLen, out, 18);
+  memset(out, 0, 40);
+  memcpy(out + 40, raw, rawLen);
+  txDescriptor(out, rawLen, w->ap->channel, 18);
+  return 40 + rawLen;
+}
+
+static int kvrSendAction(libusb_device_handle *usb, struct WpaSession *w,
+                         const uint8_t *raw, size_t rawLen) {
+  if (!usb || !w) return LIBUSB_ERROR_INVALID_PARAM;
+  uint8_t tx[4096];
+  size_t n = kvrPrepareMgmtTx(w, raw, rawLen, tx);
+  if (!n) return LIBUSB_ERROR_INVALID_PARAM;
+  int r = transmitFrame(usb, 0x09, tx, n);
+  forced_memzero(tx, n);
+  return r;
+}
+
+static int serviceStaRoam(libusb_device_handle *usb, struct WpaSession *w, uint64_t now) {
+  if (!w || !w->ap) return 0;
+  if (w->btmRespRawLen) {
+    int r = (staCsaQuiet(&w->csa) || w->dfsBeaconWait) ? 0 :
+            kvrSendAction(usb, w, w->btmRespRaw, w->btmRespRawLen);
+    if (r < 0) return r;
+    if (!staCsaQuiet(&w->csa) && !w->dfsBeaconWait) {
+      forced_memzero(w->btmRespRaw, sizeof(w->btmRespRaw));
+      w->btmRespRawLen = 0;
+    }
+  }
+  if (!roamRssiEnabled || w->state != WPA_COMPLETED || !w->hasLastSignal ||
+      w->lastSignalDbm >= roamRssiThreshold || staCsaQuiet(&w->csa) ||
+      w->dfsBeaconWait || now == UINT64_MAX)
+    return 0;
+  if (!w->roamLastReqMs || now - w->roamLastReqMs >= 10000) {
+    uint8_t req[96];
+    uint8_t tok = ++w->roamDialogToken;
+    if (!tok) tok = ++w->roamDialogToken;
+    size_t nrLen = kvrBuildNeighborReq(req, sizeof(req), w->own, w->ap->bssid,
+                                       tok, w->ap->ssid, w->ap->ssidLength);
+    if (nrLen) {
+      int r = kvrSendAction(usb, w, req, nrLen);
+      if (r < 0) return r;
+    }
+    size_t qLen = kvrBuildBtmQuery(req, sizeof(req), w->own, w->ap->bssid, tok, 1);
+    if (qLen) {
+      int r = kvrSendAction(usb, w, req, qLen);
+      if (r < 0) return r;
+    }
+    w->roamLastReqMs = now;
+  }
+  if (!w->roamRequested && w->roamCandCount) {
+    int score = 0;
+    int idx = kvrSelectRoamTarget(w->ap->bssid, w->roamCands, w->roamCandCount,
+                                  w->lastSignalDbm, &score);
+    if (idx >= 0) {
+      const struct RoamCandidate *best = &w->roamCands[idx];
+      if (jsonOutput) kvrPrintRoamCandidateJson(best, score, w->lastSignalDbm, "low_rssi");
+      memcpy(w->roamTargetBssid, best->bssid, 6);
+      w->roamTargetChannel = best->channel;
+      w->roamRequested = true;
+    }
+  }
+  return 0;
+}
+
+static void receiveKvrAction(struct WpaSession *w, const uint8_t *frame, size_t length) {
+  if (!w || !w->ap || (!jsonOutput && !roamRssiEnabled)) return;
   struct BtmInfo btm;
-  if (kvrParseBtmRequest(frame, length, w->own, w->ap->bssid, &btm))
-    kvrPrintBtmJson(&btm);
+  if (kvrParseBtmRequest(frame, length, w->own, w->ap->bssid, &btm)) {
+    if (jsonOutput) kvrPrintBtmJson(&btm);
+    bool abridged = (btm.mode & WNM_BSS_TM_REQ_ABRIDGED) != 0;
+    bool preferred = (btm.mode & WNM_BSS_TM_REQ_PREF_CAND_LIST_INCLUDED) != 0;
+    for (unsigned i = 0; i < btm.parsedCandidates && i < KVR_MAX_NEIGHBORS; i++)
+      kvrUpsertCandidate(w, &btm.candidates[i], true, abridged, preferred);
+    if (roamRssiEnabled) {
+      int curRssi = w->hasLastSignal ? (int)w->lastSignalDbm : -100;
+      int score = 0;
+      int idx = kvrSelectRoamTarget(w->ap->bssid, w->roamCands, w->roamCandCount,
+                                    curRssi, &score);
+      if (idx >= 0) {
+        const struct RoamCandidate *best = &w->roamCands[idx];
+        w->btmRespRawLen = kvrBuildBtmResponse(w->btmRespRaw, sizeof(w->btmRespRaw),
+                                               w->own, w->ap->bssid, btm.dialogToken,
+                                               WNM_BSS_TM_ACCEPT, 0, best->bssid);
+        if (jsonOutput) kvrPrintRoamCandidateJson(best, score, curRssi, "btm_request");
+        memcpy(w->roamTargetBssid, best->bssid, 6);
+        w->roamTargetChannel = best->channel;
+        w->roamRequested = true;
+      } else {
+        w->btmRespRawLen = kvrBuildBtmResponse(w->btmRespRaw, sizeof(w->btmRespRaw),
+                                               w->own, w->ap->bssid, btm.dialogToken,
+                                               WNM_BSS_TM_REJECT_NO_SUITABLE_CANDIDATES,
+                                               0, NULL);
+      }
+    }
+  }
   struct NeighborInfo neighbors[KVR_MAX_NEIGHBORS];
   unsigned truncated = 0;
   unsigned count = kvrParseNeighborFrame(frame, length, w->own, w->ap->bssid,
                                          neighbors, &truncated);
-  for (unsigned i = 0; i < count; i++) kvrPrintNeighborJson(&neighbors[i]);
+  for (unsigned i = 0; i < count; i++) {
+    if (jsonOutput) kvrPrintNeighborJson(&neighbors[i]);
+    kvrUpsertCandidate(w, &neighbors[i], false, false, false);
+  }
 }
 
 static size_t receiveWpa(struct WpaSession *w, const uint8_t *frame, size_t length,
@@ -6881,7 +7127,52 @@ done:
   forced_memzero(&w, sizeof(w));
   forced_memzero(&apTx, sizeof(apTx));
   if (!rc) puts("PASS: receiveWpa drops spoofed unprotected 11k/11v and parses CCMP-protected frames on PMF links");
-  return rc;
+  if (rc) return rc;
+  // Verify active 11k Req, 11v Query, and 11v Resp wrap with CCMP when PMF is active,
+  // and remain plaintext with valid descriptor when PMF is off.
+  struct WpaSession sta = {.ap=&ap, .pmfActive=true};
+  struct WpaSession apRx = {.ap=&ap, .pmfActive=true};
+  memcpy(sta.own, own, 6); memcpy(apRx.own, ap.bssid, 6);
+  memset(sta.keys[4], 0x42, 16); sta.keySet[4] = true;
+  memset(apRx.keys[4], 0x42, 16); apRx.keySet[4] = true;
+  // Swap addresses in apRx's check helper by decrypting with a matching session view.
+  struct WpaSession peerDec = {.ap=&ap, .pmfActive=true};
+  struct Beacon staAsPeer = {.bssid={0x02,0x11,0x22,0x33,0x44,0x55}, .channel=36};
+  peerDec.ap = &staAsPeer; memcpy(peerDec.own, ap.bssid, 6);
+  memset(peerDec.keys[4], 0x42, 16); peerDec.keySet[4] = true;
+  const uint8_t target[6] = {0x02,0x22,0x33,0x44,0x55,0x66};
+  uint8_t rawActs[3][64];
+  size_t rawLens[3] = {
+    kvrBuildNeighborReq(rawActs[0], sizeof(rawActs[0]), own, ap.bssid, 5, (const uint8_t *)"Lab", 3),
+    kvrBuildBtmQuery(rawActs[1], sizeof(rawActs[1]), own, ap.bssid, 6, 1),
+    kvrBuildBtmResponse(rawActs[2], sizeof(rawActs[2]), own, ap.bssid, 7, WNM_BSS_TM_ACCEPT, 0, target)
+  };
+  for (unsigned i = 0; i < 3; i++) {
+    if (!rawLens[i]) return 1;
+    size_t txLen = kvrPrepareMgmtTx(&sta, rawActs[i], rawLens[i], enc);
+    if (txLen != 40 + rawLens[i] + 16 || !(enc[41] & 0x40)) return 1;
+    const uint8_t *wf = enc + 40;
+    const uint8_t *iv = wf + 24;
+    if (iv[2] || iv[3] != 0x20) return 1;
+    uint64_t pn = iv[0] | ((uint64_t)iv[1] << 8);
+    for (unsigned j = 2; j < 6; j++) pn |= (uint64_t)iv[j + 2] << (8 * j);
+    uint8_t aad[22], nonce[13], tag[8];
+    size_t bodyLen = rawLens[i] - 24;
+    if (!ccmpMgmtHeader(wf, 24, pn, aad, nonce)) return 1;
+    memcpy(tag, wf + 24 + 8 + bodyLen, 8);
+    if (ccm(false, sta.keys[4], nonce, aad, sizeof(aad), iv + 8, bodyLen, plain, tag) ||
+        memcmp(plain, rawActs[i] + 24, bodyLen))
+      return 1;
+  }
+  sta.pmfActive = false;
+  size_t ptLen = kvrPrepareMgmtTx(&sta, rawActs[0], rawLens[0], enc);
+  if (ptLen != 40 + rawLens[0] || (enc[41] & 0x40) ||
+      memcmp(enc + 40, rawActs[0], rawLens[0])) return 1;
+  forced_memzero(&sta, sizeof(sta));
+  forced_memzero(&apRx, sizeof(apRx));
+  forced_memzero(&peerDec, sizeof(peerDec));
+  puts("PASS: active 11k Req / 11v Query / 11v Resp CCMP-protected under PMF and plaintext otherwise");
+  return 0;
 }
 
 static int securitySelftest(void);
@@ -7877,7 +8168,7 @@ static int selftest(void) {
     (void)decodeBeacon(record, length, &beacon);
   }
   puts("PASS: conditional radio tables, RX descriptor bounds and beacon IE bounds");
-  return phyDmSelftest() || hwAccelSelftest() || ipv6Selftest() || modesSelftest() || monitorSelftest() || monTxSelftest() || securitySelftest() || ccmpSelftest() || throughputSelftest() || nd6Selftest() || dhcpSelftest() || leaseSelftest() || ipSelftest() || benchSelftest() || blockAckSelftest() || txBlockAckSelftest() || wpaSelftest() || kvrSelftest() || kvrPmfSelftest() || sidecarSelftest();
+  return phyDmSelftest() || hwAccelSelftest() || ipv6Selftest() || modesSelftest() || monitorSelftest() || monTxSelftest() || securitySelftest() || ccmpSelftest() || throughputSelftest() || nd6Selftest() || dhcpSelftest() || leaseSelftest() || ipSelftest() || benchSelftest() || blockAckSelftest() || txBlockAckSelftest() || wpaSelftest() || kvrSelftest() || kvrPmfSelftest() || ftSelftest() || sidecarSelftest();
 }
 
 static bool removed; // Set by rxFailure; cleared by any register success or a reopen.
@@ -8819,6 +9110,12 @@ static int exchangeManagement(libusb_device_handle *usb, struct Beacon *ap,
           return LIBUSB_ERROR_ACCESS;
         }
         if (response == 1) {
+          if (association && ap->hasMdie && rx.length > 34) {
+            size_t ieLen = rx.length - 34;
+            if (ieLen > sizeof(lastAssocRespIes)) ieLen = sizeof(lastAssocRespIes);
+            memcpy(lastAssocRespIes, rx.frame + 30, ieLen);
+            lastAssocRespIesLen = ieLen;
+          }
           if (association && ap->selectedKeyMgmt == WPA_KEY_MGMT_OWE &&
               oweProcessAssocResp(ap, rx.frame, rx.length)) {
             fputs("OWE association response validation/key derivation failed\n", stderr);
@@ -9290,6 +9587,14 @@ rxWait:
       if (rx.bad || rx.c2h) continue;
       size_t decodedLength = receiveManaged(w, &rx, decoded);
       if ((result = serviceStaCsa(usb, efuse, w, monotonicMs())) < 0) goto done;
+      if ((result = serviceStaRoam(usb, w, monotonicMs())) < 0) goto done;
+      if (w->roamRequested && autoTest && tunnel.reuse) {
+        memcpy(roamHint.bssid, w->roamTargetBssid, 6);
+        roamHint.channel = w->roamTargetChannel;
+        roamHint.valid = true;
+        result = SESSION_ROAM_REQUESTED;
+        goto done;
+      }
       result = flushFirmwareRssi(usb, w);
       if (result == LIBUSB_ERROR_TIMEOUT) {
         fputs("warning: firmware RSSI mailbox timed out; continuing session\n", stderr);
@@ -9721,6 +10026,7 @@ static int wpaTest(libusb_device_handle *usb, const struct Beacon *ap,
           puts("PASS: new pairwise key installed after request; testing protected data next");
         }
         printf("PASS: %s four-way handshake completed; volatile pairwise/group%s keys derived\n",
+               ftAkmSupported(ap->selectedKeyMgmt) ? ftAkmName(ap->selectedKeyMgmt) :
                ap->selectedKeyMgmt == WPA_KEY_MGMT_SAE ? "WPA3-SAE" :
                ap->selectedKeyMgmt == WPA_KEY_MGMT_OWE ? "OWE" :
                (ap->selectedKeyMgmt == WPA_KEY_MGMT_IEEE8021X || ap->selectedKeyMgmt == WPA_KEY_MGMT_IEEE8021X_SHA256) ? "802.1X" : "WPA2",
@@ -9798,7 +10104,7 @@ static int joinTest(libusb_device_handle *usb, const uint8_t efuse[512], const s
   ap->htShortGi = htSgiTest;
   if (!supportedTarget(ap)) return LIBUSB_ERROR_NOT_SUPPORTED;
   ap->open = secCfg.openMode;
-  if (!ap->open && !selectApSecurity(ap, &ap->selectedKeyMgmt, &ap->selectedMfp, &ap->saeH2e))
+  if (!ap->open && !selectTargetSecurity(ap, &ap->selectedKeyMgmt, &ap->selectedMfp, &ap->saeH2e))
     return LIBUSB_ERROR_NOT_SUPPORTED;
   if (ap->ht40 && !htTest) return LIBUSB_ERROR_NOT_SUPPORTED;
   unsigned htPowerCh = ap->channel;
@@ -9943,6 +10249,8 @@ static int joinTest(libusb_device_handle *usb, const uint8_t efuse[512], const s
   hasPendingSaePmkid = false;
   oweClearPending();
   ap->hasCachedPmkid = false;
+  lastAssocRespIesLen = 0;
+  ftCacheClear(&activeFtCache);
   if (!ap->open && pmksaCacheLookup(ap->bssid, ap->ssid, ap->ssidLength,
                                     ap->selectedKeyMgmt, cachedPmk, cachedPmkid, monotonicMs())) {
     if (ap->selectedKeyMgmt == WPA_KEY_MGMT_PSK || ap->selectedKeyMgmt == WPA_KEY_MGMT_PSK_SHA256) {
@@ -9978,6 +10286,14 @@ static int joinTest(libusb_device_handle *usb, const uint8_t efuse[512], const s
   }
   if (result == 0) {
     result = exchangeManagement(usb, ap, own, true);
+    if (result == 0 && !ap->open && ap->hasMdie &&
+        ftAkmSupported(ap->selectedKeyMgmt) && pmk && lastAssocRespIesLen) {
+      if (ftCacheDeriveInitial(&activeFtCache, pmk, 32, ap->ssid, ap->ssidLength,
+                               own, ap->bssid, ap->selectedKeyMgmt,
+                               lastAssocRespIes, lastAssocRespIesLen) == 0)
+        printf("PASS: 802.11r FT mobility domain cached (%s)\n",
+               ftAkmName(ap->selectedKeyMgmt));
+    }
     if (result == 0 && !ap->open && ap->selectedKeyMgmt == WPA_KEY_MGMT_OWE) {
       bool reusedOwe = false;
       if (!oweConsumePending(saePmk, pendingSaePmkid, &reusedOwe)) {
@@ -10051,6 +10367,9 @@ static int joinTest(libusb_device_handle *usb, const uint8_t efuse[512], const s
       pmksaCacheRemove(ap->bssid, ap->ssid, ap->ssidLength, ap->selectedKeyMgmt,
                        ap->hasCachedPmkid ? ap->cachedPmkid : NULL);
     oweClearPending();
+    ftCacheClear(&activeFtCache);
+    forced_memzero(lastAssocRespIes, sizeof(lastAssocRespIes));
+    lastAssocRespIesLen = 0;
     forced_memzero(saePmk, sizeof(saePmk));
     forced_memzero(pendingSaePmkid, sizeof(pendingSaePmkid));
     hasPendingSaePmkid = false;
@@ -11002,6 +11321,16 @@ static int radioTest(libusb_device_handle *usb, const uint8_t efuse[512], const 
       if (best < 0 || (seen[i].hasSignal && (!seen[best].hasSignal ||
           seen[i].signalDbm > seen[best].signalDbm))) best = (int)i;
     }
+    if (autoTest && roamHint.valid) {
+      for (unsigned i = 0; i < seenCount; i++) {
+        if (!memcmp(seen[i].bssid, roamHint.bssid, 6) &&
+            autoScore(&seen[i], *autoFailures(seen[i].bssid)) > INT_MIN) {
+          best = (int)i;
+          break;
+        }
+      }
+      memset(&roamHint, 0, sizeof(roamHint));
+    }
     if (autoTest && best < 0 && autoFailed[0].count) { // Every AP failed three times: start over.
       memset(autoFailed, 0, sizeof(autoFailed));
       return LIBUSB_ERROR_TIMEOUT;
@@ -11348,7 +11677,7 @@ static void printUsage(FILE *stream, const char *program) {
   fputs("Global flags: --json (NDJSON telemetry), --mac random|XX:XX:XX:XX:XX:XX (custom MAC), --passphrase-fd N (pipe/socketpair secret input), --hw-crypto (HW AES CAM)\n", stream);
   fputs("Sidecar flags (STA session commands only): --monitor-pcap PATH (DLT 127 Radiotap pcap of STA RX + EAPOL/SW TX, O_CREAT|O_TRUNC|O_NOFOLLOW 0600; never '-') and --keylog PATH (0600 Wireshark 80211_keys UAT file with own-session PMK)\n", stream);
   fputs("AP flags (ap-local/ap-test/ap-share-test/p2p-go): --ap-width 20|40|40+|40-|80 (5G VHT80=433Mbps), --open, --wpa3, --wpa2-wpa3, --pmf optional|required|off, --csa SECONDS:CHANNEL (announce IE 37 and switch), --hw-crypto, --mac\n", stream);
-  fputs("Association commands accept --bssid MAC, --open (open Wi-Fi), --wpa3 (SAE), --owe (RFC 8110 Enhanced Open), --pmf optional|required|off, --hw-crypto (HW AES CAM), and 802.1X: --eap peap|ttls|tls --identity USER [--anon-identity ID] [--ca-cert PATH|--no-ca-verify] [--client-cert PATH --private-key PATH] [--phase2 STR]\n", stream);
+  fputs("Association commands accept --bssid MAC, --open (open Wi-Fi), --wpa3 (SAE), --owe (RFC 8110 Enhanced Open), --ft (802.11r Fast BSS Transition), --roam-rssi DBM (active 11k/11v roaming below threshold, -95..-20), --pmf optional|required|off, --hw-crypto (HW AES CAM), and 802.1X: --eap peap|ttls|tls --identity USER [--anon-identity ID] [--ca-cert PATH|--no-ca-verify] [--client-cert PATH --private-key PATH] [--phase2 STR]\n", stream);
   fputs("Tunnel/connect commands also accept --default-route (split /1 IPv4+IPv6 default route) and --dns auto|IP1[,IP2] (session-scoped macOS DNS)\n", stream);
   fputs("ibss FILE SSID CHANNEL [SECONDS]: start an IEEE 802.11 IBSS (Ad-Hoc) network (192.168.78.1 ARP/ICMP responder)\n", stream);
   fputs("p2p-scan FILE [SECONDS]: active Wi-Fi Direct P2P discovery on social channels 1, 6, 11\n", stream);
@@ -11431,6 +11760,16 @@ int main(int argc, char **argv) {
         i += 2;
       } else if (!endFlags && !strcmp(argv[i], "--dfs-client")) {
         dfsClientOptIn = true; i++;
+      } else if (!endFlags && !strcmp(argv[i], "--ft")) {
+        ftOptIn = true; i++;
+      } else if (!endFlags && !strcmp(argv[i], "--roam-rssi")) {
+        if (i + 1 >= argc) return 2;
+        const char *val = argv[i + 1];
+        size_t startIdx = (val[0] == '-') ? 1 : 0;
+        if (!(val[startIdx] >= '0' && val[startIdx] <= '9')) return 2;
+        char *end; long dbm = strtol(val, &end, 10);
+        if (*end || dbm < -95 || dbm > -20) return 2;
+        roamRssiEnabled = true; roamRssiThreshold = (int)dbm; i += 2;
       } else {
         argv[out++] = argv[i++];
       }
@@ -11512,6 +11851,7 @@ int main(int argc, char **argv) {
     argc = out;
   }
   if (secCfg.openMode && (secCfg.wpa3Mode || secCfg.oweMode || secCfg.eapMode != EAP_MODE_NONE)) return 2;
+  if (ftOptIn && (secCfg.openMode || secCfg.oweMode)) return 2;
   if (secCfg.wpa3Mode && (secCfg.oweMode || secCfg.eapMode != EAP_MODE_NONE || secCfg.pmfMode == PMF_OFF)) return 2;
   if (secCfg.oweMode && (secCfg.eapMode != EAP_MODE_NONE || secCfg.pmfMode == PMF_OFF)) return 2;
   if (secCfg.eapMode != EAP_MODE_NONE) {
@@ -11531,6 +11871,16 @@ int main(int argc, char **argv) {
     const char *cmd = argv[1];
     bool staCmd = !strcmp(cmd, "connect") || !strcmp(cmd, "fw-connect") || !strcmp(cmd, "fw40-connect") ||
       !strcmp(cmd, "fw-tunnel-test") || !strcmp(cmd, "ip-test") || !strcmp(cmd, "tunnel-test");
+    if (!staCmd) return 2;
+  }
+  if (ftOptIn || roamRssiEnabled) {
+    const char *cmd = argv[1];
+    bool staCmd = !strcmp(cmd, "connect") || !strcmp(cmd, "fw-connect") || !strcmp(cmd, "fw40-connect") ||
+      !strcmp(cmd, "fw-tunnel-test") || !strcmp(cmd, "fw-tunnel-reconnect-test") ||
+      !strcmp(cmd, "ip-test") || !strcmp(cmd, "tunnel-test") || !strcmp(cmd, "tunnel-reconnect-test") ||
+      !strcmp(cmd, "data-test") || !strcmp(cmd, "wpa-test") || !strcmp(cmd, "renew-test") ||
+      !strcmp(cmd, "reconnect-test") || !strcmp(cmd, "rekey-test") || !strcmp(cmd, "qos-test") ||
+      !strcmp(cmd, "ht-test");
     if (!staCmd) return 2;
   }
   if (argc >= 5 && !strcmp(argv[1], "inject") && !strcmp(argv[argc - 1], "--ack")) {
@@ -11989,6 +12339,10 @@ int main(int argc, char **argv) {
           puts("connect: setup failed; trying again with a simpler mode or another access point");
           continue;
         }
+        if (result == SESSION_ROAM_REQUESTED && poweredDown && !interrupted && fwConnect) {
+          puts("connect: roaming to selected 11k/11v candidate");
+          continue;
+        }
         if (!reconnectMode) break;
         printf("reconnect progress: attempt=%u successful_sessions=%u mode=%s result=%d powered_down=%s\n",
                attempts, successes, fwConnect ? "maintained" : "two-session-test", result, poweredDown ? "yes" : "no");
@@ -12065,6 +12419,9 @@ done:
   if (openCapture) result = afterCleanup(result, captureClose(&monitor));
   pmksaCacheClear();
   oweClearPending();
+  ftCacheClear(&activeFtCache);
+  forced_memzero(lastAssocRespIes, sizeof(lastAssocRespIes));
+  lastAssocRespIesLen = 0;
   tdClear();
   forced_memzero(pmk, sizeof(pmk));
   forced_memzero(&secCfg, sizeof(secCfg));
@@ -12073,6 +12430,7 @@ done:
                          result == SESSION_LEASE_LOST ? "DHCP lease lost" :
                          result == SESSION_CLEANUP_FAILED ? "cleanup failed" :
                          result == SESSION_SETUP_FAILED ? "capture setup failed" :
+                         result == SESSION_ROAM_REQUESTED ? "roam requested" :
                          libusb_error_name(result));
   if (tunnel.bench) benchReport(); // Always the last line.
   return result < 0 ? 1 : 0;
