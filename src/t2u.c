@@ -5077,6 +5077,7 @@ static size_t apDhcpReply(const struct ApSession *s, struct ApLease *state,
 }
 
 #include "t2u_repeater.h"
+#include "t2u_mesh.h"
 
 struct Gateway {
   uint8_t mac[6];
@@ -8347,7 +8348,7 @@ static int selftest(void) {
     (void)decodeBeacon(record, length, &beacon);
   }
   puts("PASS: conditional radio tables, RX descriptor bounds and beacon IE bounds");
-  return phyDmSelftest() || hwAccelSelftest() || ipv6Selftest() || modesSelftest() || monitorSelftest() || monTxSelftest() || securitySelftest() || ccmpSelftest() || psDefragSelftest() || throughputSelftest() || nd6Selftest() || dhcpSelftest() || leaseSelftest() || ipSelftest() || benchSelftest() || blockAckSelftest() || txBlockAckSelftest() || wpaSelftest() || kvrSelftest() || kvrPmfSelftest() || ftSelftest() || sidecarSelftest() || tdlsAnqpSelftest() || repeaterSelftest();
+  return phyDmSelftest() || hwAccelSelftest() || ipv6Selftest() || modesSelftest() || monitorSelftest() || monTxSelftest() || securitySelftest() || ccmpSelftest() || psDefragSelftest() || throughputSelftest() || nd6Selftest() || dhcpSelftest() || leaseSelftest() || ipSelftest() || benchSelftest() || blockAckSelftest() || txBlockAckSelftest() || wpaSelftest() || kvrSelftest() || kvrPmfSelftest() || ftSelftest() || sidecarSelftest() || tdlsAnqpSelftest() || repeaterSelftest() || meshSelftest();
 }
 
 static bool removed; // Set by rxFailure; cleared by any register success or a reopen.
@@ -11476,6 +11477,10 @@ static size_t apProbeReply(const struct Beacon *ap, const struct ApCsaState *csa
 #include "t2u_repeater.h"
 #undef T2U_REPEATER_RADIO
 
+#define T2U_MESH_RADIO
+#include "t2u_mesh.h"
+#undef T2U_MESH_RADIO
+
 static bool anqpScanCmd;
 static uint8_t anqpScanBssid[6];
 
@@ -11528,6 +11533,7 @@ static int radioTest(libusb_device_handle *usb, const uint8_t efuse[512], const 
   TRY(readReg(usb, 0x100, 1, &chip));
   if ((chip & 0xc0) != 0xc0) return LIBUSB_ERROR_IO;
   if (modesCfg.ibss) return ibssRadioTest(usb, efuse, ssid, calibrationChannel, modesCfg.seconds);
+  if (meshCfg.active) return meshRadioTest(usb, efuse, ssid, calibrationChannel, meshCfg.seconds);
   if (modesCfg.p2pScan) return p2pScanRadio(usb, efuse, modesCfg.seconds);
   if (modesCfg.p2pGo) return p2pGoRadio(usb, efuse, ssid, calibrationChannel, pmk);
   if (apTestMode) return apRadioTest(usb, efuse, ssid, calibrationChannel, pmk);
@@ -12073,6 +12079,7 @@ static void printUsage(FILE *stream, const char *program) {
   fputs("Association commands accept --bssid MAC, --open (open Wi-Fi), --wpa3 (SAE), --owe (RFC 8110 Enhanced Open), --ft (802.11r Fast BSS Transition), --roam-rssi DBM (active 11k/11v roaming below threshold, -95..-20), --pmf optional|required|off, --hw-crypto (HW AES CAM), and 802.1X: --eap peap|ttls|tls|pwd --identity USER [--anon-identity ID] [--ca-cert PATH|--no-ca-verify] [--client-cert PATH --private-key PATH] [--phase2 STR]\n", stream);
   fputs("Tunnel/connect commands also accept --default-route (split /1 IPv4+IPv6 default route) and --dns auto|IP1[,IP2] (session-scoped macOS DNS)\n", stream);
   fputs("ibss FILE SSID CHANNEL [SECONDS]: start an IEEE 802.11 IBSS (Ad-Hoc) network (192.168.78.1 ARP/ICMP responder)\n", stream);
+  fputs("mesh FILE MESH_ID CHANNEL [SECONDS] [--mesh-ip IP]: start an IEEE 802.11s Mesh node (non-DFS only, MPM/HWMP/4-addr data, 192.168.80.x ARP/ICMP)\n", stream);
   fputs("p2p-scan FILE [SECONDS]: active Wi-Fi Direct P2P discovery on social channels 1, 6, 11\n", stream);
   fputs("p2p-go FILE SSID_SUFFIX CHANNEL: start a Wi-Fi Direct Group Owner (DIRECT-xx-SUFFIX) with multi-client WPA2/WMM/PS\n", stream);
   fputs("repeater FILE UPSTREAM_SSID LOCAL_SSID [CHANNEL] [--open] [--passphrase-fd N] [--ap-open | --ap-passphrase-fd N] [--wds]: concurrent same-channel dual-VIF AP+STA repeater (non-DFS only, L3 NAT 192.168.79.2..17, proxy-ARP)\n", stream);
@@ -12240,6 +12247,9 @@ int main(int argc, char **argv) {
         char *end; long fd = strtol(argv[i + 1], &end, 10);
         if (!argv[i + 1][0] || *end || fd < 3 || fd > INT_MAX) return 2;
         repeaterCfg.apPassphraseFd = (int)fd; i += 2;
+      } else if (!endFlags && !strcmp(argv[i], "--mesh-ip")) {
+        if (i + 1 >= argc || meshCfg.ip || !parseIpv4Addr(argv[i + 1], &meshCfg.ip)) return 2;
+        i += 2;
       } else {
         argv[out++] = argv[i++];
       }
@@ -12670,6 +12680,8 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
   }
   modesCfg.ibss = (argc == 5 || argc == 6) && !strcmp(argv[1], "ibss");
+  meshCfg.active = (argc == 5 || argc == 6) && !strcmp(argv[1], "mesh");
+  if (meshCfg.ip && !meshCfg.active) return 2;
   modesCfg.p2pScan = (argc == 3 || argc == 4) && !strcmp(argv[1], "p2p-scan");
   modesCfg.p2pGo = (argc == 5 || argc == 6) && !strcmp(argv[1], "p2p-go");
   if ((apLocalMode || modesCfg.p2pGo) && argc == 6) {
@@ -12682,6 +12694,11 @@ int main(int argc, char **argv) {
     if (!*argv[5] || *end || s > 86400) return 2;
     modesCfg.seconds = (unsigned)s;
   }
+  if (meshCfg.active && argc == 6) {
+    char *end; unsigned long s = strtoul(argv[5], &end, 10);
+    if (!*argv[5] || *end || s > 86400) return 2;
+    meshCfg.seconds = (unsigned)s;
+  }
   if (modesCfg.p2pScan && argc == 4) {
     char *end; unsigned long s = strtoul(argv[3], &end, 10);
     if (!*argv[3] || *end || s < 1 || s > 3600) return 2;
@@ -12690,7 +12707,7 @@ int main(int argc, char **argv) {
   apTestMode = apShareMode || apLocalMode || modesCfg.p2pGo || (argc == 5 && !strcmp(argv[1], "ap-test"));
   bool authenticate = apTestMode || repeaterCfg.active || dataMode || (argc == 5 && strcmp(argv[1], "wpa-test") == 0);
   txReportTest = argc == 5 && strcmp(argv[1], "tx-report-test") == 0;
-  bool associate = injecting || authenticate || txReportTest || modesCfg.ibss || (argc == 5 && strcmp(argv[1], "join-test") == 0);
+  bool associate = injecting || authenticate || txReportTest || modesCfg.ibss || meshCfg.active || (argc == 5 && strcmp(argv[1], "join-test") == 0);
   bool calibrate = associate || (argc == 5 && strcmp(argv[1], "calibrate") == 0);
   unsigned calibrationChannel = 0;
   if (directInject) {
@@ -12714,7 +12731,7 @@ int main(int argc, char **argv) {
     char *end;
     unsigned long channel = strtoul(argv[4], &end, 10);
     if (*end || !stationTxChannel((unsigned)channel) ||
-        ((apTestMode || modesCfg.ibss) && !apChannel((unsigned)channel))) return 2;
+        ((apTestMode || modesCfg.ibss || meshCfg.active) && !apChannel((unsigned)channel))) return 2;
     calibrationChannel = (unsigned)channel;
     if (injecting) {
       uint8_t prepared[4096];
@@ -12772,7 +12789,7 @@ int main(int argc, char **argv) {
       return 2;
     }
   }
-  if ((bssidSelected || anySecFlag) && ((!apTestMode && (directInject || monInject || modesCfg.ibss || modesCfg.p2pScan || anqpScanCmd || !calibrate || !ssid)) ||
+  if ((bssidSelected || anySecFlag) && ((!apTestMode && (directInject || monInject || modesCfg.ibss || meshCfg.active || modesCfg.p2pScan || anqpScanCmd || !calibrate || !ssid)) ||
       (apTestMode && (bssidSelected || secCfg.eapMode != EAP_MODE_NONE)))) return 2;
   bool firmware = (argc == 3 && strcmp(argv[1], "firmware-test") == 0) || scan;
   bool shutdownOnly = argc == 2 && !strcmp(argv[1], "power-off");
