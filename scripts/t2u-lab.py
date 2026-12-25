@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+"""Unified wireless-testing console for the t2u lab tools (stdlib only).
+
+Wraps the t2u binary and the companion scripts/t2u-*.py tools behind one
+command surface with a dry-run mode and an interactive console.
+
+Global options (before the subcommand):
+  --dry-run             print the exact argv that would run; do not execute
+  --binary PATH         t2u binary for binary subcommands (default ./build/t2u)
+  --scripts-dir PATH    directory holding t2u-*.py tools (default: this script's dir)
+  --json                emit one JSON summary object on stdout (child output on stderr)
+
+Everything after the subcommand is passed verbatim to the underlying tool.
+"""
+
+import json
+import os
+import shlex
+import subprocess
+import sys
+
+DEFAULT_BINARY = "./build/t2u"
+
+# Order matches the capability roadmap section 4.
+COMMANDS = [
+    ("inject", "binary", None, "raw 802.11 frame injection (t2u inject IFACE CHANNEL FRAME ...)"),
+    ("monitor", "binary", None, "monitor-mode capture to PCAP (t2u monitor IFACE CHANNELS SECONDS OUT ...)"),
+    ("deauth", "script", "t2u-deauth.py", "management-frame deauth/disassoc teardown tester"),
+    ("teardown", "script", "t2u-deauth.py", "alias of deauth"),
+    ("nav", "script", "t2u-nav.py", "virtual carrier-sense (NAV) tester"),
+    ("beacon-gen", "script", "t2u-beacon-gen.py", "beacon / probe-response generator"),
+    ("auth-stress", "script", "t2u-auth-stress.py", "authentication/association stress generator"),
+    ("btm-steer", "script", "t2u-btm-steer.py", "802.11v BSS-transition steering"),
+    ("eapol-logoff", "script", "t2u-eapol-logoff.py", "EAPOL-Logoff generator"),
+    ("karma", "script", "t2u-karma.py", "probe-request responder (Karma)"),
+    ("lookalike-ap", "script", "t2u-lookalike-ap.py", "lookalike AP builder"),
+    ("ap-local", "binary", None, "local AP/hotspot (t2u ap-local IFACE SSID CHANNEL [flags])"),
+    ("eapol", "script", "t2u-eapol.py", "EAPOL 4-way handshake capture and export"),
+    ("wps", "script", "t2u-wps.py", "WPS test toolkit"),
+    ("krack", "script", "t2u-krack.py", "key-reinstallation conformance tests"),
+    ("sae", "script", "t2u-sae.py", "WPA3/SAE analysis helpers"),
+    ("pmf", "script", "t2u-pmf.py", "PMF capability probe"),
+    ("frag", "script", "t2u-frag.py", "fragmentation/aggregation conformance tester"),
+    ("fuzz", "script", "t2u-fuzz.py", "protocol fuzzing harness"),
+    ("netsim", "script", "t2u-netsim.py", "local network services (http|dns|leases|dhcp)"),
+    ("audit", "script", "t2u-conformance-audit.py", "capture conformance audit"),
+    ("pcap", "script", "t2u-pcap-analyze.py", "passive PCAP inventory and anomaly analysis"),
+    ("wardrive", "script", "t2u-gps-wardrive.py", "GPS wardrive tagger and exporter"),
+]
+COMMANDS_BY_NAME = {c[0]: c for c in COMMANDS}
+
+
+class LabError(Exception):
+    pass
+
+
+def default_scripts_dir():
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def split_globals(argv):
+    opts = {"dry_run": False, "json": False, "binary": DEFAULT_BINARY,
+            "scripts_dir": None, "help": False}
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--dry-run":
+            opts["dry_run"] = True
+            i += 1
+        elif a == "--json":
+            opts["json"] = True
+            i += 1
+        elif a in ("--binary", "--scripts-dir"):
+            if i + 1 >= len(argv):
+                raise LabError(f"{a} requires a value")
+            opts["binary" if a == "--binary" else "scripts_dir"] = argv[i + 1]
+            i += 2
+        elif a.startswith("--binary="):
+            opts["binary"] = a.split("=", 1)[1]
+            i += 1
+        elif a.startswith("--scripts-dir="):
+            opts["scripts_dir"] = a.split("=", 1)[1]
+            i += 1
+        elif a in ("-h", "--help"):
+            opts["help"] = True
+            i += 1
+        elif a.startswith("-"):
+            raise LabError(f"unknown global option: {a}")
+        else:
+            break
+    return opts, argv[i:]
+
+
+def scripts_dir_of(opts):
+    return opts["scripts_dir"] if opts["scripts_dir"] is not None else default_scripts_dir()
+
+
+def build_argv(entry, args, binary, scripts_dir):
+    name, kind, script, _desc = entry
+    if kind == "binary":
+        return [binary, name] + list(args)
+    return [sys.executable, os.path.join(scripts_dir, script)] + list(args)
+
+
+def tool_location(entry, binary, scripts_dir):
+    name, kind, script, _desc = entry
+    if kind == "binary":
+        return binary
+    return os.path.join(scripts_dir, script)
+
+
+def print_usage(stream):
+    stream.write("usage: t2u-lab.py [--dry-run] [--binary PATH] [--scripts-dir PATH] [--json] "
+                 "<command> [args...]\n")
+    stream.write("       t2u-lab.py help [command]\n")
+    stream.write("       t2u-lab.py [global options] console\n\n")
+    stream.write("commands:\n")
+    for name, kind, script, desc in COMMANDS:
+        stream.write(f"  {name:13} {desc}\n")
+    stream.write("\nglobal options:\n")
+    stream.write("  --dry-run          print the exact argv; do not execute\n")
+    stream.write(f"  --binary PATH      t2u binary for binary commands (default {DEFAULT_BINARY})\n")
+    stream.write("  --scripts-dir PATH directory holding t2u-*.py tools (default: this script's dir)\n")
+    stream.write("  --json             print one JSON summary object on stdout (child output goes to stderr)\n")
+    stream.write("\nArguments after the command are passed verbatim to the underlying tool.\n")
+
+
+def print_command_help(name, stream, binary=DEFAULT_BINARY, scripts_dir=None):
+    entry = COMMANDS_BY_NAME.get(name)
+    if entry is None:
+        return False
+    cname, kind, script, desc = entry
+    sdir = scripts_dir if scripts_dir is not None else default_scripts_dir()
+    stream.write(f"{cname} - {desc}\n")
+    if kind == "binary":
+        stream.write(f"  tool:    t2u binary ({binary})\n")
+        stream.write(f"  argv:    {binary} {cname} [args...]\n")
+    else:
+        path = os.path.join(sdir, script)
+        state = "present" if os.path.isfile(path) else "not found"
+        stream.write(f"  tool:    python script {path} ({state})\n")
+        stream.write(f"  argv:    python3 {path} [args...]\n")
+    if cname == "teardown":
+        stream.write("  note:    alias of 'deauth'\n")
+    if cname == "netsim":
+        stream.write("  modes:   http | dns | leases | dhcp (e.g. t2u-lab.py netsim http --port 8080)\n")
+    stream.write(f"  example: t2u-lab.py [global options] {cname} [args...]\n")
+    return True
+
+
+def run_argv(argv, opts, entry, env_extra=None, echo_stream=None):
+    """Run (or dry-run) one prepared argv. Returns the exit code."""
+    if echo_stream is not None:
+        print("+ " + shlex.join(argv), file=echo_stream, flush=True)
+    if opts["dry_run"]:
+        if opts["json"]:
+            print(json.dumps({"argv": argv, "dry_run": True}))
+        elif echo_stream is None:
+            print(shlex.join(argv))
+        return 0
+
+    name, kind = entry[0], entry[1]
+    if kind == "script":
+        path = argv[1]
+        if not os.path.isfile(path):
+            print(f"t2u-lab: tool script not found: {path} (subcommand '{name}'); "
+                  f"check --scripts-dir or wait for the tool branch to merge", file=sys.stderr)
+            return 2
+    else:
+        binary = argv[0]
+        if not (os.path.isfile(binary) and os.access(binary, os.X_OK)):
+            print(f"t2u-lab: binary not found or not executable: {binary} "
+                  f"(use --binary PATH or 'set binary PATH')", file=sys.stderr)
+            return 2
+
+    env = None
+    if env_extra:
+        env = os.environ.copy()
+        env.update({k: v for k, v in env_extra.items() if v is not None})
+
+    try:
+        if opts["json"]:
+            proc = subprocess.Popen(argv, stdout=sys.stderr, stderr=sys.stderr, env=env)
+            try:
+                rc = proc.wait()
+            except KeyboardInterrupt:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                rc = 130
+            print(json.dumps({"argv": argv, "dry_run": False, "exit_code": rc}), flush=True)
+            return rc
+        return subprocess.call(argv, env=env)
+    except FileNotFoundError as exc:
+        print(f"t2u-lab: cannot execute {argv[0]}: {exc}", file=sys.stderr)
+        return 2
+    except PermissionError as exc:
+        print(f"t2u-lab: cannot execute {argv[0]}: {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+
+
+def run_command(opts, entry, args, echo_stream=None, env_extra=None):
+    argv = build_argv(entry, args, opts["binary"], scripts_dir_of(opts))
+    return run_argv(argv, opts, entry, env_extra=env_extra, echo_stream=echo_stream)
+
+
+def repl(opts):
+    state = {"binary": opts["binary"], "channel": None, "interface": None}
+    interactive = sys.stdin.isatty()
+    echo_stream = sys.stderr if opts["json"] else sys.stdout
+    if interactive:
+        print("t2u-lab console; commands: help, set binary|channel|interface, run <cmd ...>, quit")
+    while True:
+        try:
+            if interactive:
+                line = input("t2u-lab> ")
+            else:
+                line = sys.stdin.readline()
+                if line == "":
+                    break
+        except KeyboardInterrupt:
+            if interactive:
+                print("^C")
+                continue
+            break
+        except EOFError:
+            break
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            parts = shlex.split(line)
+        except ValueError as exc:
+            print(f"error: {exc}")
+            continue
+        if not parts:
+            continue
+        cmd, rest = parts[0], parts[1:]
+        if cmd in ("quit", "exit"):
+            break
+        if cmd == "help":
+            if rest:
+                if not print_command_help(rest[0], sys.stdout, state["binary"], scripts_dir_of(opts)):
+                    print(f"error: unknown subcommand '{rest[0]}' (try `help`)", file=sys.stderr)
+            else:
+                print_usage(sys.stdout)
+        elif cmd == "set":
+            if not rest:
+                print(f"binary = {state['binary']}")
+                print(f"channel = {state['channel'] if state['channel'] is not None else '(unset)'}")
+                print(f"interface = {state['interface'] if state['interface'] is not None else '(unset)'}")
+            elif rest[0] == "binary" and len(rest) == 2:
+                state["binary"] = rest[1]
+            elif rest[0] == "channel" and len(rest) == 2:
+                if not rest[1].isdigit() or not (1 <= int(rest[1]) <= 196):
+                    print("error: channel must be 1..196")
+                else:
+                    state["channel"] = rest[1]
+            elif rest[0] == "interface" and len(rest) >= 2:
+                state["interface"] = " ".join(rest[1:])
+            else:
+                print("usage: set binary PATH | set channel N | set interface DEV | set")
+        elif cmd == "run":
+            if not rest:
+                print("usage: run <subcommand> [args...]")
+                continue
+            sub = rest[0]
+            if sub in ("console", "help"):
+                print(f"error: '{sub}' cannot be run from the console")
+                continue
+            entry = COMMANDS_BY_NAME.get(sub)
+            if entry is None:
+                print(f"error: unknown subcommand '{sub}' (try `help`)")
+                continue
+            run_opts = dict(opts)
+            run_opts["binary"] = state["binary"]
+            env_extra = {"T2U_LAB_CHANNEL": state["channel"], "T2U_LAB_INTERFACE": state["interface"]}
+            rc = run_command(run_opts, entry, rest[1:], echo_stream=echo_stream, env_extra=env_extra)
+            if rc != 0:
+                print(f"[exit {rc}]", file=sys.stderr)
+        else:
+            print(f"error: unknown console command '{cmd}' (commands: help, set, run, quit)")
+    return 0
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        opts, rest = split_globals(argv)
+    except LabError as exc:
+        print(f"t2u-lab: {exc}", file=sys.stderr)
+        print_usage(sys.stderr)
+        return 2
+    if opts["help"]:
+        print_usage(sys.stdout)
+        return 0
+    if not rest:
+        print_usage(sys.stderr)
+        return 2
+    cmd, args = rest[0], rest[1:]
+    if cmd == "help":
+        if args:
+            if not print_command_help(args[0], sys.stdout, opts["binary"], scripts_dir_of(opts)):
+                print(f"t2u-lab: unknown subcommand '{args[0]}'", file=sys.stderr)
+                return 2
+        else:
+            print_usage(sys.stdout)
+        return 0
+    if cmd == "console":
+        return repl(opts)
+    entry = COMMANDS_BY_NAME.get(cmd)
+    if entry is None:
+        print(f"t2u-lab: unknown subcommand '{cmd}' (try `help`)", file=sys.stderr)
+        return 2
+    return run_command(opts, entry, args)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
