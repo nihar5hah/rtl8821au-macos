@@ -50,6 +50,7 @@
 #include "t2u_phy_tune.h"
 #include "t2u_ft.h"
 #include "t2u_wps_dpp.h"
+#include "t2u_lab.h"
 
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 static volatile sig_atomic_t interrupted;
@@ -90,6 +91,7 @@ static struct {
   int secondaryDir;
   bool direct, ack;
 } injection;
+static struct LabFrameOverrides injectionOverrides;
 enum PmfMode { PMF_OPTIONAL = 0, PMF_REQUIRED = 1, PMF_OFF = 2 };
 enum EapMode { EAP_MODE_NONE = 0, EAP_MODE_PEAP = 1, EAP_MODE_TTLS = 2, EAP_MODE_TLS = 3, EAP_MODE_PWD = 4, EAP_MODE_FAST = 5, EAP_MODE_TEAP = 6 };
 static struct SecurityConfig {
@@ -8446,7 +8448,7 @@ static int selftest(void) {
     (void)decodeBeacon(record, length, &beacon);
   }
   puts("PASS: conditional radio tables, RX descriptor bounds and beacon IE bounds");
-  return phyDmSelftest() || hwAccelSelftest() || ipv6Selftest() || modesSelftest() || monitorSelftest() || monTxSelftest() || securitySelftest() || tkipSelftest() || ccmpSelftest() || psDefragSelftest() || throughputSelftest() || nd6Selftest() || dhcpSelftest() || leaseSelftest() || ipSelftest() || benchSelftest() || blockAckSelftest() || txBlockAckSelftest() || wpaSelftest() || kvrSelftest() || kvrPmfSelftest() || ftSelftest() || sidecarSelftest() || tdlsAnqpSelftest() || repeaterSelftest() || meshSelftest() || wpsDppSelftest() || responderSelftest();
+  return phyDmSelftest() || hwAccelSelftest() || ipv6Selftest() || modesSelftest() || monitorSelftest() || monTxSelftest() || securitySelftest() || tkipSelftest() || ccmpSelftest() || psDefragSelftest() || throughputSelftest() || nd6Selftest() || dhcpSelftest() || leaseSelftest() || ipSelftest() || benchSelftest() || blockAckSelftest() || txBlockAckSelftest() || wpaSelftest() || kvrSelftest() || kvrPmfSelftest() || ftSelftest() || sidecarSelftest() || tdlsAnqpSelftest() || repeaterSelftest() || meshSelftest() || wpsDppSelftest() || labSelftest() || responderSelftest();
 }
 
 static bool removed; // Set by rxFailure; cleared by any register success or a reopen.
@@ -10838,8 +10840,10 @@ static int joinTest(libusb_device_handle *usb, const uint8_t efuse[512], const s
     (void)phyDmWriteTxPwrTraining(usb, ratePower(ap, 19, ofdm));
   }
   if (injection.count) {
-    uint8_t prepared[4096];
-    if (!injectionFrame(prepared, injection.frame, injection.length, ap->channel,
+    uint8_t prepared[4096], first[4056];
+    memcpy(first, injection.frame, injection.length);
+    labApplyOverrides(first, injection.length, &injectionOverrides);
+    if (!injectionFrame(prepared, first, injection.length, ap->channel,
                         injection.width ? injection.width : 20, injection.rate, 4))
       return LIBUSB_ERROR_INVALID_PARAM;
     if (injection.rate >= 12) {
@@ -10906,8 +10910,13 @@ static int joinTest(libusb_device_handle *usb, const uint8_t efuse[512], const s
     unsigned width = injection.width ? injection.width : 20;
     bool expectAck = !(injection.frame[4] & 1) && ((injection.frame[0] >> 2) & 3) != 1;
     for (unsigned i = 0; i < injection.count && !result && !interrupted; i++) {
+      uint8_t frame[4056];
+      memcpy(frame, injection.frame, injection.length);
+      struct LabFrameOverrides ov = injectionOverrides;
+      if (ov.hasSeq && !ov.seqFixed) ov.seq = (ov.seq + i) & 0xfffu;
+      labApplyOverrides(frame, injection.length, &ov);
       uint8_t token = expectAck ? (uint8_t)(((i % 63) + 1) << 2) : 0;
-      result = injectionExchange(usb, injection.frame, injection.length,
+      result = injectionExchange(usb, frame, injection.length,
                                  ap->channel, width, injection.rate, token);
       if (!result) {
         sent++;
@@ -11741,9 +11750,11 @@ static struct MonTxConfig monTxConfig;
 
 static int injectRadio(libusb_device_handle *usb, const uint8_t efuse[512], unsigned channel) {
   unsigned width = injection.width ? injection.width : 20, center, subchannel, threshold;
-  uint8_t prepared[4096];
+  uint8_t prepared[4096], first[4056];
+  memcpy(first, injection.frame, injection.length);
+  labApplyOverrides(first, injection.length, &injectionOverrides);
   if (monitorOnly || !capturePlanEx(channel, width, injection.secondaryDir, &center, &subchannel) ||
-      !injectionFrame(prepared, injection.frame, injection.length, channel, width, injection.rate, 0))
+      !injectionFrame(prepared, first, injection.length, channel, width, injection.rate, 0))
     return LIBUSB_ERROR_INVALID_PARAM;
   TRY(writeReg(usb, 0x522, 1, 0xff));
   TRY(setRadioChannelDir(usb, efuse, channel, width, injection.secondaryDir, &threshold));
@@ -11788,7 +11799,12 @@ static int injectRadio(libusb_device_handle *usb, const uint8_t efuse[512], unsi
   bool wantAck = injection.ack && !(injection.frame[4] & 1) && ((injection.frame[0] >> 2) & 3) != 1;
   for (unsigned i = 0; (!injection.count || i < injection.count) && !result && !interrupted; i++) {
     uint8_t token = wantAck ? (uint8_t)(((i % 63) + 1) << 2) : 0;
-    result = injectionExchange(usb, injection.frame, injection.length,
+    uint8_t frame[4056];
+    memcpy(frame, injection.frame, injection.length);
+    struct LabFrameOverrides ov = injectionOverrides;
+    if (ov.hasSeq && !ov.seqFixed) ov.seq = (ov.seq + i) & 0xfffu;
+    labApplyOverrides(frame, injection.length, &ov);
+    result = injectionExchange(usb, frame, injection.length,
                                channel, width, injection.rate, token);
     if (!result) {
       sent++;
@@ -11923,6 +11939,10 @@ static size_t apProbeReply(const struct Beacon *ap, const struct ApCsaState *csa
 #include "t2u_wps_dpp.h"
 #undef T2U_WPS_DPP_RADIO
 
+#define T2U_LAB_RADIO
+#include "t2u_lab.h"
+#undef T2U_LAB_RADIO
+
 static bool anqpScanCmd;
 static uint8_t anqpScanBssid[6];
 
@@ -11984,6 +12004,7 @@ static int radioTest(libusb_device_handle *usb, const uint8_t efuse[512], const 
                              pmk, repeaterCfg.apOpen ? NULL : activeApPmk);
   if (karmaCfg.active) return karmaRadioTest(usb, efuse, &karmaCfg);
   if (monTxConfig.active) return monitorInjectRadio(usb, efuse, monitor, &monTxConfig);
+  if (labCfg.kind != LAB_CMD_NONE) return labRadio(usb, efuse, &labCfg);
   if (monitor) return monitorRadio(usb, efuse, monitor);
   if (injection.direct) return injectRadio(usb, efuse, calibrationChannel);
   if (anqpScanCmd) return anqpScanRadio(usb, efuse, calibrationChannel, anqpScanBssid);
@@ -12530,8 +12551,14 @@ static void printUsage(FILE *stream, const char *program) {
   fputs("ap-test FILE NEW_SSID CHANNEL prompts for a private AP password; 120s single-station WPA/local DHCP test, one local reply, no gateway/DNS/internet\n", stream);
   fputs("ap-local FILE NEW_SSID CHANNEL keeps the single-station local AP running until Ctrl-C or session failure; fresh join after explicit disconnect; no gateway/DNS/internet, silent-loss/rekey recovery or sleeping-client buffering\n", stream);
   fputs("ap-share-test FILE NEW_SSID CHANNEL CONTROL_FD: launcher-only native IPv4 sharing; administrator setup and verified host cleanup required\n", stream);
-  fputs("inject FILE CHANNEL RAW_MPDU [RATE [COUNT [INTERVAL_MS [WIDTH]]]] [--ack]: direct raw 802.11 TX (no FCS, 10..4056B, any frame/MAC, legacy 0..11/HT 12..19/VHT 44..53, COUNT 0=until Ctrl-C)\n", stream);
-  fputs("inject-test FILE SSID CHANNEL RAW_MPDU RATE COUNT [--bssid MAC]: raw 802.11 TX after scanning SSID on CHANNEL; raw file excludes FCS\n", stream);
+  fputs("inject FILE CHANNEL RAW_MPDU [RATE [COUNT [INTERVAL_MS [WIDTH]]]] [--ack] [--set-ta MAC --set-ra MAC --set-bssid MAC --set-addr4 MAC --set-seq N --set-frag N --set-duration N [--set-seq-fixed]]: direct raw 802.11 TX (no FCS, 10..4056B, COUNT 0=until Ctrl-C; seq increments per frame unless --set-seq-fixed)\n", stream);
+  fputs("inject-test FILE SSID CHANNEL RAW_MPDU RATE COUNT [--bssid MAC] [--set-* overrides]: raw 802.11 TX after scanning SSID on CHANNEL; raw file excludes FCS\n", stream);
+  fputs("deauth|teardown FILE CHANNEL BSSID TARGET [REASON [COUNT [INTERVAL_MS]]] [--disassoc] [--src MAC] [--rate R] [--width 20|40|40+|40-|80] [--seq N] [--frag N] [--duration N] [--ack|--no-ack]: deauth/disassoc teardown tester (COUNT 0=until Ctrl-C)\n", stream);
+  fputs("nav-test FILE CHANNEL DURATION_US [COUNT [INTERVAL_MS]] [--type rts|cts|cts2self] [--ra MAC] [--ta MAC] [--rate R] [--width W]: virtual carrier-sense NAV tester\n", stream);
+  fputs("beacon-gen FILE SSID CHANNEL [COUNT [INTERVAL_MS]] [--probe-resp] [--bssid MAC] [--ssid-list FILE] [--sweep] [--hidden] [--privacy] [--rsn] [--channel-ie] [--rate R] [--width W]: beacon/probe-response generator (COUNT 0=until Ctrl-C)\n", stream);
+  fputs("auth-stress FILE BSSID CHANNEL [COUNT [INTERVAL_MS]] [--assoc|--both] [--src MAC] [--rotate-mac] [--ssid SSID] [--rate R] [--width W]: auth/association request generator\n", stream);
+  fputs("btm-steer FILE CHANNEL CLIENT_MAC AP_BSSID [COUNT [INTERVAL_MS]] [--disassoc-imminent] [--disassoc-timer N] [--valid-interval N] [--candidate BSSID,CHANNEL[,PHY]]...: 802.11v BTM Request steering tester\n", stream);
+  fputs("eapol-logoff FILE CHANNEL AP_BSSID CLIENT_MAC [COUNT [INTERVAL_MS]] [--src MAC] [--eapol-version N] [--rate R] [--width W]: EAPOL-Logoff frame generator\n", stream);
   fputs("qos-test FILE SSID CHANNEL runs the bounded IP test with negotiated WMM/TID0; no HT rates\n", stream);
   fputs("qos-report-test FILE SSID CHANNEL adds firmware data ACK reports to the legacy-rate QoS test\n", stream);
   fputs("ht-test FILE SSID CHANNEL [MCS] runs the bounded HT20 IP test at MCS 0..7 (default 7); not a throughput benchmark\n", stream);
@@ -12864,9 +12891,14 @@ int main(int argc, char **argv) {
     wpsDppWipeConfig(&wpsDppCfg);
     return rc;
   }
+  bool labMode = labIsCommand(argv[1]);
+  if (labMode) {
+    int labRc = labParseCommand(argc, argv, &labCfg);
+    if (labRc) { wpsDppWipeConfig(&wpsDppCfg); return labRc; }
+  }
   bool anySecFlag = false;
   bool cloneApCmd = apCfg.cloneActive && responderIsApCommand(argv[1]);
-  if ((argc >= 5 || (cloneApCmd && argc >= 3)) && strcmp(argv[1], "monitor") != 0 &&
+  if ((argc >= 5 || (cloneApCmd && argc >= 3)) && !labMode && strcmp(argv[1], "monitor") != 0 &&
       strcmp(argv[1], "survey") != 0 &&
       strcmp(argv[1], "monitor-inject") != 0 && strcmp(argv[1], "inject") != 0 &&
       strcmp(argv[1], "anqp-scan") != 0) {
@@ -13204,6 +13236,12 @@ int main(int argc, char **argv) {
     repeaterCfg.active = true;
     snprintf(repeaterCfg.localSsid, sizeof(repeaterCfg.localSsid), "%s", argv[4]);
   }
+  if (argc >= 2 && (!strcmp(argv[1], "inject") || !strcmp(argv[1], "inject-test"))) {
+    int injArgc = argc;
+    if (labParseInjectOverrides(argc, argv, &injArgc, &injectionOverrides)) return 2;
+    argc = injArgc;
+    if (injectionOverrides.seqFixed && !injectionOverrides.hasSeq) return 2;
+  }
   if (argc >= 5 && !strcmp(argv[1], "inject") && !strcmp(argv[argc - 1], "--ack")) {
     injection.ack = true;
     argc--;
@@ -13353,7 +13391,7 @@ int main(int argc, char **argv) {
     if (!capturePlanEx(monitor.channel, monitor.width, monitor.secondaryDir, &monitor.center, &monitor.subchannel)) return 2;
   }
   monitorOnly = monitoring || surveying;
-  if (monitorOnly && (phyTuneCfg.hasTxPowerCap || phyTuneCfg.rtsThreshold != PHY_RTS_THRESHOLD_MAX ||
+  if ((monitorOnly || labMode) && (phyTuneCfg.hasTxPowerCap || phyTuneCfg.rtsThreshold != PHY_RTS_THRESHOLD_MAX ||
       phyTuneCfg.ctsToSelf || phyTuneCfg.shortRetryLimit != 0x30 || phyTuneCfg.longRetryLimit != 0x30 ||
       phyTuneCfg.shortPreamble || phyTuneCfg.txLdpc || phyTuneCfg.obssIntolerant))
     return 2;
@@ -13520,6 +13558,8 @@ int main(int argc, char **argv) {
       }
       calibrationChannel = (unsigned)channel;
     }
+  } else if (labMode) {
+    calibrationChannel = labCfg.channel;
   } else if (calibrate && !(autoTest && !strcmp(argv[4], "auto"))) {
     char *end;
     unsigned long channel = strtoul(argv[4], &end, 10);
@@ -13535,8 +13575,8 @@ int main(int argc, char **argv) {
     if (ht40Test && (!capturePlan(calibrationChannel, 40, &center, &side) ||
                      (vhtTest && band24(calibrationChannel)))) return 2;
   }
-  bool scan = monitoring || surveying || monInject || directInject || modesCfg.p2pScan || anqpScanCmd || calibrate || karmaCmd || ((argc == 3 || argc == 4) && strcmp(argv[1], "scan") == 0);
-  const char *ssid = !monitoring && !surveying && !monInject && !directInject && !modesCfg.p2pScan && !anqpScanCmd && !karmaCmd && scan && argc >= 4 ? argv[3] : NULL;
+  bool scan = monitoring || surveying || monInject || directInject || labMode || modesCfg.p2pScan || anqpScanCmd || calibrate || karmaCmd || ((argc == 3 || argc == 4) && strcmp(argv[1], "scan") == 0);
+  const char *ssid = !monitoring && !surveying && !monInject && !directInject && !labMode && !modesCfg.p2pScan && !anqpScanCmd && !karmaCmd && scan && argc >= 4 ? argv[3] : NULL;
   if (ssid && (!strlen(ssid) || strlen(ssid) > 32)) return 2;
   if (modesCfg.p2pGo && (!ssid || strlen(ssid) > 22)) return 2; // DIRECT-XX- (10B) + <=22B <= 32B.
   if (monitoring && jsonOutput && !strcmp(argv[5], "-")) return 2; // Keep PCAP pipe binary-clean.
@@ -13631,6 +13671,8 @@ int main(int argc, char **argv) {
       return 2;
     }
   }
+  if (labMode && (bssidSelected || anySecFlag || passphraseFd >= 3 || tdlsCfg.enabled || anqpScanOptIn))
+    return 2;
   if ((bssidSelected || anySecFlag) && ((!apTestMode && (directInject || monInject || modesCfg.ibss || meshCfg.active || modesCfg.p2pScan || anqpScanCmd || !calibrate || !ssid)) ||
       (apTestMode && (bssidSelected || secCfg.eapMode != EAP_MODE_NONE)))) return 2;
   if ((wpsDppCfg.wpsPbc || wpsDppCfg.wpsPinSet || wpsDppCfg.dppUriSet) &&
@@ -13648,7 +13690,7 @@ int main(int argc, char **argv) {
     return 2;
   }
   uint8_t pmk[32] = {0}, apPmk[32] = {0};
-  if (authenticate || monitoring || surveying || monInject || injecting || directInject || karmaCmd) {
+  if (authenticate || monitoring || surveying || monInject || injecting || directInject || labMode || karmaCmd) {
     struct rlimit noCore = {0,0};
     if (setrlimit(RLIMIT_CORE, &noCore)) { perror("disable core dump"); wpsDppWipeConfig(&wpsDppCfg); return 1; }
   }

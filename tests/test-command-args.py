@@ -1371,6 +1371,169 @@ class CommandArgs(unittest.TestCase):
                         os.close(wfd)
                     os.close(rfd)
 
+    def test_frame_lab_arguments(self):
+        root = Path(__file__).resolve().parents[1]
+        mac_a = "02:11:22:33:44:55"
+        mac_b = "02:aa:bb:cc:dd:ee"
+        mac_c = "02:de:ad:be:ef:01"
+        with tempfile.TemporaryDirectory(prefix="t2u-lab-cli-") as directory:
+            raw_mgmt = Path(directory) / "mgmt.bin"
+            raw_mgmt.write_bytes(b"\x08\x01" + bytes(28))
+            raw_rts = Path(directory) / "rts.bin"
+            raw_rts.write_bytes(b"\xb4\x00" + bytes(14))
+            ssid_list = Path(directory) / "ssids.txt"
+            ssid_list.write_text("Alpha\nBeta Wi-Fi\nGamma-3\n", encoding="utf-8")
+            empty_list = Path(directory) / "empty.txt"
+            empty_list.write_text("\n\n", encoding="utf-8")
+            long_list = Path(directory) / "long.txt"
+            long_list.write_text("x" * 33 + "\n", encoding="utf-8")
+
+            for binary in ("t2u", "t2u-sanitized"):
+                bad_cases = (
+                    # deauth / teardown
+                    ["deauth"], ["teardown"],
+                    ["deauth", "unused", "52", mac_a, mac_b],              # DFS
+                    ["deauth", "unused", "14", mac_a, mac_b],              # ch14 non-managed
+                    ["deauth", "unused", "0", mac_a, mac_b],
+                    ["deauth", "unused", "1", "bad-mac", mac_b],
+                    ["deauth", "unused", "1", "00:00:00:00:00:00", mac_b],
+                    ["deauth", "unused", "1", mac_a, "ff:ff:ff:ff:ff:ff", "65536"],  # reason > u16
+                    ["deauth", "unused", "1", mac_a, mac_b, "3", "-1"],
+                    ["deauth", "unused", "1", mac_a, mac_b, "3", "1", "0x10"],
+                    ["deauth", "unused", "1", mac_a, mac_b, "3", "1", "0", "extra"],
+                    ["deauth", "unused", "1", mac_a, mac_b, "--src", "bad"],
+                    ["deauth", "unused", "1", mac_a, mac_b, "--src"],
+                    ["deauth", "unused", "1", mac_a, mac_b, "--seq", "4096"],
+                    ["deauth", "unused", "1", mac_a, mac_b, "--frag", "16"],
+                    ["deauth", "unused", "1", mac_a, mac_b, "--duration", "65536"],
+                    ["deauth", "unused", "1", mac_a, mac_b, "--width", "160"],
+                    ["deauth", "unused", "11", mac_a, mac_b, "--width", "40+"],  # ch11 cannot do HT40+
+                    ["deauth", "unused", "36", mac_a, mac_b, "--rate", "0"],    # CCK rate on 5G
+                    ["deauth", "unused", "1", mac_a, mac_b, "--unknown"],
+                    ["deauth", "unused", "1", mac_a, mac_b, "--dfs-client"],
+                    ["deauth", "unused", "1", mac_a, mac_b, "--bssid", mac_c],
+                    # nav-test
+                    ["nav-test", "unused", "52", "100"],
+                    ["nav-test", "unused", "1", "65536"],
+                    ["nav-test", "unused", "1", "100", "-1"],
+                    ["nav-test", "unused", "1", "100", "1", "x"],
+                    ["nav-test", "unused", "1", "100", "1", "0", "extra"],
+                    ["nav-test", "unused", "1", "100", "--type", "bad"],
+                    ["nav-test", "unused", "1", "100", "--type"],
+                    ["nav-test", "unused", "1", "100", "--ra", "00:00:00:00:00:00"],
+                    ["nav-test", "unused", "1", "100", "--ta", "zz"],
+                    # beacon-gen
+                    ["beacon-gen", "unused", "", "1"],
+                    ["beacon-gen", "unused", "x" * 33, "1"],
+                    ["beacon-gen", "unused", "Lab", "52"],
+                    ["beacon-gen", "unused", "Lab", "14"],
+                    ["beacon-gen", "unused", "Lab", "1", "0", "0", "extra"],
+                    ["beacon-gen", "unused", "Lab", "1", "abc"],
+                    ["beacon-gen", "unused", "Lab", "1", "--bssid", "00:00:00:00:00:00"],
+                    ["beacon-gen", "unused", "Lab", "1", "--bssid", "ff:ff:ff:ff:ff:ff"],
+                    ["beacon-gen", "unused", "Lab", "1", "--ssid-list", str(empty_list)],
+                    ["beacon-gen", "unused", "Lab", "1", "--ssid-list", str(long_list)],
+                    ["beacon-gen", "unused", "Lab", "1", "--ssid-list", "/nonexistent/ssid-list"],
+                    ["beacon-gen", "unused", "Lab", "1", "--ssid-list"],
+                    ["beacon-gen", "unused", "Lab", "36", "--width", "80", "--rate", "0"],  # CCK on 5G
+                    # auth-stress
+                    ["auth-stress", "unused", "bad", "1"],
+                    ["auth-stress", "unused", "ff:ff:ff:ff:ff:ff", "1"],
+                    ["auth-stress", "unused", mac_a, "52"],
+                    ["auth-stress", "unused", mac_a, "1", "--ssid", ""],
+                    ["auth-stress", "unused", mac_a, "1", "--ssid", "x" * 33],
+                    ["auth-stress", "unused", mac_a, "1", "--src", "not-a-mac"],
+                    ["auth-stress", "unused", mac_a, "1", "1", "0", "extra"],
+                    ["auth-stress", "unused", mac_a, "1", "--assoc", "--unknown"],
+                    # btm-steer
+                    ["btm-steer", "unused", "52", mac_a, mac_b],
+                    ["btm-steer", "unused", "1", "bad", mac_b],
+                    ["btm-steer", "unused", "1", "01:00:00:00:00:01", mac_b],
+                    ["btm-steer", "unused", "1", mac_a, "bad"],
+                    ["btm-steer", "unused", "1", mac_a, mac_b, "--disassoc-timer", "65536"],
+                    ["btm-steer", "unused", "1", mac_a, mac_b, "--valid-interval", "256"],
+                    ["btm-steer", "unused", "1", mac_a, mac_b, "--candidate", "bad"],
+                    ["btm-steer", "unused", "1", mac_a, mac_b, "--candidate", f"{mac_c},0"],
+                    ["btm-steer", "unused", "1", mac_a, mac_b, "--candidate"],
+                    ["btm-steer", "unused", "1", mac_a, mac_b, "0", "0", "extra"],
+                    # eapol-logoff
+                    ["eapol-logoff", "unused", "52", mac_a, mac_b],
+                    ["eapol-logoff", "unused", "1", "bad", mac_b],
+                    ["eapol-logoff", "unused", "1", mac_a, "00:00:00:00:00:00"],
+                    ["eapol-logoff", "unused", "1", mac_a, mac_b, "--eapol-version", "256"],
+                    ["eapol-logoff", "unused", "1", mac_a, mac_b, "--src", "bad"],
+                    ["eapol-logoff", "unused", "1", mac_a, mac_b, "1", "0", "extra"],
+                    # Per-frame --set-* overrides on inject / inject-test and rejected elsewhere
+                    ["inject", "unused", "52", str(raw_mgmt), "--set-ra", mac_a],
+                    ["inject", "unused", "14", str(raw_mgmt), "--set-ra", mac_a],
+                    ["inject", "unused", "1", str(raw_mgmt), "--set-ta", "bad"],
+                    ["inject", "unused", "1", str(raw_mgmt), "--set-ra", "00:00:00:00:00:00x"],
+                    ["inject", "unused", "1", str(raw_mgmt), "--set-seq", "4096"],
+                    ["inject", "unused", "1", str(raw_mgmt), "--set-seq", "-1"],
+                    ["inject", "unused", "1", str(raw_mgmt), "--set-seq", ""],
+                    ["inject", "unused", "1", str(raw_mgmt), "--set-frag", "16"],
+                    ["inject", "unused", "1", str(raw_mgmt), "--set-duration", "65536"],
+                    ["inject", "unused", "1", str(raw_mgmt), "--set-duration"],
+                    ["inject", "unused", "1", str(raw_mgmt), "--set-addr4"],
+                    ["inject", "unused", "1", str(raw_mgmt), "--set-seq-fixed"],
+                    ["inject", "unused", "1", str(raw_mgmt), "--set-ra", mac_a, "--rate", "4"],
+                    ["inject-test", "unused", "Lab", "1", str(raw_mgmt), "4", "1", "--set-seq", "5000"],
+                    ["inject-test", "unused", "Lab", "1", str(raw_mgmt), "4", "1", "--set-frag", "16"],
+                    ["monitor-inject", "unused", "1", "none", "--set-ra", mac_a],
+                    ["deauth", "unused", "1", mac_a, mac_b, "--set-ra", mac_c],
+                    ["btm-steer", "unused", "1", mac_a, mac_b, "--set-seq", "1"],
+                )
+                # Remove --rate 4 bad case entry that is valid (OFDM rate 4 IS valid on 2.4G).
+                bad_cases = tuple(c for c in bad_cases if c != ["deauth", "unused", "1", mac_a, mac_b, "--rate", "4"])
+
+                for args in bad_cases:
+                    with self.subTest(binary=binary, args=args):
+                        res = subprocess.run([root / "build" / binary, *args],
+                            stdin=subprocess.DEVNULL, capture_output=True,
+                            start_new_session=True, timeout=3)
+                        self.assertEqual(res.returncode, 2, (binary, args, res.stderr))
+                        self.assertNotIn(b"interface_claimed", res.stdout)
+
+                # Valid CLI combinations must pass argument validation (never exit 2).
+                # Without a plugged adapter they fail at USB open (exit 1).
+                good_cases = (
+                    ["deauth", "unused", "1", mac_a, mac_b],
+                    ["teardown", "unused", "36", mac_a, "ff:ff:ff:ff:ff:ff", "7", "3", "50",
+                     "--disassoc", "--src", mac_c, "--rate", "6", "--width", "20",
+                     "--seq", "4095", "--frag", "3", "--duration", "1000"],
+                    ["deauth", "unused", "6", mac_a, mac_b, "3", "2", "10", "--width", "40+"],
+                    ["deauth", "unused", "36", mac_a, mac_b, "--width", "80", "--rate", "44"],
+                    ["nav-test", "unused", "1", "1000"],
+                    ["nav-test", "unused", "36", "200", "3", "50", "--type", "cts", "--ra", mac_a],
+                    ["nav-test", "unused", "44", "300", "--type", "cts2self", "--ta", mac_a, "--width", "40+"],
+                    ["beacon-gen", "unused", "LabNet", "1", "4", "20"],
+                    ["beacon-gen", "unused", "LabNet", "36", "--probe-resp", "--bssid", mac_a,
+                     "--privacy", "--rsn", "--channel-ie", "--width", "40", "--rate", "12"],
+                    ["beacon-gen", "unused", "LabNet", "6", "--ssid-list", str(ssid_list), "--sweep", "--hidden"],
+                    ["beacon-gen", "unused", "LabNet", "44", "0", "100", "--sweep", "--width", "40+"],
+                    ["auth-stress", "unused", mac_a, "1", "10", "20", "--assoc", "--src", mac_c, "--ssid", "LabNet"],
+                    ["auth-stress", "unused", mac_a, "36", "--both", "--rotate-mac", "--rate", "6"],
+                    ["btm-steer", "unused", "1", mac_a, mac_b, "5", "50",
+                     "--disassoc-imminent", "--disassoc-timer", "100", "--valid-interval", "200",
+                     "--candidate", f"{mac_c},36,0", "--candidate", f"{mac_a},6"],
+                    ["eapol-logoff", "unused", "1", mac_a, mac_b, "2", "50", "--src", mac_c, "--eapol-version", "2"],
+                    ["inject", "unused", "1", str(raw_mgmt), "6", "3", "10", "20",
+                     "--set-ra", mac_a, "--set-ta", mac_b, "--set-bssid", mac_c,
+                     "--set-seq", "4095", "--set-frag", "2", "--set-duration", "1000"],
+                    ["inject", "unused", "1", str(raw_mgmt), "4", "2", "0", "20", "--set-seq", "10", "--set-seq-fixed", "--ack"],
+                    ["inject", "unused", "36", str(raw_rts), "6", "1", "0", "20",
+                     "--set-ta", mac_a, "--set-ra", mac_b],
+                    ["inject-test", "unused", "LabNet", "1", str(raw_mgmt), "6", "2",
+                     "--bssid", mac_c, "--set-seq", "100", "--set-ta", mac_a],
+                )
+                for args in good_cases:
+                    with self.subTest(binary=binary, good=args):
+                        res = subprocess.run([root / "build" / binary, *args],
+                            stdin=subprocess.DEVNULL, capture_output=True,
+                            start_new_session=True, timeout=3)
+                        self.assertEqual(res.returncode, 1, (binary, args, res.stderr))
+                        self.assertNotIn(b"interface_claimed", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
