@@ -8,6 +8,8 @@ fix, deduplicates by BSSID (keeping strongest RSSI fix), and exports GeoJSON
 (RFC 7946) and/or WiGLE v1.4 CSV with formula-injection escaping.
 
 Output files use O_NOFOLLOW | O_NONBLOCK + S_ISREG validation and mode 0644.
+WiGLE AccuracyMeters uses an approximate horizontal accuracy estimate of
+HDOP * 5.0 meters (empty when HDOP is unavailable).
 """
 
 import argparse
@@ -28,8 +30,12 @@ except ImportError:  # pragma: no cover
     termios = None
 
 MAC_RE = re.compile(r"^[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}$")
-FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
 SUPPORTED_SENTENCES = {"GPGGA", "GNGGA", "GPRMC", "GNRMC"}
+MAX_TCP_LINE_BYTES = 64 * 1024
+MAX_APS = 4096
+# ponytail: approximate horizontal accuracy (meters) from HDOP * 5.0; switch to $GPGST error ellipse if receivers emit it.
+HDOP_UERE_METERS = 5.0
 
 BAUD_MAP = {
     4800: getattr(termios, "B4800", None),
@@ -350,6 +356,7 @@ def start_tcp_nmea_reader(host_port, tracker, stop_event, ready_event, gpsd_watc
 
     def _run():
         buf = b""
+        dropping_line = False
         try:
             while not stop_event.is_set():
                 try:
@@ -363,10 +370,24 @@ def start_tcp_nmea_reader(host_port, tracker, stop_event, ready_event, gpsd_watc
                 buf += chunk
                 while b"\n" in buf:
                     raw_line, buf = buf.split(b"\n", 1)
+                    if dropping_line:
+                        dropping_line = False
+                        continue
+                    if len(raw_line) > MAX_TCP_LINE_BYTES:
+                        with tracker._lock:
+                            tracker.invalid_sentences += 1
+                        continue
                     tracker.feed_line(raw_line.decode("ascii", errors="replace"))
                     if not ready_event.is_set() and tracker.latest() is not None:
                         ready_event.set()
-            if buf:
+                if dropping_line:
+                    buf = b""
+                elif len(buf) > MAX_TCP_LINE_BYTES:
+                    buf = b""
+                    dropping_line = True
+                    with tracker._lock:
+                        tracker.invalid_sentences += 1
+            if buf and not dropping_line:
                 tracker.feed_line(buf.decode("ascii", errors="replace"))
                 if not ready_event.is_set() and tracker.latest() is not None:
                     ready_event.set()
@@ -472,6 +493,9 @@ def process_ndjson(in_fh, tracker):
             stats["ignored"] += 1
             continue
         bssid_norm = bssid.lower()
+        if bssid_norm not in aps and len(aps) >= MAX_APS:
+            stats["ignored"] += 1
+            continue
         rssi = _extract_rssi(obj)
         fix = tracker.latest()
         stats["observations"] += 1
@@ -582,7 +606,7 @@ def write_wigle_csv(path, aps):
                 f"{ap['lat']:.7f}",
                 f"{ap['lon']:.7f}",
                 "" if ap["alt_m"] is None else f"{ap['alt_m']:.2f}",
-                "" if ap["hdop"] is None else f"{ap['hdop']:.2f}",
+                "" if (ap["hdop"] is None or ap["hdop"] < 0) else f"{ap['hdop'] * HDOP_UERE_METERS:.2f}",
                 "WIFI",
             ])
 

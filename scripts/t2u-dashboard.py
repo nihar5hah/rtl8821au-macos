@@ -18,8 +18,10 @@ import fcntl
 import ipaddress
 import json
 import os
+import select
 import shlex
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -28,6 +30,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MAX_NETWORKS = 1024
+MAX_SURVEY = 128
+MAX_SSE_CLIENTS = 16
 MAX_RSSI_SAMPLES = 120
 MAX_EVENTS = 100
 MAX_ALERTS = 50
@@ -479,7 +483,11 @@ class DashboardState:
             elif etype == "survey":
                 ch = obj.get("channel")
                 if isinstance(ch, int) and not isinstance(ch, bool):
-                    self.survey[str(ch)] = {
+                    ch_key = str(ch)
+                    if len(self.survey) >= MAX_SURVEY and ch_key not in self.survey:
+                        oldest = next(iter(self.survey))
+                        del self.survey[oldest]
+                    self.survey[ch_key] = {
                         "channel": ch,
                         "width": obj.get("width"),
                         "dwell_ms": obj.get("dwell_ms"),
@@ -583,11 +591,22 @@ class DashboardState:
 
 
 def make_handler(state, stop_event):
+    sse_lock = threading.Lock()
+    sse_clients = [0]
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
         def log_message(self, format, *args):  # noqa: A002
             return
+
+        def _host_allowed(self):
+            hosts = self.headers.get_all("Host")
+            if not hosts or len(hosts) != 1:
+                return False
+            bound_port = self.server.server_address[1]
+            host_val = hosts[0].strip()
+            return host_val in ("127.0.0.1", f"127.0.0.1:{bound_port}")
 
         def _send_headers(self, code, content_type, extra=None):
             self.send_response(code)
@@ -603,6 +622,16 @@ def make_handler(state, stop_event):
                     self.send_header(k, v)
 
         def do_GET(self):
+            if not self._host_allowed():
+                body = b'{"error":"forbidden host"}\n'
+                self._send_headers(403, "application/json; charset=utf-8", {
+                    "Content-Length": str(len(body)),
+                    "Cache-Control": "no-store",
+                })
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
             path = self.path.split("?", 1)[0]
             if path in ("/", "/index.html"):
                 body = INDEX_HTML.encode("utf-8")
@@ -625,12 +654,23 @@ def make_handler(state, stop_event):
                 return
 
             if path == "/events":
-                self._send_headers(200, "text/event-stream; charset=utf-8", {
-                    "Cache-Control": "no-cache",
-                    "Connection": "keep-alive",
-                })
-                self.end_headers()
+                with sse_lock:
+                    if sse_clients[0] >= MAX_SSE_CLIENTS:
+                        body = b'{"error":"too many sse clients"}\n'
+                        self._send_headers(503, "application/json; charset=utf-8", {
+                            "Content-Length": str(len(body)),
+                            "Cache-Control": "no-store",
+                        })
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    sse_clients[0] += 1
                 try:
+                    self._send_headers(200, "text/event-stream; charset=utf-8", {
+                        "Cache-Control": "no-cache",
+                        "Connection": "keep-alive",
+                    })
+                    self.end_headers()
                     snap = state.snapshot()
                     last_seq = snap["seq"]
                     self.wfile.write(f"id: {last_seq}\nevent: state\ndata: {json.dumps(snap)}\n\n".encode("utf-8"))
@@ -650,8 +690,20 @@ def make_handler(state, stop_event):
                             self.wfile.write(b": keepalive\n\n")
                             self.wfile.flush()
                             last_ping = time.monotonic()
+                        else:
+                            # Detect idle peer disconnect so freed SSE slots return promptly.
+                            readable, _, _ = select.select([self.connection], [], [], 0)
+                            if readable:
+                                try:
+                                    if not self.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT):
+                                        return
+                                except BlockingIOError:
+                                    pass
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     return
+                finally:
+                    with sse_lock:
+                        sse_clients[0] -= 1
                 return
 
             body = b'{"error":"not found"}\n'

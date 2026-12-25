@@ -214,9 +214,23 @@ class TestPcapngDsb(unittest.TestCase):
         self.assertEqual(idb["tsresol"], 9)
         self.assertEqual(dsb["secrets_type"], "0x544c534b")
         self.assertAlmostEqual(epb["timestamp"], 1700000010.987654321, places=6)
+        # Exact integer sec/nsec and decimal string avoid float64 rounding loss (~128-256 ns at epoch).
+        self.assertEqual(epb["timestamp_sec"], 1700000010)
+        self.assertEqual(epb["timestamp_nsec"], 987654321)
+        self.assertEqual(epb["timestamp_str"], "1700000010.987654321")
+        insp_txt = run_tool(PCAPNG_TOOL, "--inspect", str(out_path))
+        self.assertEqual(insp_txt.returncode, 0, insp_txt.stderr.decode())
+        self.assertIn(b"ts=1700000010.987654321", insp_txt.stdout)
         if TCPDUMP.exists():
             td = subprocess.run([str(TCPDUMP), "-nn", "-r", str(out_path)], capture_output=True, timeout=10)
             self.assertEqual(td.returncode, 0, td.stderr.decode(errors="replace"))
+
+    def test_streaming_no_whole_file_bytesio(self):
+        # Verify main() streams directly from fd rather than wrapping the whole file in BytesIO.
+        src = PCAPNG_TOOL.read_text(encoding="utf-8")
+        self.assertNotIn("BytesIO", src)
+        self.assertIn("open_regular_input", src)
+        self.assertIn("MAX_KEYLOG_BYTES", src)
 
     def test_no_keylog_mode_0644_and_symlink_fifo_refusal(self):
         pcap_path = self.dir / "plain.pcap"
@@ -306,8 +320,82 @@ class TestGpsWardrive(unittest.TestCase):
         rmap = {r["MAC"]: r for r in rows}
         self.assertEqual(rmap["aa:bb:cc:dd:ee:01"]["SSID"], "'=CMD|' /C calc'!A0")
         self.assertEqual(rmap["aa:bb:cc:dd:ee:01"]["RSSI"], "-52")  # numeric RSSI preserved
+        # HDOP 0.9 * 5.0 = 4.50 approx meters
+        self.assertEqual(rmap["aa:bb:cc:dd:ee:01"]["AccuracyMeters"], "4.50")
         self.assertEqual(rmap["02:11:22:33:44:55"]["SSID"], "' +PlusNet")
         self.assertIn("WPA3-SAE", rmap["02:11:22:33:44:55"]["AuthMode"])
+
+    def test_newline_formula_escape_tcp_line_cap_and_aps_cap(self):
+        nmea_path = self.dir / "rmc_only.nmea"
+        # RMC-only fix has no HDOP, so AccuracyMeters must be empty.
+        nmea_path.write_text(
+            nmea_wrap("GPRMC,123519,A,3746.4940,N,12225.1640,W,0.0,0.0,251226,,,A") + "\n",
+            encoding="utf-8",
+        )
+        ndjson = json.dumps({
+            "type": "beacon",
+            "channel": 6,
+            "bssid": "02:cc:dd:ee:ff:01",
+            "ssid": "\n=HYPERLINK(\"http://x\")",
+            "signal_dbm": -50,
+            "security": "Open",
+        }) + "\n"
+        csv_path = self.dir / "nl.csv"
+        res = run_tool(GPS_TOOL, "--nmea", str(nmea_path), "--wigle-csv", str(csv_path), stdin_text=ndjson)
+        self.assertEqual(res.returncode, 0, res.stderr.decode())
+        import io
+        csv_text = csv_path.read_text(encoding="utf-8")
+        _, csv_body = csv_text.split("\n", 1)
+        rows = list(csv.DictReader(io.StringIO(csv_body, newline="")))
+        self.assertEqual(rows[0]["SSID"], "'\n=HYPERLINK(\"http://x\")")
+        self.assertEqual(rows[0]["AccuracyMeters"], "")
+
+        # Verify TCP NMEA reader caps oversized line without newline and recovers on next line.
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        srv.listen(1)
+        valid_rmc = nmea_wrap("GNRMC,120000,A,3746.4940,N,12225.1640,W,0,0,251226,,,A")
+
+        def _serve_oversized():
+            conn, _ = srv.accept()
+            with conn:
+                conn.sendall(b"$" + b"A" * (70 * 1024) + b"\n")
+                conn.sendall((valid_rmc + "\r\n").encode())
+                time.sleep(0.2)
+
+        th = threading.Thread(target=_serve_oversized, daemon=True)
+        th.start()
+        try:
+            nd_ok = json.dumps({"type": "beacon", "channel": 1, "bssid": "02:aa:bb:cc:dd:99", "ssid": "AfterBig", "signal_dbm": -42, "security": "Open"}) + "\n"
+            gj_path = self.dir / "big.geojson"
+            res_big = run_tool(GPS_TOOL, "--nmea-tcp", f"127.0.0.1:{port}", "--wait-fix", "2.0", "--geojson", str(gj_path), "--stats", stdin_text=nd_ok)
+            self.assertEqual(res_big.returncode, 0, res_big.stderr.decode())
+            stats = json.loads(res_big.stderr.decode())
+            self.assertGreaterEqual(stats["nmea_invalid"], 1)
+            self.assertEqual(len(json.loads(gj_path.read_text(encoding="utf-8"))["features"]), 1)
+        finally:
+            srv.close()
+            th.join(timeout=2)
+
+        # Verify aps dict cap at 4096.
+        many_lines = []
+        for i in range(4110):
+            many_lines.append(json.dumps({
+                "type": "beacon",
+                "channel": 6,
+                "bssid": f"02:00:00:00:{(i >> 8) & 0xFF:02x}:{i & 0xFF:02x}",
+                "ssid": f"AP{i}",
+                "signal_dbm": -60,
+                "security": "Open",
+            }))
+        gj_cap = self.dir / "cap.geojson"
+        res_cap = run_tool(GPS_TOOL, "--nmea", str(nmea_path), "--geojson", str(gj_cap), "--stats", stdin_text="\n".join(many_lines) + "\n")
+        self.assertEqual(res_cap.returncode, 0, res_cap.stderr.decode())
+        cap_stats = json.loads(res_cap.stderr.decode())
+        self.assertEqual(cap_stats["unique_bssids"], 4096)
+        self.assertEqual(cap_stats["ignored"], 14)
 
     def test_tcp_nmea_stream_and_void_invalidation(self):
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -521,6 +609,92 @@ class TestDashboard(unittest.TestCase):
         time.sleep(0.3)
         self.assertFalse(marker.exists(), "shell injection executed!")
 
+    def test_host_rebinding_guard_survey_cap_and_sse_limit(self):
+        # Feed 140 distinct survey channels to verify MAX_SURVEY=128 cap.
+        ndjson_path = self.dir / "survey.ndjson"
+        ndjson_path.write_text(
+            "\n".join(
+                json.dumps({"type": "survey", "channel": ch, "busy_pct": 10, "noise_dbm": -90})
+                for ch in range(1, 141)
+            ) + "\n",
+            encoding="utf-8",
+        )
+        self.proc = subprocess.Popen(
+            [sys.executable, str(DASH_TOOL), "--input", str(ndjson_path), "--port", "0"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        url_line = self.proc.stdout.readline().strip()
+        port = int(re.match(r"^http://127\.0\.0\.1:(\d+)/$", url_line).group(1))
+        time.sleep(0.25)
+
+        # Reject invalid Host headers (DNS rebinding protection).
+        for bad_host in ("evil.example", f"localhost:{port}", f"127.0.0.1:{port + 1}", "127.0.0.1.evil"):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.putrequest("GET", "/api/state", skip_host=True)
+                conn.putheader("Host", bad_host)
+                conn.endheaders()
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 403, f"expected 403 for Host={bad_host!r}")
+            finally:
+                conn.close()
+
+        # Bare Host: 127.0.0.1 and exact Host: 127.0.0.1:<port> are both accepted.
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.putrequest("GET", "/api/state", skip_host=True)
+            conn.putheader("Host", "127.0.0.1")
+            conn.endheaders()
+            resp = conn.getresponse()
+            state = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(len(state["survey"]), 128)
+        finally:
+            conn.close()
+
+        # Open 16 concurrent /events SSE clients, wait for initial state, then verify #17 gets 503.
+        sse_conns = []
+        try:
+            for _ in range(16):
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("GET", "/events")
+                r = c.getresponse()
+                self.assertEqual(r.status, 200)
+                buf = b""
+                while b"\n\n" not in buf:
+                    part = r.read1(4096)
+                    if not part:
+                        break
+                    buf += part
+                self.assertIn(b"event: state", buf)
+                sse_conns.append((c, r))
+
+            extra = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                extra.request("GET", "/events")
+                r_extra = extra.getresponse()
+                r_extra.read()
+                self.assertEqual(r_extra.status, 503)
+            finally:
+                extra.close()
+        finally:
+            for c, r in sse_conns:
+                r.close()
+                c.close()
+
+        # After closing clients, wait >0.5s wait_after timeout and verify /events is available again.
+        time.sleep(0.8)
+        c_after = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            c_after.request("GET", "/events")
+            r_after = c_after.getresponse()
+            self.assertEqual(r_after.status, 200)
+        finally:
+            c_after.close()
+
 
 class TestConformanceAudit(unittest.TestCase):
     def setUp(self):
@@ -639,6 +813,75 @@ class TestConformanceAudit(unittest.TestCase):
         os.mkfifo(fifo)
         res_fifo = run_tool(AUDIT_TOOL, str(nd_path), "--markdown", str(fifo), timeout=5)
         self.assertNotEqual(res_fifo.returncode, 0)
+
+    def test_non_robust_actions_bip_mme_caps_and_md_escape(self):
+        b_wpa2 = bytes.fromhex("020000000042")
+        b_pmf = bytes.fromhex("020000000043")
+        mcast = bytes.fromhex("ffffffffffff")
+        sta = bytes.fromhex("aabbccddeeff")
+        bip_mme = bytes([76, 16]) + b"\x00" * 16
+
+        records = [
+            (make_beacon(b_wpa2, "Bad<SSID>\n# H1", ies=make_rsn_ie(akms=(2,), caps=0x0000)), 100, 0),
+            (make_beacon(b_pmf, "PmfNet", ies=make_rsn_ie(akms=(2,), caps=0x00C0, gmgmt=6)), 100, 1000),
+        ]
+        # Categories 11 (Unprotected WNM), 20 (Unprotected DMG), and 21 (VHT) must NOT trigger robust action bursts.
+        for cat in (11, 20, 21):
+            for idx in range(5):
+                records.append((make_mgmt_frame(13, sta, b_wpa2, b_wpa2, body=bytes([cat, 1, 0])), 101 + cat, idx * 10000))
+        # Group-addressed Deauth/Disassoc/Action with trailing BIP MME (ID 76, len 16) must NOT count as unprotected.
+        for idx in range(5):
+            records.append((make_mgmt_frame(12, mcast, b_pmf, b_pmf, body=b"\x07\x00" + bip_mme), 150, idx * 10000))
+            records.append((make_mgmt_frame(10, mcast, b_pmf, b_pmf, body=b"\x08\x00" + bip_mme), 151, idx * 10000))
+            records.append((make_mgmt_frame(13, mcast, b_pmf, b_pmf, body=b"\x0a\x07" + bip_mme), 152, idx * 10000))
+        # Unicast Deauth carrying bogus ID 76 tail MUST still count as unprotected.
+        for idx in range(5):
+            records.append((make_mgmt_frame(12, sta, b_pmf, b_pmf, body=b"\x07\x00" + bip_mme), 153, idx * 10000))
+
+        pcap_path = self.dir / "audit_w3.pcap"
+        pcap_path.write_bytes(make_pcap(records))
+        md_path = self.dir / "audit_w3.md"
+        res = run_tool(AUDIT_TOOL, str(pcap_path), "--format", "json", "--markdown", str(md_path))
+        self.assertEqual(res.returncode, 0, res.stderr.decode())
+        rep = json.loads(res.stdout.decode())
+        self.assertNotIn("02:00:00:00:00:42", rep["unprotected_mgmt_counts"])
+        self.assertEqual(rep["unprotected_mgmt_counts"]["02:00:00:00:00:43"], {"deauth": 5, "disassoc": 0, "action": 0})
+        bursts = [(b["bssid"], b["kind"]) for b in rep["unprotected_mgmt_bursts"]]
+        self.assertEqual(bursts, [("02:00:00:00:00:43", "deauth")])
+
+        md = md_path.read_text(encoding="utf-8")
+        self.assertNotIn("<SSID>", md)
+        self.assertIn("&lt;SSID&gt; # H1", md)
+        self.assertNotIn("\n# H1", md)
+
+        # Verify MAX_BSS=2048 and MAX_UNPROT_EVENTS=4096 caps.
+        nd_lines = []
+        for i in range(2060):
+            nd_lines.append(json.dumps({
+                "type": "beacon",
+                "channel": 6,
+                "bssid": f"02:11:00:00:{(i >> 8) & 0xFF:02x}:{i & 0xFF:02x}",
+                "ssid": f"B{i}",
+                "privacy": False,
+                "security": "Open",
+                "pmf": "none",
+            }))
+        nd_cap = self.dir / "cap.ndjson"
+        nd_cap.write_text("\n".join(nd_lines) + "\n", encoding="utf-8")
+        res_cap = run_tool(AUDIT_TOOL, str(nd_cap), "--format", "json")
+        self.assertEqual(res_cap.returncode, 0, res_cap.stderr.decode())
+        self.assertEqual(json.loads(res_cap.stdout.decode())["bss_count"], 2048)
+
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("audit_mod", str(AUDIT_TOOL))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        aud = mod.ConformanceAuditor()
+        for i in range(4150):
+            b = bytes([0x02, 0x22, 0x00, 0x00, (i >> 8) & 0xFF, i & 0xFF])
+            aud.feed_pcap_record(float(i), make_mgmt_frame(12, sta, b, b, body=b"\x07\x00"))
+        self.assertLessEqual(len(aud.unprot_counts), 2048)
+        self.assertEqual(sum(len(v) for v in aud.unprot_events.values()), 4096)
 
 
 if __name__ == "__main__":

@@ -25,6 +25,8 @@ import struct
 import sys
 
 MAX_INCL_LEN = 4 * 1024 * 1024
+MAX_BSS = 2048
+MAX_UNPROT_EVENTS = 4096
 OUI_WFA_RSN = b"\x00\x0f\xac"
 OUI_MSFT_WPA = b"\x00\x50\xf2"
 
@@ -81,7 +83,8 @@ AKM_NAMES = {
 }
 
 # Robust Management Action categories (IEEE 802.11-2020 Table 9-51).
-ROBUST_ACTION_CATEGORIES = {0, 1, 2, 3, 5, 6, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21}
+# Categories 11 (Unprotected WNM), 20 (Unprotected DMG), and 21 (VHT) are non-robust.
+ROBUST_ACTION_CATEGORIES = {0, 1, 2, 3, 5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 18, 19}
 
 
 class AuditError(Exception):
@@ -408,12 +411,29 @@ def classify_bss_from_ndjson(obj):
     return "WPA2-PSK", pmf, findings
 
 
+def has_bip_mme(frame):
+    """Return True if a group-addressed mgmt frame carries a trailing BIP MME (ID 76, len 16)."""
+    return bool(frame[4] & 1) and len(frame) >= 44 and frame[-18] == 76 and frame[-17] == 16
+
+
+def _md_escape(val):
+    return (
+        str(val)
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .replace("|", "\\|")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+
+
 class ConformanceAuditor:
     def __init__(self, burst_threshold=5, window=10.0):
         self.burst_threshold = burst_threshold
         self.window = window
         self.bss = {}
         self.unprot_events = defaultdict(list)  # (bssid, kind) -> [ts]
+        self._unprot_event_total = 0
         self.unprot_counts = defaultdict(lambda: {"deauth": 0, "disassoc": 0, "action": 0})
         self.stats = {
             "records": 0,
@@ -424,6 +444,13 @@ class ConformanceAuditor:
             "truncated_records": 0,
             "parse_errors": 0,
         }
+
+    def _record_unprot(self, bssid, kind, ts):
+        if bssid in self.unprot_counts or len(self.unprot_counts) < MAX_BSS:
+            self.unprot_counts[bssid][kind] += 1
+        if self._unprot_event_total < MAX_UNPROT_EVENTS:
+            self.unprot_events[(bssid, kind)].append(ts)
+            self._unprot_event_total += 1
 
     def feed_pcap_record(self, ts, data):
         self.stats["records"] += 1
@@ -494,6 +521,8 @@ class ConformanceAuditor:
 
             tier, pmf_status, findings = classify_bss_from_ies(privacy, rsn, has_wpa1, has_rsnxe, sae_h2e)
             prev = self.bss.get(bssid)
+            if prev is None and len(self.bss) >= MAX_BSS:
+                return
             frames = (prev["frames"] + 1) if prev else 1
             self.bss[bssid] = {
                 "bssid": bssid,
@@ -516,16 +545,15 @@ class ConformanceAuditor:
                 "findings": findings,
             }
         elif subtype == 12 and not protected:
-            self.unprot_events[(bssid, "deauth")].append(ts)
-            self.unprot_counts[bssid]["deauth"] += 1
+            if not has_bip_mme(frame):
+                self._record_unprot(bssid, "deauth", ts)
         elif subtype == 10 and not protected:
-            self.unprot_events[(bssid, "disassoc")].append(ts)
-            self.unprot_counts[bssid]["disassoc"] += 1
+            if not has_bip_mme(frame):
+                self._record_unprot(bssid, "disassoc", ts)
         elif subtype == 13 and not protected and len(frame) >= 26:
             cat = frame[24]
-            if cat in ROBUST_ACTION_CATEGORIES:
-                self.unprot_events[(bssid, "action")].append(ts)
-                self.unprot_counts[bssid]["action"] += 1
+            if cat in ROBUST_ACTION_CATEGORIES and not has_bip_mme(frame):
+                self._record_unprot(bssid, "action", ts)
 
     def feed_ndjson_line(self, raw_line):
         line = raw_line.strip()
@@ -545,6 +573,8 @@ class ConformanceAuditor:
         self.stats["beacons"] += 1
         tier, pmf_status, findings = classify_bss_from_ndjson(obj)
         prev = self.bss.get(bssid)
+        if prev is None and len(self.bss) >= MAX_BSS:
+            return
         frames = (prev["frames"] + 1) if prev else 1
         self.bss[bssid] = {
             "bssid": bssid,
@@ -667,7 +697,7 @@ def render_markdown(report):
         "|---|---|",
     ]
     for tier, cnt in report["tier_counts"].items():
-        lines.append(f"| {tier} | {cnt} |")
+        lines.append(f"| {_md_escape(tier)} | {cnt} |")
     if not report["tier_counts"]:
         lines.append("| (none) | 0 |")
     lines += [
@@ -679,17 +709,21 @@ def render_markdown(report):
     ]
     for b in report["bss"]:
         h2e = "n/a" if b["sae_h2e"] is None else ("yes" if b["sae_h2e"] else "no")
-        fstr = "; ".join(f["code"] for f in b["findings"]) or "none"
-        ssid = (b["ssid"] or "(hidden)").replace("|", "\\|")
-        lines.append(f"| `{b['bssid']}` | {ssid} | {b['channel'] or '-'} | {b['tier']} | {b['pmf']} | {h2e} | {fstr} |")
+        fstr = _md_escape("; ".join(f["code"] for f in b["findings"]) or "none")
+        ssid = _md_escape(b["ssid"] or "(hidden)")
+        bssid = _md_escape(b["bssid"])
+        tier = _md_escape(b["tier"])
+        pmf = _md_escape(b["pmf"])
+        lines.append(f"| `{bssid}` | {ssid} | {b['channel'] or '-'} | {tier} | {pmf} | {h2e} | {fstr} |")
     lines += ["", "## Unprotected Management Bursts", ""]
     if not report["unprotected_mgmt_bursts"]:
         lines.append("None detected.")
     else:
         for bu in report["unprotected_mgmt_bursts"]:
             lines.append(
-                f"- **{bu['severity'].upper()}** `{bu['bssid']}` ({bu['kind']} x{bu['count']} "
-                f"in {bu['window_span']}s, BSS PMF={bu['bss_pmf']}): {bu['note']}"
+                f"- **{_md_escape(bu['severity'].upper())}** `{_md_escape(bu['bssid'])}` "
+                f"({_md_escape(bu['kind'])} x{bu['count']} "
+                f"in {bu['window_span']}s, BSS PMF={_md_escape(bu['bss_pmf'])}): {_md_escape(bu['note'])}"
             )
     return "\n".join(lines) + "\n"
 
