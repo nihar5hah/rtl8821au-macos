@@ -525,6 +525,7 @@ static int monTxSelftest(void) {
   if (!parseWidthSpec("40+", &w, &dir) || w != 40 || dir != 1) return 1;
   if (!parseWidthSpec("40-", &w, &dir) || w != 40 || dir != -1) return 1;
   if (parseWidthSpec("160", &w, &dir)) return 1;
+  if (parseWidthSpec("5", &w, &dir) || parseWidthSpec("10", &w, &dir)) return 1; // 8821A has no narrowband BB setup.
   struct HopList hop;
   if (!parseChannelSpec("1,6,11", 20, 0, &hop) || hop.count != 3 ||
       hop.channels[0] != 1 || hop.channels[1] != 6 || hop.channels[2] != 11) return 1;
