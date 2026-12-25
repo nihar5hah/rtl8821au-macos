@@ -172,13 +172,13 @@ static void tkipPhase2(uint8_t rc4key[16], const uint8_t tk[16], const uint16_t 
   forced_memzero(ppk, sizeof(ppk));
 }
 
-// Standalone RC4 (skip=0) for TKIP MPDUs; always zeros state before return.
-static void tkipRc4(const uint8_t key[16], uint8_t *data, size_t len) {
+// Standalone RC4 (skip=0) for WEP/TKIP MPDUs; always zeros state before return.
+static void wepRc4(const uint8_t *key, size_t keyLen, uint8_t *data, size_t len) {
   uint8_t s[256];
   for (unsigned i = 0; i < 256; i++) s[i] = (uint8_t)i;
   unsigned j = 0;
   for (unsigned i = 0; i < 256; i++) {
-    j = (j + s[i] + key[i & 15u]) & 0xffu;
+    j = (j + s[i] + key[i % keyLen]) & 0xffu;
     uint8_t t = s[i]; s[i] = s[j]; s[j] = t;
   }
   unsigned x = 0;
@@ -190,6 +190,89 @@ static void tkipRc4(const uint8_t key[16], uint8_t *data, size_t len) {
     data[k] ^= s[(s[x] + s[j]) & 0xffu];
   }
   forced_memzero(s, sizeof(s));
+}
+
+static void tkipRc4(const uint8_t key[16], uint8_t *data, size_t len) {
+  wepRc4(key, 16u, data, len);
+}
+
+// IEEE 802.11-2020 §12.5.2.4 TKIP 60-second Michael MIC countermeasures lockout.
+static uint64_t tkipCountermeasuresUntilMs;
+
+static bool tkipCountermeasuresBlocked(uint64_t nowMs) {
+  if (!tkipCountermeasuresUntilMs) return false;
+  if (nowMs == UINT64_MAX) return true; // Fail closed on invalid clock.
+  if (nowMs >= tkipCountermeasuresUntilMs) {
+    tkipCountermeasuresUntilMs = 0;
+    return false;
+  }
+  return true;
+}
+
+// Record a Michael MIC failure, send EAPOL-Key MIC Failure Report, and trigger
+// 60s countermeasures (disconnect/deauth + lockout) on a second failure within 60,000 ms.
+static bool tkipHandleMicFailure(struct WpaSession *w, bool pairwise, uint64_t nowMs) {
+  if (!w || !w->wpa1 || w->state == WPA_DISCONNECTED) return false;
+  if (w->sm) wpa_sm_key_request(w->sm, 1, pairwise ? 1 : 0);
+  if (w->tkipMicFailValid &&
+      (nowMs == UINT64_MAX || nowMs < w->tkipMicFailMs || nowMs - w->tkipMicFailMs <= 60000u)) {
+    uint64_t until = (nowMs == UINT64_MAX || nowMs > UINT64_MAX - 60000u)
+                       ? UINT64_MAX : nowMs + 60000u;
+    w->tkipCountermeasuresUntilMs = until;
+    w->tkipCountermeasuresActive = true;
+    tkipCountermeasuresUntilMs = until;
+    w->tkipMicFailValid = false;
+    w->tkipMicFailMs = 0;
+    w->failure = SESSION_LINK_LOST;
+    fputs("TKIP Michael MIC countermeasures triggered (2 failures within 60s); disconnecting and locking out for 60s\n", stderr);
+    return true;
+  }
+  w->tkipMicFailMs = nowMs;
+  w->tkipMicFailValid = true;
+  fprintf(stderr, "TKIP Michael MIC failure (%s); EAPOL-Key MIC Failure Report queued\n",
+          pairwise ? "unicast" : "group");
+  return false;
+}
+
+// Strictly opt-in legacy WEP helpers (cryptographically broken; never auto-selected).
+static int wepHexNibble(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+  if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+  return -1;
+}
+
+static int wepParseKey(const char *input, uint8_t outKey[13], size_t *outLen) {
+  if (!input || !outKey || !outLen) return -1;
+  forced_memzero(outKey, 13);
+  *outLen = 0;
+  size_t n = strlen(input);
+  if (n == 5 || n == 13) {
+    memcpy(outKey, input, n);
+    *outLen = n;
+    return 0;
+  }
+  if (n == 10 || n == 26) {
+    uint8_t tmp[13] = {0};
+    for (size_t i = 0; i < n / 2; i++) {
+      int hi = wepHexNibble(input[2 * i]);
+      int lo = wepHexNibble(input[2 * i + 1]);
+      if (hi < 0 || lo < 0) {
+        forced_memzero(tmp, sizeof(tmp));
+        return -1;
+      }
+      tmp[i] = (uint8_t)((hi << 4) | lo);
+    }
+    memcpy(outKey, tmp, n / 2);
+    forced_memzero(tmp, sizeof(tmp));
+    *outLen = n / 2;
+    return 0;
+  }
+  return -1;
+}
+
+static bool wepSelectAp(const struct Beacon *ap) {
+  return ap && ap->privacy && !ap->rsnLength && !ap->wpaIeLen;
 }
 
 static bool tkipConstEq(const uint8_t *a, const uint8_t *b, size_t len) {
@@ -376,6 +459,8 @@ static size_t tkipDecrypt(struct WpaSession *w, const uint8_t *frame, size_t len
                           uint8_t plain[4096]) {
   if (!w || !w->ap || !frame || !plain || length < 49 || (frame[1] & 0x47) != 0x42)
     return 0;
+  uint64_t nowMs = monotonicMs();
+  if (w->tkipCountermeasuresActive || tkipCountermeasuresBlocked(nowMs)) return 0;
   if (memcmp(frame + 10, w->ap->bssid, 6)) return 0;
   bool group = is_multicast_ether_addr(frame + 4);
   if (!group && memcmp(frame + 4, w->own, 6)) return 0;
@@ -410,7 +495,10 @@ static size_t tkipDecrypt(struct WpaSession *w, const uint8_t *frame, size_t len
 
   uint8_t prio = qos ? (uint8_t)(frame[24] & 7u) : 0;
   michaelMicFrame(w->tkipRxMic[slot], frame + 4, frame + 16, prio, scratch, payloadLen, calcMic);
-  if (!tkipConstEq(calcMic, scratch + payloadLen, 8u)) goto out;
+  if (!tkipConstEq(calcMic, scratch + payloadLen, 8u)) {
+    (void)tkipHandleMicFailure(w, !group, nowMs);
+    goto out;
+  }
 
   w->rxPn[slot][tid] = tsc;
   if (!group) forced_memzero(&w->previousPairwise, sizeof(w->previousPairwise));
@@ -423,6 +511,101 @@ out:
   forced_memzero(ttak, sizeof(ttak));
   forced_memzero(rc4key, sizeof(rc4key));
   forced_memzero(calcMic, sizeof(calcMic));
+  forced_memzero(icvBytes, sizeof(icvBytes));
+  return result;
+}
+
+// SW-only legacy WEP encrypt: 24-bit IV + KeyID + RC4 + CRC-32 ICV (no HW CAM).
+static size_t wepEncryptFrame(struct WpaSession *w, const uint8_t dest[6],
+                              const uint8_t *payload, size_t length, int tid,
+                              uint8_t buffer[4096]) {
+  if (!w || !w->ap || !w->wep || (w->wepKeyLen != 5u && w->wepKeyLen != 13u) ||
+      w->state != WPA_COMPLETED || !dest || !payload || !buffer ||
+      tid < -1 || tid > 7 || !length || length > 4000u)
+    return 0;
+  memset(buffer, 0, 80);
+  size_t header = tid < 0 ? 24u : 26u;
+  uint8_t *frame = buffer + 40;
+  frame[0] = tid < 0 ? 0x08 : 0x88;
+  frame[1] = 0x41u; // ToDS + Protected
+  uint16_t sequence = 0;
+  if (tid >= 0) {
+    sequence = w->txSeq[tid];
+    w->txSeq[tid] = (uint16_t)((sequence + 1u) & 0xfffu);
+    WPA_PUT_LE16(frame + 22, (uint16_t)(sequence << 4));
+    frame[24] = (uint8_t)tid;
+  }
+  memcpy(frame + 4, w->ap->bssid, 6);
+  memcpy(frame + 10, w->own, 6);
+  memcpy(frame + 16, dest, 6);
+
+  w->wepIv = (w->wepIv + 1u) & 0xffffffu;
+  uint8_t *iv = frame + header;
+  iv[0] = (uint8_t)(w->wepIv & 0xffu);
+  iv[1] = (uint8_t)((w->wepIv >> 8) & 0xffu);
+  iv[2] = (uint8_t)((w->wepIv >> 16) & 0xffu);
+  iv[3] = (uint8_t)((w->wepKeyIndex & 3u) << 6); // ExtIV bit 5 stays 0.
+
+  uint8_t *body = iv + 4;
+  memcpy(body, payload, length);
+  uint32_t icv = (uint32_t)crc32(0, body, (uInt)length);
+  WPA_PUT_LE32(body + length, icv);
+
+  uint8_t rc4Key[16] = {0};
+  memcpy(rc4Key, iv, 3);
+  memcpy(rc4Key + 3, w->wepKey, w->wepKeyLen);
+  wepRc4(rc4Key, 3u + w->wepKeyLen, body, length + 4u);
+  forced_memzero(rc4Key, sizeof(rc4Key));
+
+  size_t mpduLength = header + 4u + length + 4u;
+  txDescriptor(buffer, mpduLength, w->ap->channel, tid < 0 ? 0 : tid);
+  if (tid >= 0) {
+    WPA_PUT_LE32(buffer, WPA_GET_LE32(buffer) & ~(1u << 31));
+    WPA_PUT_LE32(buffer + 32, 0);
+    WPA_PUT_LE32(buffer + 36, (uint32_t)sequence << 12);
+    txChecksum(buffer);
+  }
+  return 40u + mpduLength;
+}
+
+// SW-only legacy WEP decrypt (input retains 4-byte FCS); constant-time ICV check.
+static size_t wepDecryptFrame(struct WpaSession *w, const uint8_t *frame, size_t length,
+                              uint8_t plain[4096]) {
+  if (!w || !w->ap || !w->wep || (w->wepKeyLen != 5u && w->wepKeyLen != 13u) ||
+      w->state != WPA_COMPLETED || !frame || !plain || length < 37u ||
+      (frame[1] & 0x47u) != 0x42u)
+    return 0;
+  if (memcmp(frame + 10, w->ap->bssid, 6)) return 0;
+  bool group = is_multicast_ether_addr(frame + 4);
+  if (!group && memcmp(frame + 4, w->own, 6)) return 0;
+  size_t header = dataHeaderLength(frame, length);
+  if (!header || length <= header + 12u) return 0; // 4B IV + 4B ICV + 4B FCS.
+  bool qos = frame[0] == 0x88;
+  if (qos && (frame[24] & 0x80u)) return 0; // A-MSDU forbidden with WEP.
+  const uint8_t *iv = frame + header;
+  if ((iv[3] & 0x3fu) != 0 || (iv[3] >> 6) != (w->wepKeyIndex & 3u)) return 0;
+  size_t payloadLen = length - header - 12u;
+  if (!payloadLen || payloadLen > 4084u) return 0;
+
+  uint8_t scratch[4096], rc4Key[16] = {0}, icvBytes[4];
+  size_t result = 0;
+  memcpy(scratch, iv + 4, payloadLen + 4u);
+  memcpy(rc4Key, iv, 3);
+  memcpy(rc4Key + 3, w->wepKey, w->wepKeyLen);
+  wepRc4(rc4Key, 3u + w->wepKeyLen, scratch, payloadLen + 4u);
+
+  uint32_t calcIcv = (uint32_t)crc32(0, scratch, (uInt)payloadLen);
+  WPA_PUT_LE32(icvBytes, calcIcv);
+  if (!tkipConstEq(icvBytes, scratch + payloadLen, 4u)) goto out;
+
+  uint8_t tid = qos ? (uint8_t)(frame[24] & 15u) : 16u;
+  rxFragClearMatch(&w->rxFrag, frame + 10, frame + 4, tid,
+                   (uint16_t)(WPA_GET_LE16(frame + 22) >> 4));
+  memcpy(plain, scratch, payloadLen);
+  result = payloadLen;
+out:
+  forced_memzero(scratch, payloadLen + 4u);
+  forced_memzero(rc4Key, sizeof(rc4Key));
   forced_memzero(icvBytes, sizeof(icvBytes));
   return result;
 }
@@ -858,7 +1041,96 @@ static int tkipSelftest(void) {
     WPA_PUT_LE32(wire + gkMpdu, (uint32_t)crc32(0, wire, (uInt)gkMpdu));
     TKIP_CHECK(ccmpDecrypt(&ws, wire, gkMpdu + 4, plain) == sizeof(payload));
     TKIP_CHECK(!memcmp(plain, payload, sizeof(payload)));
+
+    // 6. TKIP 60-second Michael MIC countermeasures (IEEE 802.11-2020 §12.5.2.4).
+    tkipCountermeasuresUntilMs = 0;
+    ws.tkipMicFailValid = false; ws.tkipMicFailMs = 0;
+    ws.tkipCountermeasuresActive = false; ws.tkipCountermeasuresUntilMs = 0;
+    ws.pendingLength = 0;
+    // Build a valid-ICV, bad-MIC unicast frame from AP at TSC=11 to trigger 1st failure via tkipDecrypt.
+    size_t mLen = tkipEncryptWithSlot(&hsAp, 4u, 0u, own, bssid, bssid, own, bssid,
+                                      0x02u, payload, sizeof(payload), -1, txBuf, 11);
+    size_t mMpdu = mLen - 40;
+    {
+      uint16_t t[5]; uint8_t rk[16];
+      tkipPhase1(t, ws.keys[4], bssid, 0);
+      tkipPhase2(rk, ws.keys[4], t, 11);
+      memcpy(wire, txBuf + 40, mMpdu);
+      tkipRc4(rk, wire + 32, sizeof(payload) + 12u);
+      wire[32] ^= 0x01; // Flip plaintext byte without updating Michael MIC.
+      WPA_PUT_LE32(wire + 32 + sizeof(payload) + 8u,
+                   (uint32_t)crc32(0, wire + 32, (uInt)(sizeof(payload) + 8u)));
+      tkipRc4(rk, wire + 32, sizeof(payload) + 12u);
+      WPA_PUT_LE32(wire + mMpdu, (uint32_t)crc32(0, wire, (uInt)mMpdu));
+      forced_memzero(t, sizeof(t));
+      forced_memzero(rk, sizeof(rk));
+    }
+    TKIP_CHECK(tkipDecrypt(&ws, wire, mMpdu + 4, plain) == 0);
+    TKIP_CHECK(ws.tkipMicFailValid && !ws.tkipCountermeasuresActive &&
+               ws.state == WPA_COMPLETED && !tkipCountermeasuresUntilMs);
+    TKIP_CHECK(ws.pendingLength > 40 + 24 + 8 + 8 + 99);
+    // Verify queued 1st EAPOL-Key MIC Failure Report (ERROR|REQUEST|SECURE|MIC|KEY_TYPE).
+    {
+      const uint8_t *piv = ws.pending + 40 + 24;
+      uint64_t ptsc = (uint64_t)piv[2] | ((uint64_t)piv[0] << 8) | ((uint64_t)piv[4] << 16) |
+                      ((uint64_t)piv[5] << 24) | ((uint64_t)piv[6] << 32) | ((uint64_t)piv[7] << 40);
+      size_t pbody = ws.pendingLength - (40 + 24 + 8 + 12);
+      uint8_t dec[512]; uint16_t t[5]; uint8_t rk[16];
+      TKIP_CHECK(pbody <= sizeof(dec) && pbody >= 8 + 99);
+      memcpy(dec, piv + 8, pbody);
+      tkipPhase1(t, ws.keys[4], own, (uint32_t)(ptsc >> 16));
+      tkipPhase2(rk, ws.keys[4], t, (uint16_t)(ptsc & 0xffffu));
+      tkipRc4(rk, dec, pbody);
+      uint16_t kinfo = WPA_GET_BE16(dec + 8 + 5);
+      uint16_t reqBits = WPA_KEY_INFO_ERROR | WPA_KEY_INFO_REQUEST | WPA_KEY_INFO_SECURE |
+                         WPA_KEY_INFO_MIC | WPA_KEY_INFO_KEY_TYPE;
+      TKIP_CHECK(!memcmp(dec, "\xaa\xaa\x03\0\0\0\x88\x8e", 8) && (kinfo & reqBits) == reqBits);
+      forced_memzero(dec, sizeof(dec)); forced_memzero(t, sizeof(t)); forced_memzero(rk, sizeof(rk));
+    }
+    // Reset timestamp to deterministic base; failure > 60,000 ms later resets the window.
+    uint64_t t0 = 100000u;
+    ws.tkipMicFailMs = t0;
+    ws.tkipMicFailValid = true;
+    ws.pendingLength = 0;
+    TKIP_CHECK(!tkipHandleMicFailure(&ws, false, t0 + 60001u));
+    TKIP_CHECK(ws.tkipMicFailValid && ws.tkipMicFailMs == t0 + 60001u &&
+               !ws.tkipCountermeasuresActive && ws.state == WPA_COMPLETED &&
+               !tkipCountermeasuresUntilMs && ws.pendingLength > 40 + 24 + 8 + 8 + 99);
+    // Verify group MIC Failure Report has ERROR|REQUEST|SECURE|MIC and KEY_TYPE cleared.
+    {
+      const uint8_t *piv = ws.pending + 40 + 24;
+      uint64_t ptsc = (uint64_t)piv[2] | ((uint64_t)piv[0] << 8) | ((uint64_t)piv[4] << 16) |
+                      ((uint64_t)piv[5] << 24) | ((uint64_t)piv[6] << 32) | ((uint64_t)piv[7] << 40);
+      size_t pbody = ws.pendingLength - (40 + 24 + 8 + 12);
+      uint8_t dec[512]; uint16_t t[5]; uint8_t rk[16];
+      memcpy(dec, piv + 8, pbody);
+      tkipPhase1(t, ws.keys[4], own, (uint32_t)(ptsc >> 16));
+      tkipPhase2(rk, ws.keys[4], t, (uint16_t)(ptsc & 0xffffu));
+      tkipRc4(rk, dec, pbody);
+      uint16_t kinfo = WPA_GET_BE16(dec + 8 + 5);
+      uint16_t grpBits = WPA_KEY_INFO_ERROR | WPA_KEY_INFO_REQUEST | WPA_KEY_INFO_SECURE | WPA_KEY_INFO_MIC;
+      TKIP_CHECK((kinfo & grpBits) == grpBits && !(kinfo & WPA_KEY_INFO_KEY_TYPE));
+      forced_memzero(dec, sizeof(dec)); forced_memzero(t, sizeof(t)); forced_memzero(rk, sizeof(rk));
+    }
+    // Second failure within 60,000 ms sends 2nd report, activates countermeasures & 60s lockout.
+    ws.pendingLength = 0;
+    TKIP_CHECK(tkipHandleMicFailure(&ws, true, t0 + 120001u));
+    TKIP_CHECK(ws.tkipCountermeasuresActive && ws.pendingLength > 40 + 24 + 8 + 8 + 99);
+    TKIP_CHECK(ws.tkipCountermeasuresUntilMs == t0 + 180001u &&
+               tkipCountermeasuresUntilMs == t0 + 180001u);
+    TKIP_CHECK(tkipCountermeasuresBlocked(t0 + 180000u));
+    // Active countermeasures drop even valid TKIP frames.
+    size_t validLate = tkipEncryptWithSlot(&hsAp, 4u, 0u, own, bssid, bssid, own, bssid,
+                                           0x02u, payload, sizeof(payload), -1, txBuf, 99);
+    memcpy(wire, txBuf + 40, validLate - 40);
+    WPA_PUT_LE32(wire + (validLate - 40), (uint32_t)crc32(0, wire, (uInt)(validLate - 40)));
+    TKIP_CHECK(tkipDecrypt(&ws, wire, validLate - 40 + 4, plain) == 0);
     stopWpa(&ws);
+    // Re-association blocked during 60s lockout, then allowed after expiry.
+    struct WpaSession blocked = {0};
+    TKIP_CHECK(startWpa(&blocked, &parsed, own, pmk, t0 + 150000u) == -1);
+    TKIP_CHECK(!tkipCountermeasuresBlocked(t0 + 180001u) && tkipCountermeasuresUntilMs == 0);
+    tkipCountermeasuresUntilMs = 0;
     eloop_destroy();
   } else {
     secCfg = savedCfg;
@@ -887,9 +1159,118 @@ static int tkipSelftest(void) {
     TKIP_CHECK(!memcmp(plain, payload, sizeof(payload)));
   }
 
+  // 7. Strictly opt-in legacy WEP (WEP-40/WEP-104, auto refusal, tamper/ICV/truncation, secret wipe).
+  {
+    uint8_t wk[13]; size_t wkLen = 0;
+    TKIP_CHECK(wepParseKey("abcde", wk, &wkLen) == 0 && wkLen == 5 && !memcmp(wk, "abcde", 5));
+    TKIP_CHECK(wepParseKey("0123456789", wk, &wkLen) == 0 && wkLen == 5 &&
+               wk[0] == 0x01 && wk[4] == 0x89);
+    TKIP_CHECK(wepParseKey("AbCdEf0123", wk, &wkLen) == 0 && wkLen == 5 && wk[0] == 0xab);
+    TKIP_CHECK(wepParseKey("1234567890abc", wk, &wkLen) == 0 && wkLen == 13);
+    TKIP_CHECK(wepParseKey("00112233445566778899aabbcc", wk, &wkLen) == 0 && wkLen == 13 &&
+               wk[0] == 0x00 && wk[12] == 0xcc);
+    const char *badKeys[] = {"", "abcd", "abcdef", "012345678", "0123456789a",
+                             "1234567890ab", "1234567890abcd", "012345678z",
+                             "00112233445566778899aabbc", "00112233445566778899aabbccdd",
+                             "00112233445566778899aabbgf"};
+    for (unsigned i = 0; i < COUNT(badKeys); i++)
+      TKIP_CHECK(wepParseKey(badKeys[i], wk, &wkLen) == -1);
+
+    struct Beacon wepAp = {.bssid={0x02,0x00,0x00,0x00,0x00,0x11}, .ssid="WepOld", .ssidLength=6,
+      .channel=6, .rates={0x82,0x84,0x8b,0x96,12,24,48,108}, .rateCount=8,
+      .capability=0x11, .privacy=true};
+    // Auto mode MUST refuse WEP-only AP.
+    secCfg = (struct SecurityConfig){.hasPassphrase = true};
+    TKIP_CHECK(!selectApSecurity(&wepAp, &akm, &mfp, &h2e));
+    TKIP_CHECK(!supportedTarget(&wepAp));
+    // Explicit --wep accepts WEP-only AP, rejects WPA1/WPA2/Open and PMF-required.
+    secCfg = (struct SecurityConfig){.wepMode = true};
+    TKIP_CHECK(wepParseKey("0123456789", secCfg.wepKey, &secCfg.wepKeyLen) == 0);
+    TKIP_CHECK(selectApSecurity(&wepAp, &akm, &mfp, &h2e) && supportedTarget(&wepAp));
+    TKIP_CHECK(!selectApSecurity(&parsed, &akm, &mfp, &h2e)); // WPA1 rejected
+    struct Beacon openB = wepAp; openB.privacy = false;
+    TKIP_CHECK(!selectApSecurity(&openB, &akm, &mfp, &h2e)); // Open rejected
+    secCfg.pmfMode = PMF_REQUIRED;
+    TKIP_CHECK(!selectApSecurity(&wepAp, &akm, &mfp, &h2e));
+    secCfg.pmfMode = PMF_OPTIONAL;
+    // AssocReq has NO RSN IE (48) and NO WPA1 IE (221, 00:50:f2:01).
+    uint8_t wepAssoc[512];
+    size_t wepAssocLen = managementFrame(wepAssoc, &wepAp, own, 0);
+    TKIP_CHECK(wepAssocLen > 40 + 28);
+    for (size_t p = 40 + 28; p + 2 <= wepAssocLen;) {
+      uint8_t id = wepAssoc[p], n = wepAssoc[p + 1];
+      if (n > wepAssocLen - p - 2) break;
+      TKIP_CHECK(id != 48);
+      TKIP_CHECK(!(id == 221 && n >= 4 && !memcmp(wepAssoc + p + 2, "\x00\x50\xf2\x01", 4)));
+      p += (size_t)n + 2;
+    }
+    // Round-trip both WEP-40 (5B) and WEP-104 (13B).
+    const char *wepKeys[2] = {"0123456789", "00112233445566778899aabbcc"};
+    for (unsigned k = 0; k < 2; k++) {
+      secCfg = (struct SecurityConfig){.wepMode = true, .wepKeyIndex = (uint8_t)k};
+      TKIP_CHECK(wepParseKey(wepKeys[k], secCfg.wepKey, &secCfg.wepKeyLen) == 0);
+      struct WpaSession wepSta = {0};
+      TKIP_CHECK(startWpa(&wepSta, &wepAp, own, NULL, 1000) == 0);
+      TKIP_CHECK(wepSta.wep && wepSta.state == WPA_COMPLETED && !wepSta.sm &&
+                 !wepSta.rxHwDecrypted && !wepSta.hwCryptoActive);
+      // Encrypt via ccmpEncrypt dispatch (SW only, SEC_TYPE=0, ExtIV=0).
+      size_t encLen = ccmpEncrypt(&wepSta, wepAp.bssid, payload, sizeof(payload), -1, txBuf);
+      TKIP_CHECK(encLen == 40 + 24 + 4 + sizeof(payload) + 4);
+      TKIP_CHECK(((WPA_GET_LE32(txBuf + 4) >> 22) & 3u) == 0);
+      TKIP_CHECK((txBuf[40 + 24 + 3] & 0x3fu) == 0 && (txBuf[40 + 24 + 3] >> 6) == k);
+      // Flip to FromDS unicast with FCS and decrypt via ccmpDecrypt dispatch.
+      size_t mpdu = encLen - 40;
+      memcpy(wire, txBuf + 40, mpdu);
+      wire[1] = 0x42u;
+      memcpy(wire + 4, own, 6);
+      memcpy(wire + 10, wepAp.bssid, 6);
+      memcpy(wire + 16, wepAp.bssid, 6);
+      WPA_PUT_LE32(wire + mpdu, (uint32_t)crc32(0, wire, (uInt)mpdu));
+      TKIP_CHECK(ccmpDecrypt(&wepSta, wire, mpdu + 4, plain) == sizeof(payload));
+      TKIP_CHECK(!memcmp(plain, payload, sizeof(payload)));
+      // Tamper ciphertext -> ICV fails.
+      wire[28] ^= 0x01;
+      memset(plain, 0xdd, sizeof(payload));
+      TKIP_CHECK(wepDecryptFrame(&wepSta, wire, mpdu + 4, plain) == 0 && plain[0] == 0xdd);
+      wire[28] ^= 0x01;
+      // Tamper ICV -> fails.
+      wire[mpdu - 1] ^= 0x80;
+      TKIP_CHECK(wepDecryptFrame(&wepSta, wire, mpdu + 4, plain) == 0);
+      wire[mpdu - 1] ^= 0x80;
+      // Tamper ExtIV bit & wrong KeyID -> fails.
+      wire[27] |= 0x20;
+      TKIP_CHECK(wepDecryptFrame(&wepSta, wire, mpdu + 4, plain) == 0);
+      wire[27] &= (uint8_t)~0x20;
+      wire[27] ^= 0x40;
+      TKIP_CHECK(wepDecryptFrame(&wepSta, wire, mpdu + 4, plain) == 0);
+      wire[27] ^= 0x40;
+      // Truncated frames -> fail.
+      for (size_t cut = 0; cut < 37; cut++)
+        TKIP_CHECK(wepDecryptFrame(&wepSta, wire, cut, plain) == 0);
+      // QoS + A-MSDU rejected; normal QoS + broadcast accepted.
+      size_t qLen = wepEncryptFrame(&wepSta, wepAp.bssid, payload, sizeof(payload), 0, txBuf);
+      size_t qMpdu = qLen - 40;
+      memcpy(wire, txBuf + 40, qMpdu);
+      wire[1] = 0x42u;
+      memcpy(wire + 4, bcast, 6);
+      memcpy(wire + 10, wepAp.bssid, 6);
+      memcpy(wire + 16, wepAp.bssid, 6);
+      WPA_PUT_LE32(wire + qMpdu, (uint32_t)crc32(0, wire, (uInt)qMpdu));
+      TKIP_CHECK(wepDecryptFrame(&wepSta, wire, qMpdu + 4, plain) == sizeof(payload));
+      wire[24] |= 0x80u;
+      TKIP_CHECK(wepDecryptFrame(&wepSta, wire, qMpdu + 4, plain) == 0);
+      // Secret wiping on disconnect.
+      uint8_t z13[13] = {0};
+      wpaState(&wepSta, WPA_DISCONNECTED);
+      TKIP_CHECK(!memcmp(wepSta.wepKey, z13, 13) && !wepSta.wepKeyLen && !wepSta.wepIv && !wepSta.wepKeyIndex);
+      stopWpa(&wepSta);
+    }
+    forced_memzero(wk, sizeof(wk));
+  }
+
   secCfg = savedCfg;
 #undef TKIP_CHECK
-  puts("PASS: legacy WPA1-TKIP (Michael MIC vectors, Phase1/Phase2, RC4, replay/ICV/MIC guards, opt-in gate)");
+  puts("PASS: legacy WPA1-TKIP (Michael MIC vectors, Phase1/Phase2, RC4, replay/ICV/MIC/countermeasures) and opt-in WEP-40/104");
   return 0;
 }
 
