@@ -1407,6 +1407,14 @@ done:
 }
 
 #include "t2u_tdls_anqp.h"
+#include "t2u_passpoint.h"
+
+static unsigned ppExplicitFlags;   // PP_EXP_* bits for explicit user-supplied EAP flags.
+static char ppCredPath[1024];
+static struct PpCredStore ppActiveStore;
+static bool ppStoreLoaded;
+static bool ppAllowFallback;       // --passpoint-allow-fallback (fall back to explicit flags only).
+static struct SecurityConfig ppBaseSecCfg;
 
 struct Beacon {
   uint8_t bssid[6], ssid[32], ssidLength, channel, rates[32], rateCount, rsn[257], wpaIe[257], rsnxe[18];
@@ -3010,6 +3018,10 @@ static size_t ccmpEncryptAmsdu(struct WpaSession *w, const struct TxPending *p, 
 #define T2U_TDLS_ANQP_DATA
 #include "t2u_tdls_anqp.h"
 #undef T2U_TDLS_ANQP_DATA
+
+#define T2U_PASSPOINT_STORE
+#include "t2u_passpoint.h"
+#undef T2U_PASSPOINT_STORE
 
 static int wpaQueue(void *ctx, const uint8_t *dest, uint16_t proto,
                     const uint8_t *data, size_t length) {
@@ -7556,8 +7568,12 @@ done:
   return 0;
 }
 
+#define T2U_PASSPOINT_SELFTEST
+#include "t2u_passpoint.h"
+#undef T2U_PASSPOINT_SELFTEST
+
 static int selftest(void) {
-  if (csaSelftest() || phyTuneSelftest() || labOverrideSelftest()) return 1;
+  if (csaSelftest() || phyTuneSelftest() || labOverrideSelftest() || passpointSelftest()) return 1;
   // Verify DFS 40/80 capture geometry and DFS TX power policy.
   unsigned dc, ds;
   if (!capturePlanEx(52, 80, 0, &dc, &ds) || dc != 58 || ds != 0xa4 ||
@@ -12305,9 +12321,64 @@ static int radioTest(libusb_device_handle *usb, const uint8_t efuse[512], const 
     return LIBUSB_ERROR_NOT_FOUND;
   }
   int best = -1, bestScore = INT_MIN;
+  // Passpoint: run ANQP + provider credential selection BEFORE any association choice so
+  // non-matching APs never receive association/auth frames.
+  struct PpSelection ppSel[128];
+  if (ppStoreLoaded && !anqpScanCmd) {
+    secCfg.eapPassword[0] = 0; // Read from --passphrase-fd or TTY only after selecting a provider.
+    for (unsigned i = 0; i < seenCount; i++) {
+      bool isEntCandidate = (seen[i].anqp.hasAnqp || seen[i].anqp.hasInterworking);
+      if (passpointRealm[0]) isEntCandidate = seen[i].anqp.hasAnqp;
+      if (!isEntCandidate) {
+        ppSel[i] = (struct PpSelection){.credIndex = -1};
+        snprintf(ppSel[i].reason, sizeof(ppSel[i].reason), "AP does not advertise Passpoint/ANQP for target realm");
+        continue;
+      }
+      struct AnqpResult ar;
+      if (anqpQueryApEx(usb, efuse, &seen[i], false, false, &ar)) {
+        ppSel[i] = (struct PpSelection){.credIndex = -1};
+        snprintf(ppSel[i].reason, sizeof(ppSel[i].reason), "ANQP query failed or timed out");
+        continue;
+      }
+      ppSel[i] = ppSelectCredential(&ar, &ppActiveStore,
+                                    passpointRealm[0] ? passpointRealm : NULL,
+                                    (ppExplicitFlags & PP_EXP_EAP) ? ppEapTypeFromSecMode(ppBaseSecCfg.eapMode) : 0,
+                                    ppExplicitFlags);
+      anqpPrintSummary(seen[i].bssid, &seen[i].anqp, &ar, passpointRealm[0] ? passpointRealm : NULL);
+      if (jsonOutput) anqpPrintJson(seen[i].bssid, &seen[i].anqp, &ar, passpointRealm[0] ? passpointRealm : NULL);
+      anqpPrintSelectionOutput(seen[i].bssid, &ar);
+      if (jsonOutput) {
+        printf("{\"type\":\"passpoint_ap_selection\",\"bssid\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"matched\":%s,\"credential_id\":",
+               seen[i].bssid[0], seen[i].bssid[1], seen[i].bssid[2], seen[i].bssid[3], seen[i].bssid[4], seen[i].bssid[5],
+               ppSel[i].matched ? "true" : "false");
+        const char *cid = ppSel[i].matched ? ppActiveStore.creds[ppSel[i].credIndex].id : "";
+        jsonPrintEscaped((const uint8_t *)cid, strlen(cid));
+        fputs(",\"reason\":", stdout);
+        jsonPrintEscaped((const uint8_t *)ppSel[i].reason, strlen(ppSel[i].reason));
+        fputs("}\n", stdout);
+      }
+    }
+  }
   if (associate) {
     for (unsigned i = 0; i < seenCount; i++) {
       uint32_t edca[4];
+      if (ppStoreLoaded && !anqpScanCmd) {
+        if (!ppSel[i].matched) continue;
+        struct Beacon probe = seen[i];
+        struct SecurityConfig savedSc = secCfg;
+        memcpy(&secCfg, &ppBaseSecCfg, sizeof(secCfg));
+        bool validSel = ppApplyCredentialToSecCfg(&ppActiveStore.creds[ppSel[i].credIndex], ppSel[i].eapType, ppExplicitFlags) &&
+                        ppValidateResolvedEapConfig() &&
+                        (autoTest || supportedTarget(&probe));
+        secCfg = savedSc;
+        if (!validSel) continue;
+        int score = autoTest ? autoScore(&probe, *autoFailures(probe.bssid)) : 0;
+        if (!autoTest && !supportedTarget(&probe)) continue;
+        if (autoTest ? score > bestScore : (!seen[best].hasSignal || (probe.hasSignal && probe.signalDbm > seen[best].signalDbm))) {
+          best = (int)i; bestScore = score;
+        }
+        continue;
+      }
       if (autoTest) {
         int score = autoScore(&seen[i], *autoFailures(seen[i].bssid));
         if (score > bestScore) { best = (int)i; bestScore = score; }
@@ -12330,13 +12401,57 @@ static int radioTest(libusb_device_handle *usb, const uint8_t efuse[512], const 
       }
       memset(&roamHint, 0, sizeof(roamHint));
     }
-    if (autoTest && best < 0 && autoFailed[0].count) { // Every AP failed three times: start over.
+    if (autoTest && !ppStoreLoaded && best < 0 && autoFailed[0].count) { // Every AP failed three times: start over.
       memset(autoFailed, 0, sizeof(autoFailed));
       return LIBUSB_ERROR_TIMEOUT;
     }
+    if (best < 0 && ppStoreLoaded && !anqpScanCmd && !ppAllowFallback) {
+      fputs("passpoint: no scanned AP advertised a matching Passpoint provider and EAP method for the credential store; refusing association (pass --passpoint-allow-fallback to fall back to explicit security flags)\n", stderr);
+      forced_memzero(&secCfg, sizeof(secCfg));
+      return LIBUSB_ERROR_ACCESS;
+    }
+    if (best < 0 && ppStoreLoaded && !anqpScanCmd && ppAllowFallback) {
+      // Explicit opt-in fallback: restore user security flags and pick a normal AP with explicit flags.
+      memcpy(&secCfg, &ppBaseSecCfg, sizeof(secCfg));
+      if (secCfg.eapMode == EAP_MODE_NONE) {
+        fputs("passpoint: --passpoint-allow-fallback requires explicit --eap flags\n", stderr);
+        return LIBUSB_ERROR_NOT_SUPPORTED;
+      }
+      for (unsigned i = 0; i < seenCount; i++) {
+        if (supportedTarget(&seen[i]) &&
+            (best < 0 || (seen[i].hasSignal && (!seen[best].hasSignal || seen[i].signalDbm > seen[best].signalDbm))))
+          best = (int)i;
+      }
+    }
     if (best < 0) return LIBUSB_ERROR_NOT_SUPPORTED;
+    if (ppStoreLoaded && !anqpScanCmd && ppSel[best].matched) {
+      if (!ppApplyCredentialToSecCfg(&ppActiveStore.creds[ppSel[best].credIndex], ppSel[best].eapType, ppExplicitFlags) ||
+          !ppValidateResolvedEapConfig()) {
+        fputs("passpoint: selected credential conflicts with explicit security flags\n", stderr);
+        forced_memzero(&secCfg, sizeof(secCfg));
+        return LIBUSB_ERROR_INVALID_PARAM;
+      }
+      const struct PpCredential *pc = &ppActiveStore.creds[ppSel[best].credIndex];
+      printf("passpoint: selected credential id=\"%s\" eap=%s realm=\"%s\" (%s)\n",
+             pc->id, ppEapMethodName(ppSel[best].eapType), ppSel[best].matchedRealm, ppSel[best].reason);
+      if (ppSel[best].eapType != EAP_TYPE_TLS) {
+        char *rd = NULL;
+        if (passphraseFd >= 3) {
+          if (readPassphraseFromFd(passphraseFd, secCfg.eapPassword, sizeof(secCfg.eapPassword)) == 0)
+            rd = secCfg.eapPassword;
+        } else {
+          rd = readpassphrase("Passpoint 802.1X EAP password (hidden, not saved): ",
+                              secCfg.eapPassword, sizeof(secCfg.eapPassword), RPP_REQUIRE_TTY);
+        }
+        if (!rd || interrupted || !secCfg.eapPassword[0]) {
+          fputs("passpoint: EAP password required from --passphrase-fd or TTY\n", stderr);
+          forced_memzero(&secCfg, sizeof(secCfg));
+          return LIBUSB_ERROR_ACCESS;
+        }
+      }
+    }
   }
-  if (autoTest) {
+  if (autoTest && best >= 0) {
     const struct Beacon *ap = &seen[best];
     htTest = qosTest = fwRateTest = ap->htFirmware;
     memcpy(autoChosen, ap->bssid, 6);
@@ -12350,7 +12465,7 @@ static int radioTest(libusb_device_handle *usb, const uint8_t efuse[512], const 
   if (calibrationChannel && (best < 0 || !seen[best].ht40))
     TRY(calibrateChannelRadio(usb, calibrationChannel, 20));
   if (associate) return joinTest(usb, efuse, &seen[best], pmk, dataMode);
-  if (anqpScanOptIn) {
+  if (anqpScanOptIn && !ppStoreLoaded) {
     for (unsigned i = 0; i < seenCount && !interrupted; i++)
       if (seen[i].anqp.hasAnqp) (void)anqpQueryAp(usb, efuse, &seen[i], false);
   }
@@ -12685,8 +12800,9 @@ static void printUsage(FILE *stream, const char *program) {
   fputs("ht40-test FILE SSID 36..48|149..161 [MCS] requests fixed-MCS long-GI HT40 (default MCS0); experimental\n", stream);
   fputs("ht40-auto-test FILE SSID 36..48|149..161 [MCS] uses ACK-guided HT40 rate selection (default initial MCS0)\n", stream);
   fputs("fw40-rate-test FILE SSID 36..48|149..161 requests firmware-controlled HT40 MCS0..7 with RSSI feedback\n", stream);
-  fputs("Global flags: --json (NDJSON telemetry), --mac random|XX:XX:XX:XX:XX:XX (custom MAC), --passphrase-fd N (pipe/socketpair secret input), --hw-crypto (HW AES CAM), --anqp (query ANQP during scan), --passpoint-realm REALM (match ANQP realm/domain), --tdls-peer MAC (802.11z TDLS direct peer)\n", stream);
-  fputs("anqp-scan FILE CHANNEL BSSID [--passpoint-realm REALM]: query 802.11u/Passpoint ANQP GAS elements from an advertising AP\n", stream);
+  fputs("Global flags: --json (NDJSON telemetry), --mac random|XX:XX:XX:XX:XX:XX (custom MAC), --passphrase-fd N (pipe/socketpair secret input), --hw-crypto (HW AES CAM), --anqp (query ANQP during scan), --passpoint-realm REALM (match ANQP realm/domain), --passpoint-cred FILE (0600 JSON Passpoint credential store; env T2U_PASSPOINT_CRED), --passpoint-allow-fallback (allow explicit-flag fallback if no Passpoint match), --tdls-peer MAC (802.11z TDLS direct peer)\n", stream);
+  fputs("anqp-scan FILE CHANNEL BSSID [--passpoint-realm REALM] [--passpoint-cred FILE]: query 802.11u/Passpoint ANQP GAS elements (base 7 + HS 2.0 Operator Friendly Name, WAN Metrics, Connection Capability, Operating Class, HS 2.0 Indication IE) and emit nai_realms (with EAP auth tuples) and an anqp JSON object; with --passpoint-cred also emits passpoint_selection credential id/method/reason\n", stream);
+  fputs("Passpoint connect: connect FILE SSID [CHANNEL] --passpoint-cred FILE [--passpoint-realm REALM] [--passphrase-fd N]: queries ANQP on 802.1X candidates, selects credential by realm/domain match and EAP intersection (TLS > PEAP/TTLS > FAST/TEAP > PWD, then priority desc, never silent downgrade), fills secCfg EAP fields unless overridden by explicit --eap/--identity/etc. flags (explicit flags win; --eap restricts method match). Default fails before association if no match; no passwords are stored in FILE (EAP password comes from --passphrase-fd or TTY prompt). Without --passpoint-allow-fallback, non-matching providers are never associated.\n", stream);
   fputs("dpp-bootstrap [CHANNEL]: generate an ephemeral P-256 Wi-Fi Easy Connect (DPP) QR bootstrap URI\n", stream);
   fputs("Onboarding flags: --wps-pbc (WPS push-button), --wps-pin-fd N (read authorized 8-digit WPS PIN from fd >= 3), --dpp-uri URI (Wi-Fi Easy Connect DPP QR URI)\n", stream);
   fputs("PHY tuning flags: --tx-power-cap DBM (0..30, cap-down only), --rts-threshold N (0..2347), --cts-to-self, --retry-limit SHORT:LONG (1..63 each), --short-preamble, --tx-ldpc (gated on AP RX-LDPC), --obss-intolerant\n", stream);
@@ -12955,6 +13071,14 @@ int main(int argc, char **argv) {
         if (i + 1 >= argc || passpointRealm[0] || !anqpValidRealmArg(argv[i + 1])) return 2;
         snprintf(passpointRealm, sizeof(passpointRealm), "%s", argv[i + 1]);
         i += 2;
+      } else if (!endFlags && !strcmp(argv[i], "--passpoint-cred")) {
+        if (i + 1 >= argc || !argv[i + 1][0] || !strcmp(argv[i + 1], "-") ||
+            strlen(argv[i + 1]) >= sizeof(ppCredPath) || ppCredPath[0]) return 2;
+        snprintf(ppCredPath, sizeof(ppCredPath), "%s", argv[i + 1]);
+        i += 2;
+      } else if (!endFlags && !strcmp(argv[i], "--passpoint-allow-fallback")) {
+        if (ppAllowFallback) return 2;
+        ppAllowFallback = true; i++;
       } else if (!endFlags && !strcmp(argv[i], "--tdls-peer")) {
         if (i + 1 >= argc) return 2;
         const char *address = argv[i + 1];
@@ -13076,30 +13200,37 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i + 1], "fast")) secCfg.eapMode = EAP_MODE_FAST;
         else if (!strcmp(argv[i + 1], "teap")) secCfg.eapMode = EAP_MODE_TEAP;
         else return 2;
+        ppExplicitFlags |= PP_EXP_EAP;
         anySecFlag = true; i += 2;
       } else if (!strcmp(argv[i], "--identity") && i + 1 < argc) {
         if (!argv[i + 1][0] || strlen(argv[i + 1]) >= sizeof(secCfg.eapIdentity)) return 2;
         snprintf(secCfg.eapIdentity, sizeof(secCfg.eapIdentity), "%s", argv[i + 1]);
+        ppExplicitFlags |= PP_EXP_IDENTITY;
         anySecFlag = true; i += 2;
       } else if (!strcmp(argv[i], "--anon-identity") && i + 1 < argc) {
         if (strlen(argv[i + 1]) >= sizeof(secCfg.eapAnonIdentity)) return 2;
         snprintf(secCfg.eapAnonIdentity, sizeof(secCfg.eapAnonIdentity), "%s", argv[i + 1]);
+        ppExplicitFlags |= PP_EXP_ANON_IDENTITY;
         anySecFlag = true; i += 2;
       } else if (!strcmp(argv[i], "--ca-cert") && i + 1 < argc) {
         if (strlen(argv[i + 1]) >= sizeof(secCfg.eapCaCert)) return 2;
         snprintf(secCfg.eapCaCert, sizeof(secCfg.eapCaCert), "%s", argv[i + 1]);
+        ppExplicitFlags |= PP_EXP_CA_CERT;
         anySecFlag = true; i += 2;
       } else if (!strcmp(argv[i], "--client-cert") && i + 1 < argc) {
         if (strlen(argv[i + 1]) >= sizeof(secCfg.eapClientCert)) return 2;
         snprintf(secCfg.eapClientCert, sizeof(secCfg.eapClientCert), "%s", argv[i + 1]);
+        ppExplicitFlags |= PP_EXP_CLIENT_CERT;
         anySecFlag = true; i += 2;
       } else if (!strcmp(argv[i], "--private-key") && i + 1 < argc) {
         if (strlen(argv[i + 1]) >= sizeof(secCfg.eapPrivateKey)) return 2;
         snprintf(secCfg.eapPrivateKey, sizeof(secCfg.eapPrivateKey), "%s", argv[i + 1]);
+        ppExplicitFlags |= PP_EXP_PRIVATE_KEY;
         anySecFlag = true; i += 2;
       } else if (!strcmp(argv[i], "--phase2") && i + 1 < argc) {
         if (strlen(argv[i + 1]) >= sizeof(secCfg.eapPhase2)) return 2;
         snprintf(secCfg.eapPhase2, sizeof(secCfg.eapPhase2), "%s", argv[i + 1]);
+        ppExplicitFlags |= PP_EXP_PHASE2;
         anySecFlag = true; i += 2;
       } else if (!strcmp(argv[i], "--pac-file") && i + 1 < argc) {
         if (secCfg.eapPacFile[0] || !argv[i + 1][0] ||
@@ -13109,6 +13240,7 @@ int main(int argc, char **argv) {
           return 2;
         }
         snprintf(secCfg.eapPacFile, sizeof(secCfg.eapPacFile), "%s", argv[i + 1]);
+        ppExplicitFlags |= PP_EXP_PAC_FILE;
         anySecFlag = true; i += 2;
       } else {
         argv[out++] = argv[i++];
@@ -13216,11 +13348,46 @@ int main(int argc, char **argv) {
     wpsDppWipeConfig(&wpsDppCfg);
     return 2;
   }
-  if (secCfg.eapPacFile[0] && secCfg.eapMode != EAP_MODE_FAST) {
+  const char *ppStorePath = ppCredPath[0] ? ppCredPath : getenv("T2U_PASSPOINT_CRED");
+  bool passpointCredEnabled = ppStorePath && *ppStorePath;
+  if (ppAllowFallback && !passpointCredEnabled) return 2;
+  if (passpointCredEnabled) {
+    const char *cmd = argv[1];
+    bool scanPp = !strcmp(cmd, "scan");
+    bool anqpCmd = !strcmp(cmd, "anqp-scan");
+    bool staCmd = !strcmp(cmd, "connect") || !strcmp(cmd, "fw-connect") || !strcmp(cmd, "fw40-connect") ||
+      !strcmp(cmd, "fw-tunnel-test") || !strcmp(cmd, "fw-tunnel-reconnect-test") ||
+      !strcmp(cmd, "ip-test") || !strcmp(cmd, "tunnel-test") || !strcmp(cmd, "tunnel-reconnect-test") ||
+      !strcmp(cmd, "data-test") || !strcmp(cmd, "wpa-test") || !strcmp(cmd, "renew-test") ||
+      !strcmp(cmd, "reconnect-test") || !strcmp(cmd, "rekey-test") || !strcmp(cmd, "qos-test") ||
+      !strcmp(cmd, "ht-test") || !strcmp(cmd, "ht-auto-test") || !strcmp(cmd, "ht40-test") ||
+      !strcmp(cmd, "ht40-auto-test") || !strcmp(cmd, "vht40-connect") || !strcmp(cmd, "vht80-connect");
+    if (!(scanPp || anqpCmd || staCmd)) {
+      fputs("--passpoint-cred is only valid with connect, station association tests, scan --anqp, or anqp-scan\n", stderr);
+      return 2;
+    }
+    if (secCfg.openMode || secCfg.wepMode || secCfg.wpa1Mode || secCfg.wpa3Mode || secCfg.oweMode) {
+      fputs("--passpoint-cred cannot be combined with --open/--wep/--wpa1/--wpa3/--owe\n", stderr);
+      return 2;
+    }
+    if (apCfg.wpsRegistrar || wpsDppCfg.wpsPbc || wpsDppCfg.wpsPinSet || wpsDppCfg.dppUriSet) return 2;
+    char err[256];
+    if (ppLoadCredentialStore(ppStorePath, &ppActiveStore, err, sizeof(err))) {
+      fprintf(stderr, "passpoint-cred: %s\n", err);
+      forced_memzero(&ppActiveStore, sizeof(ppActiveStore));
+      return 2;
+    }
+    ppStoreLoaded = true;
+    ppBaseSecCfg = secCfg;
+    if (scanPp) anqpScanOptIn = true; // scan --passpoint-cred implies ANQP queries.
+  }
+  if (secCfg.eapPacFile[0] && secCfg.eapMode != EAP_MODE_FAST &&
+      !(passpointCredEnabled && !(ppExplicitFlags & PP_EXP_EAP))) {
     wpsDppWipeConfig(&wpsDppCfg);
     return 2;
   }
-  if (secCfg.eapMode == EAP_MODE_FAST && !secCfg.eapPacFile[0]) {
+  if (secCfg.eapMode == EAP_MODE_FAST && !secCfg.eapPacFile[0] &&
+      !(passpointCredEnabled && !(ppExplicitFlags & PP_EXP_EAP))) {
     wpsDppWipeConfig(&wpsDppCfg);
     return 2;
   }
@@ -13240,7 +13407,7 @@ int main(int argc, char **argv) {
     wpsDppWipeConfig(&wpsDppCfg);
     return 2;
   }
-  if (secCfg.eapMode != EAP_MODE_NONE) {
+  if (secCfg.eapMode != EAP_MODE_NONE && !passpointCredEnabled) {
     if (!secCfg.eapIdentity[0]) { wpsDppWipeConfig(&wpsDppCfg); return 2; }
     if (secCfg.eapMode == EAP_MODE_TLS && (!secCfg.eapClientCert[0] || !secCfg.eapPrivateKey[0])) {
       wpsDppWipeConfig(&wpsDppCfg);
@@ -13277,7 +13444,8 @@ int main(int argc, char **argv) {
   if (anqpScanOptIn && strcmp(argv[1], "scan") != 0 && strcmp(argv[1], "anqp-scan") != 0)
     return 2;
   if (passpointRealm[0] &&
-      !((!strcmp(argv[1], "scan") && anqpScanOptIn) || !strcmp(argv[1], "anqp-scan")))
+      !((!strcmp(argv[1], "scan") && anqpScanOptIn) || !strcmp(argv[1], "anqp-scan") ||
+        (passpointCredEnabled && strcmp(argv[1], "scan") != 0)))
     return 2;
   if (tdlsCfg.enabled) {
     const char *cmd = argv[1];
@@ -13854,8 +14022,8 @@ int main(int argc, char **argv) {
     puts("WARNING: legacy WPA1-TKIP mode enabled by explicit --wpa1 opt-in");
   if (secCfg.wepMode && authenticate)
     puts("WARNING: legacy WEP mode enabled by explicit --wep opt-in (cryptographically broken)");
-  bool needPmk = authenticate && !secCfg.openMode && !secCfg.wepMode && !secCfg.oweMode &&
-                 secCfg.eapMode == EAP_MODE_NONE && !onboardingMode;
+  bool needPmk = authenticate && !passpointCredEnabled && !secCfg.openMode && !secCfg.wepMode &&
+                 !secCfg.oweMode && secCfg.eapMode == EAP_MODE_NONE && !onboardingMode;
   if (authenticate && secCfg.wepMode) {
     char keyBuf[256];
     char *read = NULL;
@@ -13891,7 +14059,8 @@ int main(int argc, char **argv) {
     }
     forced_memzero(passphrase, sizeof(passphrase));
     if (derived) { forced_memzero(pmk, sizeof(pmk)); forced_memzero(&secCfg, sizeof(secCfg)); return 1; }
-  } else if (authenticate && secCfg.eapMode != EAP_MODE_NONE && secCfg.eapMode != EAP_MODE_TLS) {
+  } else if (authenticate && !passpointCredEnabled &&
+             secCfg.eapMode != EAP_MODE_NONE && secCfg.eapMode != EAP_MODE_TLS) {
     if (!ssid) return 2;
     char *read = NULL;
     if (passphraseFd >= 3) {
@@ -14108,6 +14277,8 @@ done:
   forced_memzero(apPmk, sizeof(apPmk));
   activeApPmk = NULL;
   forced_memzero(&secCfg, sizeof(secCfg));
+  forced_memzero(&ppActiveStore, sizeof(ppActiveStore));
+  ppStoreLoaded = false;
   forced_memzero(&repeaterCfg, sizeof(repeaterCfg));
   wpsDppWipeConfig(&wpsDppCfg);
   if (result < 0) fprintf(stderr, "FAIL: %s\n",

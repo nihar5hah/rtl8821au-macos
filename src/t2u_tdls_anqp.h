@@ -18,15 +18,44 @@
 #include "crypto/aes_wrap.h"
 
 // ---------------- 802.11u / Passpoint ANQP & GAS ----------------
+// ANQP element Info IDs (LE16 on the wire inside GAS Query Response):
+//   ANQP_CAPABILITY_LIST 257, ANQP_VENUE_NAME 258 (0x0102), EMERGENCY_CALL_NUMBER 259,
+//   ANQP_NETWORK_AUTH_TYPE 260 (0x0104), ANQP_ROAMING_CONSORTIUM 261 (0x0105),
+//   ANQP_IP_ADDR_TYPE_AVAILABILITY 262 (0x0106), ANQP_NAI_REALM 263 (0x0107),
+//   ANQP_3GPP_CELLULAR_NETWORK 264 (0x0108), ANQP_DOMAIN_NAME 268 (0x010c),
+//   ANQP_VENDOR_SPECIFIC 56797 (0xdddd). (Prompt values like 0x0002/0x0101 are off-by-one
+//   or hex-vs-decimal slips; verified against wpa_supplicant ieee802_11_defs.h.)
+// Hotspot 2.0 ANQP elements are NOT standalone numeric IDs (0x0110..0x0116 are not used):
+// they ride inside ANQP_VENDOR_SPECIFIC (56797) with WFA OUI 50:6f:9a, OUI type 17 (0x11),
+// then subtype (HS20_STYPE_*: Capability List 2, Operator Friendly Name 3, WAN Metrics 4,
+// Connection Capability 5, NAI Home Realm Query 6, Operating Class 7; Rel 3 OSU subtypes
+// not implemented by bundled wpa_supplicant are skipped cleanly), then reserved 0x00 byte.
+// HS 2.0 Indication is beacon/probe-response vendor IE 221: OUI 50:6f:9a, type 16 (0x10),
+// config octet (release-1 << 4, DGAF-disabled 0x01, PPS-MO-ID 0x02, ANQP-domain-id 0x04).
+
+static const char *anqpEapMethodShortName(uint8_t eapType) {
+  switch (eapType) {
+    case EAP_TYPE_TLS: return "tls";
+    case EAP_TYPE_PEAP: return "peap";
+    case EAP_TYPE_TTLS: return "ttls";
+    case EAP_TYPE_FAST: return "fast";
+    case EAP_TYPE_TEAP: return "teap";
+    case EAP_TYPE_PWD: return "pwd";
+    default: return "unknown";
+  }
+}
 
 enum {
   ANQP_MAX_OIS = 8,
   ANQP_MAX_VENUES = 4,
   ANQP_MAX_AUTH_TYPES = 4,
   ANQP_MAX_REALMS = 8,
-  ANQP_MAX_EAP_METHODS = 4,
+  ANQP_MAX_EAP_METHODS = 8,
+  ANQP_MAX_AUTH_PARAMS = 4,
   ANQP_MAX_PLMNS = 8,
   ANQP_MAX_DOMAINS = 8,
+  ANQP_MAX_CONN_CAPS = 32,
+  ANQP_MAX_HS20_ITEMS = 16,
   ANQP_GAS_MAX_BUF = 4096,
   ANQP_ACCESS_NETWORK_QUERY = 0
 };
@@ -38,6 +67,10 @@ struct AnqpBeaconInfo {
   uint8_t anqpRespLimit;
   bool hasRoamingConsortium;
   uint8_t numAnqpOis, rcOiCount, rcOiLen[3], rcOi[3][15];
+  // HS 2.0 Indication IE: vendor IE 221, WFA OUI 50:6f:9a, OUI type 0x10 (16).
+  bool hasHs20Indication, hs20DgafDisabled, hs20PpsMoIdPresent, hs20DomainIdPresent;
+  uint8_t hs20Release;
+  uint16_t hs20PpsMoId, hs20DomainId;
 };
 
 struct GasResponse {
@@ -68,11 +101,27 @@ struct AnqpOi {
   uint8_t len, bytes[15];
 };
 
+struct AnqpAuthParam {
+  uint8_t id, value; // First value octet when len >= 1; id per NAI_REALM_EAP_AUTH_*
+};
+
+struct AnqpEapMethod {
+  uint8_t method, authCount;
+  bool authTruncated;
+  struct AnqpAuthParam auth[ANQP_MAX_AUTH_PARAMS];
+};
+
 struct AnqpRealm {
   uint8_t encoding;
   bool truncated;
   char name[128];
   uint8_t eapCount, eapMethods[ANQP_MAX_EAP_METHODS];
+  struct AnqpEapMethod eaps[ANQP_MAX_EAP_METHODS]; // Auth tuples parallel to eapMethods.
+};
+
+struct AnqpConnCap {
+  uint8_t proto, status; // status: 0=closed, 1=open, 2=unknown
+  uint16_t port;
 };
 
 struct AnqpPlmn {
@@ -97,6 +146,23 @@ struct AnqpResult {
   unsigned domainCount;
   bool domainTruncated[ANQP_MAX_DOMAINS];
   char domains[ANQP_MAX_DOMAINS][128];
+  // Hotspot 2.0 ANQP vendor elements: ANQP_VENDOR_SPECIFIC (56797 = 0xdddd, LE16 on wire),
+  // OUI 50:6f:9a, OUI type HS20_ANQP_OUI_TYPE = 17 (0x11), subtype (2/3/4/5/7), reserved=0.
+  bool hs20VendorPresent;
+  bool hasHs20CapabilityList;
+  uint8_t hs20CapCount, hs20Caps[ANQP_MAX_HS20_ITEMS];
+  bool hasOperatorFriendlyName;
+  unsigned operatorCount;
+  struct AnqpVenue operators[ANQP_MAX_VENUES];
+  bool hasWanMetrics;
+  uint8_t wanInfo, wanDownlinkLoad, wanUplinkLoad;
+  uint32_t wanDownlinkSpeed, wanUplinkSpeed; // kbps
+  uint16_t wanLoadDuration;                  // seconds
+  bool hasConnectionCapability;
+  unsigned connCapCount;
+  struct AnqpConnCap connCaps[ANQP_MAX_CONN_CAPS];
+  bool hasOperatingClass;
+  uint8_t opClassCount, opClasses[ANQP_MAX_HS20_ITEMS];
 };
 
 static const uint16_t anqpRequestedIds[7] = {
@@ -203,18 +269,45 @@ static void anqpParseBeaconIes(const uint8_t *ies, size_t len, struct AnqpBeacon
       struct AnqpBeaconInfo tmp = *out;
       if (!anqpParseRoamingConsortiumIe(ies + p + 2, n, &tmp)) *out = tmp;
     }
+    if (id == WLAN_EID_VENDOR_SPECIFIC && n >= 5 && n <= 7 &&
+        ies[p + 2] == 0x50 && ies[p + 3] == 0x6f && ies[p + 4] == 0x9a &&
+        ies[p + 5] == (HS20_IE_VENDOR_TYPE & 0xff)) {
+      uint8_t conf = ies[p + 6];
+      bool dgaf = (conf & HS20_DGAF_DISABLED) != 0;
+      bool pps = (conf & HS20_PPS_MO_ID_PRESENT) != 0;
+      bool domId = (conf & HS20_ANQP_DOMAIN_ID_PRESENT) != 0;
+      size_t need = (pps ? 2u : 0u) + (domId ? 2u : 0u);
+      if (need == n - 5u) {
+        size_t q = p + 7;
+        out->hasHs20Indication = true;
+        out->hs20Release = (uint8_t)(((conf >> 4) & 0x0f) + 1u);
+        out->hs20DgafDisabled = dgaf;
+        out->hs20PpsMoIdPresent = pps;
+        out->hs20DomainIdPresent = domId;
+        out->hs20PpsMoId = pps ? WPA_GET_LE16(ies + q) : 0;
+        q += pps ? 2u : 0u;
+        out->hs20DomainId = domId ? WPA_GET_LE16(ies + q) : 0;
+      }
+    }
     p += 2u + n;
   }
 }
 
-// Build GAS Initial Request (Public Action Cat 4, Action 10) requesting all 7 ANQP elements.
-// Returns MPDU length without FCS, or 0 if arguments/buffer are invalid.
-static size_t anqpBuildGasInitialReq(const uint8_t own[6], const uint8_t bssid[6],
-                                     uint8_t dialogToken, uint8_t *out, size_t cap) {
+// Build GAS Initial Request (Public Action Cat 4, Action 10) requesting the 7 base ANQP
+// elements plus (optionally) the WFA HS 2.0 ANQP Query List for subtypes 2, 3, 4, 5, 7.
+static size_t anqpBuildGasInitialReqEx(const uint8_t own[6], const uint8_t bssid[6],
+                                       uint8_t dialogToken, bool includeHs20,
+                                       uint8_t *out, size_t cap) {
   const size_t queryListLen = sizeof(anqpRequestedIds); // 14 bytes (7 x LE16)
-  const size_t queryReqLen = 4u + queryListLen;         // 18 bytes
-  const size_t total = 24u + 3u + 4u + 2u + queryReqLen; // 51 bytes
-  if (!own || !bssid || !out || cap < total) return 0;
+  const uint8_t hsVendorQuery[] = { // ANQP_VENDOR_SPECIFIC TLV body:
+    0x50, 0x6f, 0x9a, HS20_ANQP_OUI_TYPE, HS20_STYPE_QUERY_LIST, 0x00,
+    HS20_STYPE_CAPABILITY_LIST, HS20_STYPE_OPERATOR_FRIENDLY_NAME,
+    HS20_STYPE_WAN_METRICS, HS20_STYPE_CONNECTION_CAPABILITY, HS20_STYPE_OPERATING_CLASS
+  };
+  const size_t hsLen = includeHs20 ? 4u + sizeof(hsVendorQuery) : 0u;
+  const size_t queryReqLen = 4u + queryListLen + hsLen;
+  const size_t total = 24u + 3u + 4u + 2u + queryReqLen;
+  if (!own || !bssid || !out || cap < total || queryReqLen > 65535) return 0;
   memset(out, 0, total);
   out[0] = 0xd0;
   memcpy(out + 4, bssid, 6);
@@ -232,7 +325,18 @@ static size_t anqpBuildGasInitialReq(const uint8_t own[6], const uint8_t bssid[6
   WPA_PUT_LE16(out + 35, (uint16_t)queryListLen);
   for (size_t i = 0; i < 7; i++)
     WPA_PUT_LE16(out + 37 + i * 2, anqpRequestedIds[i]);
+  if (includeHs20) {
+    size_t p = 37u + queryListLen;
+    WPA_PUT_LE16(out + p, ANQP_VENDOR_SPECIFIC);
+    WPA_PUT_LE16(out + p + 2, (uint16_t)sizeof(hsVendorQuery));
+    memcpy(out + p + 4, hsVendorQuery, sizeof(hsVendorQuery));
+  }
   return total;
+}
+
+static size_t anqpBuildGasInitialReq(const uint8_t own[6], const uint8_t bssid[6],
+                                     uint8_t dialogToken, uint8_t *out, size_t cap) {
+  return anqpBuildGasInitialReqEx(own, bssid, dialogToken, false, out, cap);
 }
 
 // Build GAS Comeback Request (Public Action Cat 4, Action 12).
@@ -399,11 +503,26 @@ static int anqpDecodeNaiRealm(const uint8_t *p, size_t n, struct AnqpResult *out
       size_t eEnd = off + elen;
       uint8_t method = p[off++];
       uint8_t authCount = p[off++];
-      if (r && r->eapCount < ANQP_MAX_EAP_METHODS) r->eapMethods[r->eapCount++] = method;
+      struct AnqpEapMethod *em = NULL;
+      if (r && r->eapCount < ANQP_MAX_EAP_METHODS) {
+        r->eapMethods[r->eapCount++] = method;
+        em = &r->eaps[r->eapCount - 1];
+        memset(em, 0, sizeof(*em));
+        em->method = method;
+      }
       for (uint8_t a = 0; a < authCount; a++) {
         if (eEnd - off < 2) return -1;
-        uint8_t alen = p[off + 1];
+        uint8_t aid = p[off], alen = p[off + 1];
         if (2u + alen > eEnd - off) return -1;
+        if (em) {
+          if (em->authCount < ANQP_MAX_AUTH_PARAMS) {
+            struct AnqpAuthParam *ap = &em->auth[em->authCount++];
+            ap->id = aid;
+            ap->value = alen ? p[off + 2] : 0;
+          } else {
+            em->authTruncated = true;
+          }
+        }
         off += 2u + alen;
       }
       off = eEnd;
@@ -469,7 +588,82 @@ static int anqpDecodeDomain(const uint8_t *p, size_t n, struct AnqpResult *out) 
   return 0;
 }
 
+// Decode HS 2.0 ANQP vendor element body: subtype (1B), reserved (1B), payload.
+// Verified against hostapd gas_serv.c anqp_add_{operator_friendly_name,wan_metrics,
+// connection_capability,operating_class}: all append subtype, reserved=0x00 after OUI/type.
+static int anqpDecodeHs20Vendor(const uint8_t *p, size_t n, struct AnqpResult *out) {
+  if (!p || !out || n < 2) return -1;
+  uint8_t subtype = p[0];
+  const uint8_t *b = p + 2;
+  size_t bn = n - 2;
+  out->hs20VendorPresent = true;
+  switch (subtype) {
+    case HS20_STYPE_CAPABILITY_LIST: {
+      // Hostapd emits 1-byte subtype values; cap to ANQP_MAX_HS20_ITEMS without failing on extras.
+      out->hasHs20CapabilityList = true;
+      uint8_t cnt = 0;
+      for (size_t i = 0; i < bn && cnt < ANQP_MAX_HS20_ITEMS; i++) out->hs20Caps[cnt++] = b[i];
+      out->hs20CapCount = cnt;
+      return 0;
+    }
+    case HS20_STYPE_OPERATOR_FRIENDLY_NAME: {
+      // Venue-Name-style tuple list: dlen (1B) >= 3, ISO-639 3B lang, name bytes.
+      out->hasOperatorFriendlyName = true;
+      for (size_t off = 0; off < bn;) {
+        uint8_t dlen = b[off++];
+        if (dlen < 3 || dlen > bn - off) return -1;
+        if (out->operatorCount < ANQP_MAX_VENUES) {
+          struct AnqpVenue *v = &out->operators[out->operatorCount++];
+          size_t l = 3;
+          while (l > 0 && (b[off + l - 1] == ' ' || b[off + l - 1] == '\0')) l--;
+          anqpCopyStr(v->lang, sizeof(v->lang), b + off, l);
+          anqpCopyStr(v->name, sizeof(v->name), b + off + 3, dlen - 3u);
+        }
+        off += dlen;
+      }
+      return 0;
+    }
+    case HS20_STYPE_WAN_METRICS:
+      // 13 bytes: wan_info(1) dl_speed LE32 kbps(4) ul_speed LE32 kbps(4) dl_load(1) ul_load(1) lmd LE16 s(2).
+      if (bn != 13) return -1;
+      out->hasWanMetrics = true;
+      out->wanInfo = b[0];
+      out->wanDownlinkSpeed = WPA_GET_LE32(b + 1);
+      out->wanUplinkSpeed = WPA_GET_LE32(b + 5);
+      out->wanDownlinkLoad = b[9];
+      out->wanUplinkLoad = b[10];
+      out->wanLoadDuration = WPA_GET_LE16(b + 11);
+      return 0;
+    case HS20_STYPE_CONNECTION_CAPABILITY: {
+      // Tuples of proto (1B, IP protocol number), port LE16 (2B), status (1B: 0=closed, 1=open, 2=unknown).
+      out->hasConnectionCapability = true;
+      for (size_t off = 0; off < bn; off += 4) {
+        if (bn - off < 4 || b[off + 3] > 2) return -1;
+        if (out->connCapCount < ANQP_MAX_CONN_CAPS) {
+          struct AnqpConnCap *c = &out->connCaps[out->connCapCount++];
+          c->proto = b[off];
+          c->port = WPA_GET_LE16(b + off + 1);
+          c->status = b[off + 3];
+        }
+      }
+      return 0;
+    }
+    case HS20_STYPE_OPERATING_CLASS: {
+      if (!bn) return -1;
+      out->hasOperatingClass = true;
+      uint8_t cnt = 0;
+      for (size_t i = 0; i < bn && cnt < ANQP_MAX_HS20_ITEMS; i++) out->opClasses[cnt++] = b[i];
+      out->opClassCount = cnt;
+      return 0;
+    }
+    default:
+      // Other HS 2.0 subtypes (Query List, NAI Home Realm Query, OSU/Icon R3 subtypes) ignored safely.
+      return 0;
+  }
+}
+
 static int anqpDecodePayload(const uint8_t *data, size_t len, struct AnqpResult *out) {
+  if (!out || (len && !data)) return -1;
   memset(out, 0, sizeof(*out));
   for (size_t off = 0; off < len;) {
     if (len - off < 4) return -1;
@@ -487,6 +681,12 @@ static int anqpDecodePayload(const uint8_t *data, size_t len, struct AnqpResult 
       case ANQP_NAI_REALM: r = anqpDecodeNaiRealm(body, elemLen, out); break;
       case ANQP_3GPP_CELLULAR_NETWORK: r = anqpDecode3gpp(body, elemLen, out); break;
       case ANQP_DOMAIN_NAME: r = anqpDecodeDomain(body, elemLen, out); break;
+      case ANQP_VENDOR_SPECIFIC: // 56797 (0xdddd); body starts with 24-bit BE OUI + OUI type.
+        if (elemLen < 3) { r = -1; break; }
+        if (WPA_GET_BE24(body) == OUI_WFA && elemLen >= 4 &&
+            body[3] == HS20_ANQP_OUI_TYPE)
+          r = anqpDecodeHs20Vendor(body + 4, elemLen - 4, out);
+        break;
       default: break; // Skip unrecognized/vendor elements cleanly.
     }
     if (r) return -1;
@@ -685,6 +885,34 @@ static void anqpPrintSummary(const uint8_t bssid[6], const struct AnqpBeaconInfo
     }
     putchar('\n');
   }
+  if (r->hasOperatorFriendlyName) {
+    fputs("  operator_friendly_name=", stdout);
+    if (r->operatorCount) {
+      fputs("\"", stdout); anqpPrintSanitized(r->operators[0].name); putchar('"');
+      for (unsigned i = 1; i < r->operatorCount; i++) {
+        fputs(",\"", stdout); anqpPrintSanitized(r->operators[i].name); putchar('"');
+      }
+    }
+    putchar('\n');
+  }
+  if (r->hasWanMetrics) {
+    printf("  wan_metrics wan_info=0x%02x dl_kbps=%u ul_kbps=%u dl_load=%u ul_load=%u lmd_s=%u at_capacity=%s\n",
+           r->wanInfo, r->wanDownlinkSpeed, r->wanUplinkSpeed, r->wanDownlinkLoad,
+           r->wanUplinkLoad, r->wanLoadDuration, (r->wanInfo & 0x08) ? "true" : "false");
+  }
+  if (r->hasConnectionCapability) {
+    fputs("  connection_capability=", stdout);
+    for (unsigned i = 0; i < r->connCapCount; i++) {
+      printf("%s%u/%u:%s", i ? "," : "", r->connCaps[i].proto, r->connCaps[i].port,
+             r->connCaps[i].status == 1 ? "open" : r->connCaps[i].status == 0 ? "closed" : "unknown");
+    }
+    putchar('\n');
+  }
+  if (r->hasOperatingClass) {
+    fputs("  operating_class=", stdout);
+    for (unsigned i = 0; i < r->opClassCount; i++) printf("%s%u", i ? "," : "", r->opClasses[i]);
+    putchar('\n');
+  }
 }
 
 static void anqpPrintJson(const uint8_t bssid[6], const struct AnqpBeaconInfo *bi,
@@ -747,6 +975,105 @@ static void anqpPrintJson(const uint8_t bssid[6], const struct AnqpBeaconInfo *b
     printf(",\"passpoint_match\":%s,\"roaming_oi_present\":%s",
            pm.matched ? "true" : "false", pm.roamingOiPresent ? "true" : "false");
   }
+  if (r && r->venueCount) {
+    fputs(",\"venue_name\":", stdout);
+    jsonPrintEscaped((const uint8_t *)r->venues[0].name, strlen(r->venues[0].name));
+  }
+  if (r && r->domainCount) {
+    fputs(",\"domain_name\":", stdout);
+    jsonPrintEscaped((const uint8_t *)r->domains[0], strlen(r->domains[0]));
+  }
+  if (bi && bi->hasHs20Indication) {
+    printf(",\"hs20_indication\":{\"release\":%u,\"dgaf_disabled\":%s,\"pps_mo_id_present\":%s,\"domain_id_present\":%s",
+           bi->hs20Release, bi->hs20DgafDisabled ? "true" : "false",
+           bi->hs20PpsMoIdPresent ? "true" : "false", bi->hs20DomainIdPresent ? "true" : "false");
+    if (bi->hs20PpsMoIdPresent) printf(",\"pps_mo_id\":%u", bi->hs20PpsMoId);
+    if (bi->hs20DomainIdPresent) printf(",\"anqp_domain_id\":%u", bi->hs20DomainId);
+    putchar('}');
+  }
+  // Structured Passpoint / Hotspot 2.0 object (string EAP names + auth tuples + HS 2.0 vendor ANQP).
+  fputs(",\"anqp\":{\"nai_realms\":[", stdout);
+  if (r) for (unsigned i = 0; i < r->realmCount; i++) {
+    if (i) putchar(',');
+    fputs("{\"realm\":", stdout);
+    jsonPrintEscaped((const uint8_t *)r->realms[i].name, strlen(r->realms[i].name));
+    printf(",\"encoding\":%u,\"eap_methods\":[", r->realms[i].encoding);
+    for (unsigned e = 0; e < r->realms[i].eapCount; e++) {
+      if (e) putchar(',');
+      fputs("\"", stdout); fputs(anqpEapMethodShortName(r->realms[i].eapMethods[e]), stdout); fputs("\"", stdout);
+    }
+    fputs("],\"eap_method_ids\":[", stdout);
+    for (unsigned e = 0; e < r->realms[i].eapCount; e++) {
+      if (e) putchar(',');
+      printf("%u", r->realms[i].eapMethods[e]);
+    }
+    fputs("],\"auth\":{", stdout);
+    bool firstAuth = true;
+    for (unsigned e = 0; e < r->realms[i].eapCount; e++) {
+      const struct AnqpEapMethod *em = &r->realms[i].eaps[e];
+      if (em->method != r->realms[i].eapMethods[e]) continue;
+      if (!firstAuth) putchar(',');
+      firstAuth = false;
+      printf("\"%s\":[", anqpEapMethodShortName(em->method));
+      for (unsigned a = 0; a < em->authCount; a++) {
+        if (a) putchar(',');
+        printf("{\"type\":%u,\"value\":%u}", em->auth[a].id, em->auth[a].value);
+      }
+      putchar(']');
+    }
+    fputs("}}", stdout);
+  }
+  fputs("],\"domains\":[", stdout);
+  if (r) for (unsigned i = 0; i < r->domainCount; i++) {
+    if (i) putchar(',');
+    jsonPrintEscaped((const uint8_t *)r->domains[i], strlen(r->domains[i]));
+  }
+  fputs("],\"venue_name\":", stdout);
+  if (r && r->venueCount)
+    jsonPrintEscaped((const uint8_t *)r->venues[0].name, strlen(r->venues[0].name));
+  else fputs("null", stdout);
+  fputs(",\"operator_friendly_name\":", stdout);
+  if (r && r->operatorCount)
+    jsonPrintEscaped((const uint8_t *)r->operators[0].name, strlen(r->operators[0].name));
+  else fputs("null", stdout);
+  fputs(",\"roaming_consortium\":[", stdout);
+  if (r) for (unsigned i = 0; i < r->oiCount; i++) {
+    if (i) putchar(',');
+    putchar('"'); anqpPrintOiHex(r->ois[i].bytes, r->ois[i].len); putchar('"');
+  }
+  fputs("],\"network_auth_types\":[", stdout);
+  if (r) for (unsigned i = 0; i < r->authCount; i++) {
+    if (i) putchar(',');
+    printf("\"%s\"", anqpAuthTypeName(r->authTypes[i].indicator));
+  }
+  fputs("],\"wan_metrics\":", stdout);
+  if (r && r->hasWanMetrics) {
+    printf("{\"wan_info\":%u,\"downlink_kbps\":%u,\"uplink_kbps\":%u,\"downlink_load\":%u,\"uplink_load\":%u,\"load_duration_s\":%u,\"at_capacity\":%s}",
+           r->wanInfo, r->wanDownlinkSpeed, r->wanUplinkSpeed, r->wanDownlinkLoad,
+           r->wanUplinkLoad, r->wanLoadDuration, (r->wanInfo & 0x08) ? "true" : "false");
+  } else fputs("null", stdout);
+  fputs(",\"connection_capability\":[", stdout);
+  if (r && r->hasConnectionCapability) for (unsigned i = 0; i < r->connCapCount; i++) {
+    if (i) putchar(',');
+    printf("{\"proto\":%u,\"port\":%u,\"status\":\"%s\"}", r->connCaps[i].proto,
+           r->connCaps[i].port,
+           r->connCaps[i].status == 1 ? "open" : r->connCaps[i].status == 0 ? "closed" : "unknown");
+  }
+  fputs("],\"operating_classes\":[", stdout);
+  if (r && r->hasOperatingClass) for (unsigned i = 0; i < r->opClassCount; i++) {
+    if (i) putchar(',');
+    printf("%u", r->opClasses[i]);
+  }
+  fputs("],\"hs20_indication\":", stdout);
+  if (bi && bi->hasHs20Indication) {
+    printf("{\"release\":%u,\"dgaf_disabled\":%s,\"pps_mo_id_present\":%s,\"domain_id_present\":%s",
+           bi->hs20Release, bi->hs20DgafDisabled ? "true" : "false",
+           bi->hs20PpsMoIdPresent ? "true" : "false", bi->hs20DomainIdPresent ? "true" : "false");
+    if (bi->hs20PpsMoIdPresent) printf(",\"pps_mo_id\":%u", bi->hs20PpsMoId);
+    if (bi->hs20DomainIdPresent) printf(",\"anqp_domain_id\":%u", bi->hs20DomainId);
+    putchar('}');
+  } else fputs("null", stdout);
+  fputs("}", stdout);
   fputs("}\n", stdout);
 }
 
@@ -2013,12 +2340,58 @@ static int anqpSendAction(libusb_device_handle *usb, unsigned channel, const uin
   return transmitFrame(usb, 0x09, tx, 40 + len);
 }
 
+static int anqpQueryApEx(libusb_device_handle *usb, const uint8_t efuse[512],
+                         const struct Beacon *ap, bool strict, bool emit,
+                         struct AnqpResult *outAr);
+
 static int anqpQueryAp(libusb_device_handle *usb, const uint8_t efuse[512],
                        const struct Beacon *ap, bool strict) {
+  return anqpQueryApEx(usb, efuse, ap, strict, true, NULL);
+}
+
+static void anqpPrintSelectionOutput(const uint8_t bssid[6], const struct AnqpResult *ar) {
+  if (!ppStoreLoaded) return;
+  struct PpSelection ps = ppSelectCredential(ar, &ppActiveStore,
+                                             passpointRealm[0] ? passpointRealm : NULL, 0,
+                                             ppExplicitFlags);
+  const char *cid = ps.matched ? ppActiveStore.creds[ps.credIndex].id : "";
+  printf("  passpoint_selected matched=%s credential_id=\"", ps.matched ? "true" : "false");
+  anqpPrintSanitized(cid);
+  fputs("\" eap_method=\"", stdout);
+  if (ps.matched) fputs(anqpEapMethodShortName(ps.eapType), stdout);
+  fputs("\" realm=\"", stdout);
+  anqpPrintSanitized(ps.matchedRealm);
+  fputs("\" reason=\"", stdout);
+  anqpPrintSanitized(ps.reason);
+  fputs("\"\n", stdout);
+  if (jsonOutput) {
+    fputs("{\"type\":\"passpoint_selection\",\"bssid\":\"", stdout);
+    printf("%02x:%02x:%02x:%02x:%02x:%02x", bssid[0], bssid[1], bssid[2],
+           bssid[3], bssid[4], bssid[5]);
+    printf("\",\"matched\":%s,\"credential_id\":", ps.matched ? "true" : "false");
+    jsonPrintEscaped((const uint8_t *)cid, strlen(cid));
+    fputs(",\"eap_method\":", stdout);
+    if (ps.matched)
+      jsonPrintEscaped((const uint8_t *)anqpEapMethodShortName(ps.eapType), strlen(anqpEapMethodShortName(ps.eapType)));
+    else
+      fputs("null", stdout);
+    fputs(",\"realm\":", stdout);
+    jsonPrintEscaped((const uint8_t *)ps.matchedRealm, strlen(ps.matchedRealm));
+    fputs(",\"reason\":", stdout);
+    jsonPrintEscaped((const uint8_t *)ps.reason, strlen(ps.reason));
+    fputs("}\n", stdout);
+  }
+}
+
+static int anqpQueryApEx(libusb_device_handle *usb, const uint8_t efuse[512],
+                         const struct Beacon *ap, bool strict, bool emit,
+                         struct AnqpResult *outAr) {
   if (!ap || !efuse) return LIBUSB_ERROR_INVALID_PARAM;
   if (!ap->anqp.hasAnqp) {
-    anqpPrintSummary(ap->bssid, &ap->anqp, NULL, passpointRealm);
-    if (jsonOutput) anqpPrintJson(ap->bssid, &ap->anqp, NULL, passpointRealm);
+    if (emit) {
+      anqpPrintSummary(ap->bssid, &ap->anqp, NULL, passpointRealm);
+      if (jsonOutput) anqpPrintJson(ap->bssid, &ap->anqp, NULL, passpointRealm);
+    }
     if (strict) {
       fputs("target AP does not advertise ANQP (IE 108 protocol 0)\n", stderr);
       return LIBUSB_ERROR_NOT_SUPPORTED;
@@ -2059,8 +2432,8 @@ static int anqpQueryAp(libusb_device_handle *usb, const uint8_t efuse[512],
   TRY(writeReg(usb, 0x6a0, 2, 0x2100)); // Beacon + Action
   TRY(writeReg(usb, 0x522, 1, 0x6f));
   uint8_t token = 1;
-  uint8_t req[128], rxBuf[32768];
-  size_t reqLen = anqpBuildGasInitialReq(own, ap->bssid, token, req, sizeof(req));
+  uint8_t req[256], rxBuf[32768];
+  size_t reqLen = anqpBuildGasInitialReqEx(own, ap->bssid, token, true, req, sizeof(req));
   int res = LIBUSB_ERROR_OTHER;
   if (!reqLen) goto out;
   res = anqpSendAction(usb, ap->channel, req, reqLen);
@@ -2123,8 +2496,12 @@ static int anqpQueryAp(libusb_device_handle *usb, const uint8_t efuse[512],
     res = LIBUSB_ERROR_IO;
     goto out;
   }
-  anqpPrintSummary(ap->bssid, &ap->anqp, &ar, passpointRealm);
-  if (jsonOutput) anqpPrintJson(ap->bssid, &ap->anqp, &ar, passpointRealm);
+  if (outAr) *outAr = ar;
+  if (emit) {
+    anqpPrintSummary(ap->bssid, &ap->anqp, &ar, passpointRealm);
+    if (jsonOutput) anqpPrintJson(ap->bssid, &ap->anqp, &ar, passpointRealm);
+    anqpPrintSelectionOutput(ap->bssid, &ar);
+  }
   res = 0;
 out:
   (void)writeReg(usb, 0x522, 1, 0xff);
