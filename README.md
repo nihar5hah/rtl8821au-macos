@@ -17,7 +17,7 @@ flowchart LR
   DRV -->|Unix socket| SHR["t2u-share-test (Narrow Root Helper)\nvmnet IPv4/IPv6 NAT Hotspot Bridge"]
 ```
 
-- **Unprivileged USB driver (`build/t2u`):** handles USB transport, EFUSE calibration, firmware loading, MAC/BB/RF tables, IQ calibration, adaptive PHY dynamic management (DIG, CCK PD, thermal TX power tracking), 802.11 framing (VHT80/HT40/HT20, A-MPDU, A-MSDU, USB TX aggregation, TX LDPC), WPA2/WPA3-SAE/OWE/PMF/802.1X/opt-in WPA1-TKIP, 802.11h/k/v/r/u/z/s, hardware AES Security CAM, monitor/injection/survey/sidecar capture, hotspot, repeater, IBSS, Mesh, and Wi-Fi Direct.
+- **Unprivileged USB driver (`build/t2u`):** handles USB transport, EFUSE calibration, firmware loading, MAC/BB/RF tables, IQ calibration, adaptive PHY dynamic management (DIG, CCK PD, thermal TX power tracking), 802.11 framing (VHT80/HT40/HT20, A-MPDU, A-MSDU, USB TX aggregation, TX LDPC), WPA2/WPA3-SAE/OWE/PMF/802.1X (PEAP/TTLS/TLS/PWD/FAST/TEAP)/opt-in WPA1-TKIP & WEP, WPS/DPP onboarding, 802.11h/k/v/r/u/z/s, hardware AES Security CAM, monitor/injection/survey/sidecar capture, hotspot, repeater, IBSS, Mesh, and Wi-Fi Direct.
 - **Minimal root helpers (`t2u-tunnel`, `t2u-share-test`):** only invoked for macOS `utun` networking and `vmnet` NAT sharing; optional one-time install places them in `root:wheel 0755 /Library/Application Support/T2UWiFi` with a narrow `sudoers.d` rule so normal use requires no password prompts.
 
 ---
@@ -34,15 +34,15 @@ flowchart LR
 | Simultaneous RX+TX (`monitor-inject`) & raw 802.11 injection (`inject`) | **Live HW verified** | Legacy, HT, and 5 GHz VHT rates; firmware TX ACK verified against real APs. |
 | Station mode: WPA2-PSK/CCMP, DHCP, DNS, TCP/HTTP, macOS `utun` internet | **Live HW verified** | Measured up to 54 Mbit/s on 2.4 GHz HT20 before VHT80 upgrade; VHT80 live benchmark pending. |
 | Station PHY & throughput: VHT80 MCS0–9, SGI80/40/20, 1SS RX STBC, TX A-MPDU, TX A-MSDU, 6-MPDU USB TX agg, `--tx-ldpc`, protection/retry/802.11h TPC (`--rts-threshold`, `--cts-to-self`, `--retry-limit`, `--tx-power-cap`, `--short-preamble`), `phy_stats` | **Offline verified** | Verified in `selftest` + ASan/UBSan + `clang --analyze`; live 5 GHz VHT80 throughput & TX LDPC pending. Note: A-MSDU TX with `--hw-crypto` CAM needs live HW check. |
-| Station security: Open (`--open`), WPA3-SAE H&P/H2E (`--wpa3`), OWE (`--owe`), PMF (`--pmf`), PMKSA cache, Transition Disable, 802.1X (`--eap peap\|ttls\|tls\|pwd` + GTC/MD5), HW AES CAM (`--hw-crypto`), IPv6 SLAAC/RA, opt-in legacy WPA1-TKIP (`--wpa1`, SW-only) | **Offline verified** | Covered by regular + ASan/UBSan suite (`make check`); live peer testing pending. Note: `--wpa1` is strictly opt-in and does not implement 60 s Michael MIC countermeasures. |
+| Station security: Open (`--open`), WPA3-SAE H&P/H2E (`--wpa3`), OWE (`--owe`), PMF (`--pmf`), PMKSA cache, Transition Disable, 802.1X (`--eap peap\|ttls\|tls\|pwd\|fast\|teap` + GTC/MD5, `--pac-file`), HW AES CAM (`--hw-crypto`), IPv6 SLAAC/RA, opt-in legacy WPA1-TKIP (`--wpa1`, SW-only + 60 s Michael MIC countermeasures) & WEP-40/104 (`--wep`, SW-only) | **Offline verified** | Covered by regular + ASan/UBSan suite (`make check`); live peer testing pending. `--wpa1` and `--wep` are strictly opt-in and never auto-selected. |
 | Station CSA (IE 37/60/Action) & passive-first DFS client (`--dfs-client`), Client Power Save (`--ps`, `--uapsd`, `--bg-scan`), FragAttacks-safe RX defrag + `--frag-threshold`, 4-addr WDS (`--wds`), reconnect backoff + hotplug recovery | **Offline verified** | Fake-USB + ASan/UBSan verified; DFS client listens for beacon before TX and enforces regional caps. Live RF testing pending. |
-| Station roaming & extensions: 802.11k/11v (`--roam-rssi`), 802.11r FT (`--ft`), 802.11u ANQP (`anqp-scan`/`--anqp`), 802.11z TDLS (`--tdls-peer`), sidecar capture (`--monitor-pcap`) & `0600` `--keylog` | **Offline verified** | Full key hierarchy and protocol parsers tested offline; note live roam still uses standard re-auth/re-assoc (OTA FT Auth+Reassoc builders are offline-tested only). |
-| WPS PBC/PIN (Enrollee + Registrar M1–M8, `--wps-pbc`, `--wps-pin-fd`) & Wi-Fi Easy Connect DPP (`dpp-bootstrap`, `--dpp-uri`, Action/GAS) | **Offline verified (CLI + crypto)** | Full `wpa_supplicant` M1–M8, DPP Auth/GAS, secret wiping, and CLI validation pass offline; live over-the-air USB onboarding loop is not yet wired. |
+| Station roaming & extensions: 802.11k/11v (`--roam-rssi`), live Over-the-Air 802.11r FT (`--ft`, `FT-PSK`/`FT-SAE`/`FT-802.1X` with fallback), 802.11u ANQP & Passpoint realm matching (`anqp-scan`/`--anqp`/`--passpoint-realm`), 802.11z TDLS (`--tdls-peer`, Discovery IEs + Channel Switch), sidecar capture (`--monitor-pcap`) & `0600` `--keylog` | **Offline + fake-USB verified** | Over-the-Air FT Auth+Reassoc (bypassing 4-way handshake with fallback) and secret wiping verified via fake-USB + ASan/UBSan; live RF peer testing pending. |
+| WPS PBC/PIN (`--wps-pbc`, `--wps-pin-fd`) & Wi-Fi Easy Connect DPP (`dpp-bootstrap`, `--dpp-uri`, Action/GAS) OTA onboarding | **Offline + fake-USB verified** | End-to-end OTA Auth/Assoc/EAPOL M1–M8 (with `WSC_FRAG_ACK`) and DPP Auth+GAS credential handoff + secret wiping verified via fake-USB + ASan/UBSan; live RF peer testing pending. |
 | Adaptive PHY DM (DIG `0x0c50`, CCK PD `0x0a0a`, Thermal TX power tracking `RF 0x42`) | **Live init + offline verified** | Runs in STA, AP, and monitor loops; unit-tested across FA/thermal bounds. |
-| Hotspot / AP (`ap-local`): 5 GHz VHT80 (433 Mbps PHY), HT40/HT20, Open, WPA2, WPA3-SAE, WPA2/WPA3, OWE & `--owe-transition`, AP PMF (`--pmf`, BIP/CCMP/SA Query), AP CSA (`--csa`), `--acs`/`auto`, Multi-SSID (`--extra-ssid`), `--sta-rate-limit` & DRR airtime fairness, AP 11k/11v/TPC, AP WDS, custom DHCP options, HW-CAM, up to 16 clients, WMM, PS/TIM, rekey | **Live start + single-client WPA2/DHCP/ICMP verified** | Base 5 GHz VHT80 AP init/beacons and single-client WPA2 verified live; AP PMF, CSA, ACS, OWE, Multi-SSID, and multi-client/WPA3 live peer testing pending. |
+| Hotspot / AP (`ap-local`): 5 GHz VHT80 (433 Mbps PHY), HT40/HT20, Open, WPA2, WPA3-SAE, WPA2/WPA3, OWE & companion hidden `--owe-transition` BSSID, AP PMF (`--pmf`, BIP/CCMP/SA Query), AP 802.11r FT (`--ft` via `CONFIG_IEEE80211R_AP`), AP WPS Registrar (`--wps-registrar` + `--wps-pin-fd`), AP 802.11u ANQP responder (`--anqp-domain`), AP CSA (`--csa`), `--acs`/`auto`, Multi-SSID (`--extra-ssid`), `--sta-rate-limit` & DRR airtime fairness, AP 11k/11v/TPC, AP WDS, custom DHCP options, HW-CAM, up to 16 clients, WMM, PS/TIM, rekey | **Live start + single-client WPA2/DHCP/ICMP verified** | Base 5 GHz VHT80 AP init/beacons and single-client WPA2 verified live; OWE-transition BSS isolation, `wpa_sm<->wpa_auth` FT M1–M4 + OTA FT, WPS Registrar, ANQP GAS, PMF, CSA, ACS, Multi-SSID verified offline under ASan/UBSan; live multi-client RF testing pending. |
 | Internet-Sharing Hotspot (`ap-share-test`, `vmnet` IPv4+IPv6 NAT) | **Broker & host forwarding verified** | Broker NAT/DNS and sysctl restoration verified; end-to-end phone internet through radio pending. |
-| Concurrent same-channel Repeater (`repeater`, NAT + proxy-ARP + DHCP or L2 `--wds`) | **Offline verified** | Full NAT/ARP/DHCP/WDS engine verified offline; Port 0 MAC HW-ACK behavior for dual-VIF needs live hardware verification. |
-| Ad-Hoc IBSS (`ibss`), IEEE 802.11s Mesh (`mesh`, MPM + HWMP + 4-addr QoS data), & Wi-Fi Direct (`p2p-scan`, `p2p-go`) | **Live `ibss`/`p2p-scan` verified; `mesh`/`p2p-go` offline verified** | Mesh enforces non-DFS channels and handles peering, local ARP/ICMP, and receive-initiated HWMP reply/relay. |
+| Concurrent same-channel Repeater (`repeater`, dual-port MAC `0x610`/`0x700`, NAT + proxy-ARP + DHCP or L2 `--wds`) | **Offline verified** | Dual-port MAC register sequence verified against upstream `rtw88`; NAT/ARP/DHCP/WDS verified offline; live RF verification pending. |
+| Ad-Hoc IBSS (`ibss`), IEEE 802.11s Mesh (`mesh`, MPM + self-initiated HWMP PREQ/PREP/PERR + 4-addr QoS data), & Wi-Fi Direct (`p2p-scan`, `p2p-go`) | **Live `ibss`/`p2p-scan` verified; `mesh`/`p2p-go` offline verified** | Mesh enforces non-DFS channels and handles peering, self-initiated PREQ discovery with pending-TX queue, local ARP/ICMP, and multi-hop relay. |
 | Companion Python tools: `t2u-pcap-analyze.py`, `t2u-pcap-merge.py`, `t2u-remote-pcap.py` (Wireshark/Kismet TCP), `t2u-pcapng-dsb.py`, `t2u-gps-wardrive.py`, `t2u-dashboard.py` (`127.0.0.1` SSE UI), `t2u-conformance-audit.py` | **Offline verified** | Verified with unit suites (`make check`) and `/usr/sbin/tcpdump`; `t2u-pcap-analyze.py` also verified bit-for-bit on a 20,851-frame live 80 MHz capture. |
 | Native macOS menu bar app (`T2U Wi-Fi.app`), USB hotplug LaunchAgent, Keychain, `0600` SavedProfiles, sleep/wake auto-resume, captive portal detection, live dashboard & PHY controls | **Base app verified live; Wave-3 UI/lifecycle offline verified** | Zero-warning Swift 6.3 build + `test-swift-parse.py`; live macOS sleep/wake cycle test pending. |
 
@@ -119,12 +119,15 @@ FW=references/rtw88/firmware/rtw8821a_fw.bin
 # Station mode (prompts privately for password, or accepts --passphrase-fd N from a pipe)
 ./build/t2u connect $FW "YOUR-SSID"
 ./build/t2u connect $FW "YOUR-SSID" --wpa3 --hw-crypto --mac random --default-route --dns auto
-./build/t2u connect $FW "YOUR-SSID" --dfs-client --tx-ldpc --ps --roam-rssi -72 --monitor-pcap sidecar.pcap --keylog keys.log
+./build/t2u connect $FW "YOUR-SSID" --dfs-client --tx-ldpc --ps --ft --roam-rssi -72 --monitor-pcap sidecar.pcap --keylog keys.log
 ./build/t2u connect $FW "OPEN-OWE" --owe
 ./build/t2u connect $FW "GUEST-WIFI" --open
 ./build/t2u connect $FW "LEGACY-WPA1" --wpa1
+./build/t2u connect $FW "LEGACY-WEP" --wep
 ./build/t2u connect $FW "CORP-WIFI" --eap peap --identity user@example.com --ca-cert ca.pem
-./build/t2u anqp-scan $FW 36 02:11:22:33:44:55
+./build/t2u connect $FW "FAST-WIFI" --eap fast --identity user@example.com --pac-file ~/.t2u-fast.pac --ca-cert ca.pem
+./build/t2u connect $FW "WPS-NET" --wps-pbc
+./build/t2u anqp-scan $FW 36 02:11:22:33:44:55 --passpoint-realm example.com
 ./build/t2u dpp-bootstrap 36
 
 # Monitor mode & passive channel survey (no admin; 20/40/40+/40-/80 MHz, TSF unwrap, '-' streams PCAP)
@@ -137,10 +140,11 @@ FW=references/rtw88/firmware/rtw8821a_fw.bin
 ./build/t2u monitor-inject $FW 1,6,11 rx.pcap --tx tx.pcap --hop 250 --rate 4
 ./build/t2u inject $FW 36 frame.bin 4 1 0 20 --ack
 
-# Hotspot / Access Point (HT20/HT40/5 GHz VHT80, PMF, CSA, ACS, OWE, Multi-SSID, rate limits)
-./build/t2u ap-local $FW T2U-Hotspot auto 0 --ap-width 80 --wpa2-wpa3 --pmf optional --hw-crypto
+# Hotspot / Access Point (HT20/HT40/5 GHz VHT80, PMF, FT, WPS Registrar, ANQP, CSA, ACS, OWE, Multi-SSID)
+./build/t2u ap-local $FW T2U-Hotspot auto 0 --ap-width 80 --wpa2-wpa3 --pmf optional --ft --anqp-domain hotspot.local --hw-crypto
 ./build/t2u ap-local $FW T2U-Main 36 0 --extra-ssid T2U-Guest --sta-rate-limit 5000 --csa 60:44
 ./build/t2u ap-local $FW T2U-Open 36 0 --open --owe-transition T2U-Hidden-OWE
+./build/t2u ap-local $FW T2U-WPS 36 0 --wps-registrar
 
 # Repeater, Ad-Hoc IBSS, IEEE 802.11s Mesh & Wi-Fi Direct
 ./build/t2u repeater $FW UpstreamSSID LocalHotspot 36
