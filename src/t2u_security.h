@@ -364,6 +364,12 @@ static bool selectApSecurity(const struct Beacon *ap, int *outAkm, unsigned *out
     if (ap->privacy || ap->rsnLength) return false;
     return true;
   }
+  if (secCfg.wpa1Mode) {
+    if ((td & TRANSITION_DISABLE_WPA3_PERSONAL) || secCfg.pmfMode == PMF_REQUIRED) return false;
+    if (!tkipSelectWpa1(ap, NULL, NULL)) return false;
+    if (outAkm) *outAkm = WPA_KEY_MGMT_PSK;
+    return true;
+  }
   if (!ap->privacy || !ap->rsnLength || ap->rsnLength > sizeof(ap->rsn)) return false;
   struct wpa_ie_data sec;
   if (wpa_parse_wpa_ie_rsn(ap->rsn, ap->rsnLength, &sec)) return false;
