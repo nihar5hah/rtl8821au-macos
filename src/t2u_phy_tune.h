@@ -47,6 +47,8 @@ enum {
 struct PhyTuneConfig {
   bool hasTxPowerCap;
   uint8_t txPowerCapDbm;   // 0..30 dBm; cap-down only, never raises EFUSE/regional limits.
+  bool hasTxPowerOverride; // Lab --tx-power-override: fixed dBm setpoint, bypasses caps.
+  uint8_t txPowerOverrideDbm; // 0..63 dBm; converted to half-dBm TXAGC index (clamped 0..63).
   uint16_t rtsThreshold;   // 0..2347; 0 = always RTS, 2347 = default/off unless required.
   bool ctsToSelf;          // Use TX_DESC_W3_CTS2SELF (bit 11) instead of USE_RTS (bit 12).
   uint8_t shortRetryLimit; // 1..63 -> reg 0x42a [15:8] (default 0x30 = 48).
@@ -76,6 +78,18 @@ static bool phyTuneParseTxPowerCap(const char *arg, uint8_t *outDbm) {
   if (!outDbm || !phyTuneParseUint(arg, 0, 30, &v)) return false;
   *outDbm = (uint8_t)v;
   return true;
+}
+
+static bool phyTuneParseTxPowerOverride(const char *arg, uint8_t *outDbm) {
+  unsigned v = 0;
+  if (!outDbm || !phyTuneParseUint(arg, 0, 63, &v)) return false;
+  *outDbm = (uint8_t)v;
+  return true;
+}
+
+static int phyTuneOverridePowerIndex(unsigned dbm) {
+  unsigned index = dbm * 2u;
+  return index > 63u ? 63 : (int)index;
 }
 
 static bool phyTuneParseRtsThreshold(const char *arg, uint16_t *outBytes) {
@@ -481,6 +495,14 @@ static int phyTuneSelftest(void) {
   if (!phyTuneParseTxPowerCap("30", &dbm) || dbm != 30) goto out;
   if (phyTuneParseTxPowerCap("31", &dbm) || phyTuneParseTxPowerCap("-1", &dbm) ||
       phyTuneParseTxPowerCap("12x", &dbm) || phyTuneParseTxPowerCap("", &dbm)) goto out;
+  if (!phyTuneParseTxPowerOverride("0", &dbm) || dbm != 0) PT_FAIL();
+  if (!phyTuneParseTxPowerOverride("31", &dbm) || dbm != 31) PT_FAIL();
+  if (!phyTuneParseTxPowerOverride("63", &dbm) || dbm != 63) PT_FAIL();
+  if (phyTuneParseTxPowerOverride("64", &dbm) || phyTuneParseTxPowerOverride("-1", &dbm) ||
+      phyTuneParseTxPowerOverride("12x", &dbm) || phyTuneParseTxPowerOverride("abc", &dbm) ||
+      phyTuneParseTxPowerOverride("", &dbm) || phyTuneParseTxPowerOverride(NULL, &dbm)) PT_FAIL();
+  if (phyTuneOverridePowerIndex(0) != 0 || phyTuneOverridePowerIndex(31) != 62 ||
+      phyTuneOverridePowerIndex(32) != 63 || phyTuneOverridePowerIndex(63) != 63) PT_FAIL();
 
   if (!phyTuneParseRtsThreshold("0", &rts) || rts != 0) goto out;
   if (!phyTuneParseRtsThreshold("512", &rts) || rts != 512) goto out;

@@ -258,7 +258,8 @@ static int ibssRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
   ap.bssid[0] = (uint8_t)((ap.bssid[0] | 0x02) & ~0x01);
   unsigned l1 = 0;
   TRY(setRadioChannel(usb, efuse, channel, 20, &l1));
-  TRY(calibrateRadio(usb, channel, 20));
+  TRY(calibrateChannelRadio(usb, channel, 20));
+  forceDfsTxNotice(channel);
   TRY(programChannelTxPower(usb, efuse, channel, 20, 0));
   // Upload IBSS beacon to reserved page.
   uint8_t bcnBuf[552];

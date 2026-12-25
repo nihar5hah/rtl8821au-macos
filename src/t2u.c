@@ -67,6 +67,8 @@ static bool ht40Test;
 static bool vhtTest, vht80Test; // vht40-* and vht80-* commands: fw40-* plus these.
 static bool autoTest; // connect and auto-bench: radioTest picks the access point and its mode.
 static bool dfsClientOptIn; // --dfs-client: STA join on DFS 5 GHz after hearing beacons (no-IR join).
+static bool forceDfsTx; // --force-dfs-tx: lab opt-in DFS TX without CAC/radar detection.
+static bool injectAnyAddr; // --inject-any-addr: lab opt-in to skip injection address/BSSID filters.
 static bool roamRssiEnabled; // --roam-rssi DBM: active 11k/11v roaming below threshold.
 static int roamRssiThreshold;
 static bool ftOptIn; // --ft: require IEEE 802.11r FT AKM + MDIE.
@@ -611,13 +613,14 @@ static bool band24(unsigned channel) { return channel >= 1 && channel <= 13; }
 // DFS blocks (52-144) need radar detection, so they stay receive-only.
 static bool managedChannel(unsigned channel) {
   return band24(channel) || (channel >= 36 && channel <= 48 && channel % 4 == 0) ||
-    (channel >= 149 && channel <= 165 && channel % 4 == 1);
+    (channel >= 149 && channel <= 165 && channel % 4 == 1) ||
+    (forceDfsTx && channel >= 52 && channel <= 144 && channel % 4 == 0 && captureChannel(channel));
 }
 
 static bool apChannel(unsigned channel) { return managedChannel(channel); }
 
-// Station transmit channels: normal managed channels plus DFS 52..144 only with --dfs-client.
-// This is client no-IR on an already-radiating BSS heard in beacons (never AP/IBSS/inject).
+// Station transmit channels: normal managed channels plus DFS 52..144 only with --dfs-client
+// or lab --force-dfs-tx. Without --force-dfs-tx, --dfs-client stays client no-IR only.
 static bool stationTxChannel(unsigned ch) {
   return managedChannel(ch) ||
     (dfsClientOptIn && ch >= 52 && ch <= 144 && ch % 4 == 0 && captureChannel(ch));
@@ -1433,8 +1436,9 @@ struct Beacon {
 
 static bool matchesTarget(const struct Beacon *ap, const char *ssid, unsigned channel,
                           const uint8_t *bssid) {
-  return (!ssid || (ap->ssidLength == strlen(ssid) && !memcmp(ap->ssid, ssid, ap->ssidLength))) &&
-         (!channel || ap->channel == channel) && (!bssid || !memcmp(ap->bssid, bssid, 6));
+  bool skipAddrFilter = injectAnyAddr && !injection.direct;
+  return (skipAddrFilter || !ssid || (ap->ssidLength == strlen(ssid) && !memcmp(ap->ssid, ssid, ap->ssidLength))) &&
+         (!channel || ap->channel == channel) && (skipAddrFilter || !bssid || !memcmp(ap->bssid, bssid, 6));
 }
 
 static unsigned apWidth(const struct Beacon *ap) { return ap->vht80 ? 80 : ap->ht40 ? 40 : 20; }
@@ -1679,11 +1683,14 @@ static int decodeBeacon(const uint8_t *frame, size_t size, struct Beacon *beacon
 }
 
 enum PowerRate { POWER_CCK, POWER_OFDM, POWER_HT20, POWER_HT40, POWER_VHT80 };
+static int dfsTxPowerSafe(const uint8_t efuse[512], unsigned channel, enum PowerRate rate);
 static int txPower(const uint8_t efuse[512], unsigned channel, enum PowerRate rate) {
-  if ((unsigned)rate > POWER_VHT80) return -1;
+  if (!efuse || (unsigned)rate > POWER_VHT80) return -1;
   bool cck = rate == POWER_CCK;
   if ((rate == POWER_VHT80 && (band24(channel) || channel == 165)) ||
       (rate == POWER_HT40 && channel == 165)) return -1;
+  if (channel >= 52 && channel <= 144 && channel % 4 == 0)
+    return (dfsClientOptIn || forceDfsTx) ? dfsTxPowerSafe(efuse, channel, rate) : -1;
   if (!managedChannel(channel) || (cck && !band24(channel))) return -1;
   // Per-channel EFUSE power group from rtw_get_channel_group() (rtw88/phy.c):
   // 2.4 GHz: 1-2->0, 3-5->1, 6-8->2, 9-11->3, 12-13->4; 5 GHz: 36/40->0, 44/48->1,
@@ -1751,8 +1758,7 @@ static unsigned dfsRateCap(unsigned channel, bool ht40, bool vht80, unsigned rat
 }
 
 static int staTxPower(const uint8_t efuse[512], unsigned ch, enum PowerRate rate) {
-  return managedChannel(ch) ? txPower(efuse, ch, rate) :
-    (dfsClientOptIn ? dfsTxPowerSafe(efuse, ch, rate) : -1);
+  return txPower(efuse, ch, rate);
 }
 
 // rtw88 per-rate targets above txPower's 10 dBm base: rtw8821a_bb_pg capped by the
@@ -1762,6 +1768,8 @@ static int staTxPower(const uint8_t efuse[512], unsigned ch, enum PowerRate rate
 // 5 GHz: up to 15 dBm, except 13 dBm for HT40 on 36+40 (center 38) and 11 or 14 dBm for VHT80.
 // Rates are descriptor codes 0..3 (CCK), 4..11 (OFDM), 12..19 (HT MCS0..7), 44..53 (VHT MCS0..9).
 static int ratePower(const struct Beacon *ap, unsigned rate, int index) {
+  if (phyTuneCfg.hasTxPowerOverride)
+    return phyTuneOverridePowerIndex(phyTuneCfg.txPowerOverrideDbm);
   static const uint8_t extra2[] = {18,16,14,12, 18,18,16,16,14,12,10,8, 18,18,16,14,12,10,8,6};
   static const uint8_t extra5[] = {10,10,10,10,10,10,8,6, 10,10,10,10,10,8,6,4,2,0};
   if (band24(ap->channel)) {
@@ -1961,7 +1969,7 @@ static bool firmwareRaCommandDfs(unsigned channel, unsigned width, unsigned vht,
                                  bool allowDfs, uint8_t command[8]) {
   unsigned center, side;
   memset(command, 0, 8);
-  bool channelOk = managedChannel(channel) || (allowDfs && stationTxChannel(channel));
+  bool channelOk = managedChannel(channel) || ((allowDfs || forceDfsTx) && stationTxChannel(channel));
   if (!channelOk || !capturePlan(channel, width, &center, &side) || vht > 10 ||
       (vht ? (band24(channel) || vht < 8 || width < 40) : width == 80)) return false;
   command[0] = 0x40; // Pinned rtw88 RA_INFO, MACID0.
@@ -2000,7 +2008,7 @@ static bool unicastMac(const uint8_t mac[6]);
 
 static bool validInjectionRate(unsigned channel, unsigned width, unsigned rate) {
   unsigned center, side;
-  if (!managedChannel(channel)) return false;
+  if (!managedChannel(channel) || (rate <= 3 && !band24(channel))) return false;
   if (width != 20 && ((width == 80 && band24(channel)) || channel == 165 ||
       !capturePlan(channel, width, &center, &side)))
     return false;
@@ -7454,8 +7462,99 @@ done:
 static int securitySelftest(void);
 static int tkipSelftest(void);
 static int monTxSelftest(void);
+static int programChannelTxPower(libusb_device_handle *usb, const uint8_t efuse[512],
+                                 unsigned channel, unsigned width, int secondaryDir);
+
+static int labOverrideSelftest(void) {
+  bool savedForceDfs = forceDfsTx, savedInjectAny = injectAnyAddr, savedDfsClient = dfsClientOptIn;
+  struct PhyTuneConfig savedTune = phyTuneCfg;
+  int failLine = 0;
+#define LAB_CHECK(cond) do { if (!(cond)) { failLine = __LINE__; goto done; } } while (0)
+  forceDfsTx = false; injectAnyAddr = false; dfsClientOptIn = false;
+  phyTuneCfg.hasTxPowerCap = false; phyTuneCfg.hasTxPowerOverride = false;
+  phyTuneCfg.txPowerOverrideDbm = 0;
+
+  static const unsigned dfsCh[] = {52, 100, 144};
+  uint8_t pe[512];
+  memset(pe, 0, sizeof(pe));
+  for (unsigned g = 0; g < 10; g++) pe[0x22 + g] = 40; // ch 144 uses group 9 (0x2b).
+  pe[0x2a] = 40; pe[0x2b] = 40;
+
+  // Default DFS policy: denied for managed/AP/STA TX, power lookup and raw injection.
+  for (unsigned i = 0; i < COUNT(dfsCh); i++) {
+    unsigned ch = dfsCh[i];
+    LAB_CHECK(!managedChannel(ch) && !apChannel(ch) && !stationTxChannel(ch));
+    LAB_CHECK(!repeaterChannelAllowed(ch) && !validInjectionRate(ch, 20, 4));
+    LAB_CHECK(txPower(pe, ch, POWER_OFDM) == -1 && txPower(pe, ch, POWER_HT20) == -1);
+    uint8_t mpdu[30] = {0x88}, buf[4096];
+    LAB_CHECK(injectionFrame(buf, mpdu, sizeof(mpdu), ch, 20, 4, 0) == 0);
+  }
+
+  // With --force-dfs-tx: all three become TX-allowed, power uses conservative DFS caps.
+  forceDfsTx = true;
+  for (unsigned i = 0; i < COUNT(dfsCh); i++) {
+    unsigned ch = dfsCh[i];
+    LAB_CHECK(managedChannel(ch) && apChannel(ch) && stationTxChannel(ch));
+    LAB_CHECK(repeaterChannelAllowed(ch) && validInjectionRate(ch, 20, 4));
+    LAB_CHECK(!validInjectionRate(ch, 20, 0)); // CCK still invalid on 5 GHz DFS.
+    int p = txPower(pe, ch, POWER_OFDM);
+    LAB_CHECK(p >= 0 && p <= 20);
+    struct Beacon profile = {.channel=(uint8_t)ch, .ht40=false, .vht80=false};
+    LAB_CHECK(ratePower(&profile, 4, p) >= p && ratePower(&profile, 4, p) <= 30);
+  }
+  LAB_CHECK(!managedChannel(68) && !managedChannel(96) && !managedChannel(14) && !managedChannel(66));
+  pe[0x24] = 0xff; // Corrupt factory PG base still fails safely on DFS (no invalid index sent).
+  LAB_CHECK(txPower(pe, 52, POWER_OFDM) == -1);
+  LAB_CHECK(programChannelTxPower(NULL, pe, 52, 20, 0) == LIBUSB_ERROR_NOT_SUPPORTED);
+  pe[0x24] = 40;
+  forceDfsTx = false;
+  for (unsigned i = 0; i < COUNT(dfsCh); i++) {
+    LAB_CHECK(!managedChannel(dfsCh[i]) && !apChannel(dfsCh[i]) && !stationTxChannel(dfsCh[i]));
+    LAB_CHECK(txPower(pe, dfsCh[i], POWER_OFDM) == -1);
+  }
+
+  // Power override: default regional/country/cap caps apply; override bypasses them.
+  struct Beacon powerAp = {.channel=36, .hasCountryMaxPower=true, .countryMaxPowerDbm=14,
+                           .hasPowerConstraint=true, .powerConstraintDb=3};
+  phyTuneCfg.hasTxPowerCap = true; phyTuneCfg.txPowerCapDbm = 8;
+  LAB_CHECK(ratePower(&powerAp, 4, 20) == 16); // min(30, (14-3)*2=22, 8*2=16)
+  LAB_CHECK(!phyTuneCfg.hasTxPowerOverride && !phyTuneParseTxPowerOverride("-1", &phyTuneCfg.txPowerOverrideDbm) &&
+            !phyTuneCfg.hasTxPowerOverride);
+  uint8_t ovr = 0;
+  LAB_CHECK(!phyTuneParseTxPowerOverride("64", &ovr) && !phyTuneParseTxPowerOverride("abc", &ovr) &&
+            !phyTuneParseTxPowerOverride("", &ovr) && !phyTuneParseTxPowerOverride("20.5", &ovr));
+  LAB_CHECK(phyTuneParseTxPowerOverride("25", &ovr) && ovr == 25);
+  phyTuneCfg.hasTxPowerOverride = true; phyTuneCfg.txPowerOverrideDbm = ovr;
+  LAB_CHECK(ratePower(&powerAp, 4, 20) == 50 && ratePower(&powerAp, 44, 20) == 50 &&
+            ratePower(&powerAp, 0, 20) == 50);
+  LAB_CHECK(txPower(pe, 52, POWER_CCK) == -1 && txPower(pe, 14, POWER_OFDM) == -1);
+  phyTuneCfg.txPowerOverrideDbm = 32; // 64 half-dBm units clamped to hardware 63.
+  LAB_CHECK(ratePower(&powerAp, 4, 20) == 63);
+  phyTuneCfg.txPowerOverrideDbm = 63;
+  LAB_CHECK(ratePower(&powerAp, 44, 20) == 63);
+  phyTuneCfg.hasTxPowerOverride = false;
+  LAB_CHECK(ratePower(&powerAp, 4, 20) == 16); // Default cap behavior restored.
+
+  // --inject-any-addr: injectionFrame still validates rate/length; flag only skips address filters.
+  injectAnyAddr = true;
+  uint8_t spoof[30] = {0x80};
+  memset(spoof + 4, 0xff, 6); memset(spoof + 10, 0xaa, 6); memset(spoof + 16, 0xbb, 6);
+  uint8_t outBuf[4096];
+  LAB_CHECK(injectionFrame(outBuf, spoof, sizeof(spoof), 1, 20, 4, 0) != 0);
+  LAB_CHECK(memcmp(outBuf + 50, spoof + 10, 6) == 0); // Addr2/TA preserved byte-for-byte.
+  injectAnyAddr = false;
+
+done:
+  forceDfsTx = savedForceDfs; injectAnyAddr = savedInjectAny; dfsClientOptIn = savedDfsClient;
+  phyTuneCfg = savedTune;
+#undef LAB_CHECK
+  if (failLine) { fprintf(stderr, "FAIL: labOverrideSelftest line %d\n", failLine); return 1; }
+  puts("PASS: lab override flags (--force-dfs-tx, --tx-power-override, --inject-any-addr) and default reset");
+  return 0;
+}
+
 static int selftest(void) {
-  if (csaSelftest() || phyTuneSelftest()) return 1;
+  if (csaSelftest() || phyTuneSelftest() || labOverrideSelftest()) return 1;
   // Verify DFS 40/80 capture geometry and DFS TX power policy.
   unsigned dc, ds;
   if (!capturePlanEx(52, 80, 0, &dc, &ds) || dc != 58 || ds != 0xa4 ||
@@ -8898,6 +8997,22 @@ static int calibrateRadioDfs(libusb_device_handle *usb, unsigned channel, unsign
   if (!captureChannel(first) || !capturePlan(first, width, &center, &side) || center != channel)
     return LIBUSB_ERROR_INVALID_PARAM;
   return calibrateRadioImpl(usb, channel, width);
+}
+
+static int calibrateChannelRadio(libusb_device_handle *usb, unsigned center, unsigned width) {
+  return (center >= 52 && center <= 144) ? calibrateRadioDfs(usb, center, width) :
+                                          calibrateRadio(usb, center, width);
+}
+
+// Print the lab DFS notice once per transmitting channel when --force-dfs-tx is on.
+static void forceDfsTxNotice(unsigned channel) {
+  static unsigned noticedChannel;
+  if (!forceDfsTx || (channel >= 52 && channel <= 144 && channel % 4 == 0 && noticedChannel == channel))
+    return;
+  if (channel >= 52 && channel <= 144 && channel % 4 == 0) {
+    noticedChannel = channel;
+    fprintf(stderr, "force-dfs-tx: transmitting on DFS channel %u without radar detection\n", channel);
+  }
 }
 
 static int calibrateRadioImpl(libusb_device_handle *usb, unsigned channel, unsigned width) {
@@ -10817,6 +10932,7 @@ static int joinTest(libusb_device_handle *usb, const uint8_t efuse[512], const s
     return LIBUSB_ERROR_NOT_SUPPORTED;
   }
   if (ap->ht40) TRY(prepareWide(usb, efuse, ap));
+  forceDfsTxNotice(ap->channel);
   uint32_t readback;
   for (unsigned rate = 0; band24(ap->channel) && rate < 4; rate++) {
     uint32_t index = ratePower(ap, rate, cck);
@@ -11068,7 +11184,7 @@ static int joinTest(libusb_device_handle *usb, const uint8_t efuse[512], const s
     if (result == 0 && ap->htFirmware) {
       uint8_t command[8];
       if (!ap->htEnabled || !firmwareRaCommandDfs(ap->channel, apWidth(ap), ap->vht ? vhtRates(ap) : 0,
-            sgiSupported(ap), dfsClientOptIn, command))
+            sgiSupported(ap), dfsClientOptIn || forceDfsTx, command))
         result = LIBUSB_ERROR_NOT_SUPPORTED;
       else {
         firmwareConnected = true; // Attempt disconnect even if command consumption fails.
@@ -11251,7 +11367,7 @@ static int programStaTxPower(libusb_device_handle *usb, const uint8_t efuse[512]
 static int serviceStaCsa(libusb_device_handle *usb, const uint8_t efuse[512],
                          struct WpaSession *w, uint64_t now) {
   if (interrupted || !efuse || !w || !w->ap) return 0;
-  if (w->dfsBeaconWait && w->dfsBeaconReady) {
+  if (w->dfsBeaconWait && (w->dfsBeaconReady || forceDfsTx)) {
     int resume = writeReg(usb, 0x522, 1, w->csaOldPaused);
     if (resume < 0) return resume;
     w->csaPaused = false;
@@ -11334,8 +11450,7 @@ static int serviceStaCsa(libusb_device_handle *usb, const uint8_t efuse[512],
   int result = setRadioChannelDir(usb, efuse, target, width, secDir, &threshold);
   if (result == 0) {
     // measureIq pauses queues and does not restore 0x522; keep them paused until power/EDCA finish.
-    result = managedChannel(target) ? calibrateRadio(usb, center, width) :
-                                     calibrateRadioDfs(usb, center, width);
+    result = calibrateChannelRadio(usb, center, width);
   }
   if (result == 0) result = radioChannelReadbackDir(usb, target, width, secDir, threshold);
   if (result == 0) result = programStaTxPower(usb, efuse, &targetAp, target, width);
@@ -11350,7 +11465,7 @@ static int serviceStaCsa(libusb_device_handle *usb, const uint8_t efuse[512],
   if (result == 0 && targetAp.htFirmware && w->firmwareBox) {
     uint8_t command[8];
     if (!firmwareRaCommandDfs(target, width, targetAp.vht ? vhtRates(&targetAp) : 0,
-                              sgiSupported(&targetAp), dfsClientOptIn, command)) result = LIBUSB_ERROR_NOT_SUPPORTED;
+                              sgiSupported(&targetAp), dfsClientOptIn || forceDfsTx, command)) result = LIBUSB_ERROR_NOT_SUPPORTED;
     else {
       phyTuneApplyRaLdpc(
         phyTuneTxLdpcActive(phyTuneCfg.txLdpc, targetAp.htEnabled, targetAp.vht,
@@ -11364,16 +11479,22 @@ static int serviceStaCsa(libusb_device_handle *usb, const uint8_t efuse[512],
     w->csa.pending = false;
     return result;
   }
-  if (managedChannel(target)) {
+  if (managedChannel(target) && !forceDfsTx) {
     result = writeReg(usb, 0x522, 1, w->csaOldPaused);
     if (result < 0) { w->csa.pending = false; return result; }
     w->csaPaused = false;
     w->dfsBeaconWait = false;
     w->dfsBeaconReady = false;
-  } else {
+  } else if (!forceDfsTx) {
     // Listen-before-talk: keep TX paused on DFS target until a valid AP beacon is heard there.
     w->csaPaused = true;
     w->dfsBeaconWait = true;
+    w->dfsBeaconReady = false;
+  } else {
+    result = writeReg(usb, 0x522, 1, w->csaOldPaused);
+    if (result < 0) { w->csa.pending = false; return result; }
+    w->csaPaused = false;
+    w->dfsBeaconWait = false;
     w->dfsBeaconReady = false;
   }
   // w->ap points to joinTest's mutable stack `negotiated` Beacon (verified caller).
@@ -11406,8 +11527,7 @@ static int prepareWide(libusb_device_handle *usb, const uint8_t efuse[512], cons
   TRY(readReg(usb, 0x522, 1, &paused));
   if (paused != 0xff) return LIBUSB_ERROR_IO;
   TRY(setRadioChannelDir(usb, efuse, ap->channel, width, secDir, &threshold));
-  if (managedChannel(ap->channel)) TRY(calibrateRadio(usb, center, width));
-  else TRY(calibrateRadioDfs(usb, center, width));
+  TRY(calibrateChannelRadio(usb, center, width));
   TRY(radioChannelReadbackDir(usb, ap->channel, width, secDir, threshold));
   TRY(readReg(usb, 0x522, 1, &paused));
   return paused == 0xff ? 0 : LIBUSB_ERROR_IO;
@@ -11746,15 +11866,16 @@ static int injectRadio(libusb_device_handle *usb, const uint8_t efuse[512], unsi
     return LIBUSB_ERROR_INVALID_PARAM;
   TRY(writeReg(usb, 0x522, 1, 0xff));
   TRY(setRadioChannelDir(usb, efuse, channel, width, injection.secondaryDir, &threshold));
-  TRY(calibrateRadio(usb, center, width));
+  TRY(calibrateChannelRadio(usb, center, width));
   TRY(radioChannelReadbackDir(usb, channel, width, injection.secondaryDir, threshold));
   TRY(programChannelTxPower(usb, efuse, channel, width, injection.secondaryDir));
+  forceDfsTxNotice(channel);
   uint32_t readback;
   const uint8_t *own = activeOwnMac(efuse);
   TRY(writeReg(usb, 0x610, 4, WPA_GET_LE32(own)));
   TRY(writeReg(usb, 0x614, 2, WPA_GET_LE16(own + 4)));
   TRY(updateReg(usb, 0x680, 2, 0x0c, 0));
-  TRY(writeReg(usb, 0x608, 4, 0x9000208a));
+  TRY(writeReg(usb, 0x608, 4, injectAnyAddr ? 0x90003b2fu : 0x9000208au));
   TRY(writeReg(usb, 0x6a0, 2, 0xffff));
   TRY(writeReg(usb, 0x6a2, 2, 0xffff));
   TRY(writeReg(usb, 0x6a4, 2, 0xffff));
@@ -12201,10 +12322,8 @@ static int radioTest(libusb_device_handle *usb, const uint8_t efuse[512], const 
     calibrationChannel = ap->channel;
     TRY(setChannel(usb, calibrationChannel, efuse));
   }
-  if (calibrationChannel && (best < 0 || !seen[best].ht40)) {
-    if (managedChannel(calibrationChannel)) TRY(calibrateRadio(usb, calibrationChannel, 20));
-    else TRY(calibrateRadioDfs(usb, calibrationChannel, 20));
-  }
+  if (calibrationChannel && (best < 0 || !seen[best].ht40))
+    TRY(calibrateChannelRadio(usb, calibrationChannel, 20));
   if (associate) return joinTest(usb, efuse, &seen[best], pmk, dataMode);
   if (anqpScanOptIn) {
     for (unsigned i = 0; i < seenCount && !interrupted; i++)
@@ -12536,6 +12655,7 @@ static void printUsage(FILE *stream, const char *program) {
   fputs("dpp-bootstrap [CHANNEL]: generate an ephemeral P-256 Wi-Fi Easy Connect (DPP) QR bootstrap URI\n", stream);
   fputs("Onboarding flags: --wps-pbc (WPS push-button), --wps-pin-fd N (read authorized 8-digit WPS PIN from fd >= 3), --dpp-uri URI (Wi-Fi Easy Connect DPP QR URI)\n", stream);
   fputs("PHY tuning flags: --tx-power-cap DBM (0..30, cap-down only), --rts-threshold N (0..2347), --cts-to-self, --retry-limit SHORT:LONG (1..63 each), --short-preamble, --tx-ldpc (gated on AP RX-LDPC), --obss-intolerant\n", stream);
+  fputs("Lab override flags: --force-dfs-tx (allow TX on DFS 52-144 ch%4==0 for AP/IBSS/mesh/repeater/inject/STA; no CAC/radar detection; conservative DFS TX power caps apply), --tx-power-override DBM (0..63 dBm fixed power index = min(63, 2*DBM); overrides EFUSE/regional/--tx-power-cap caps; conflicts with --tx-power-cap), --inject-any-addr (inject-test skips SSID/--bssid scan filters, allows broadcast/zero --bssid, bypasses own-MAC address filter and allows mismatched/spoofed frame Addr1..4/BSSID bytes as crafted)\n", stream);
   fputs("Sidecar flags (STA session commands only): --monitor-pcap PATH (DLT 127 Radiotap pcap of STA RX + EAPOL/SW TX, O_CREAT|O_TRUNC|O_NOFOLLOW 0600; never '-') and --keylog PATH (0600 Wireshark 80211_keys UAT file with own-session PMK)\n", stream);
   fputs("AP flags (ap-local/ap-test/ap-share-test/p2p-go): --ap-width 20|40|40+|40-|80 (5G VHT80=433Mbps), --acs (or channel 'auto'), --open, --owe, --owe-transition HIDDEN_SSID, --extra-ssid NAME, --ft (802.11r AP), --wps-registrar [--wps-pin-fd N] (ap-local/ap-test), --anqp-domain DOMAIN (802.11u ANQP), --sta-rate-limit KBPS, --wds, --wpa3, --wpa2-wpa3, --pmf optional|required|off, --csa SECONDS:CHANNEL (announce IE 37 and switch), --dhcp-range START-END, --dhcp-lease SEC, --dhcp-dns IP, --hw-crypto, --mac\n", stream);
   fputs("Association commands accept --bssid MAC, --open (open Wi-Fi), --wep (explicit legacy WEP-40/104 opt-in, SW crypto only, broken), --wpa1 (explicit legacy WPA1-TKIP opt-in, SW crypto only), --wpa3 (SAE), --owe (RFC 8110 Enhanced Open), --ft (802.11r Fast BSS Transition), --roam-rssi DBM (active 11k/11v roaming below threshold, -95..-20), --pmf optional|required|off, --hw-crypto (HW AES CAM), and 802.1X: --eap peap|ttls|tls|pwd|fast|teap --identity USER [--anon-identity ID] [--ca-cert PATH|--no-ca-verify] [--client-cert PATH --private-key PATH] [--pac-file PATH] [--phase2 STR]\n", stream);
@@ -12677,6 +12797,13 @@ int main(int argc, char **argv) {
       } else if (!endFlags && !strcmp(argv[i], "--tx-power-cap")) {
         if (i + 1 >= argc || !phyTuneParseTxPowerCap(argv[i + 1], &phyTuneCfg.txPowerCapDbm)) return 2;
         phyTuneCfg.hasTxPowerCap = true; i += 2;
+      } else if (!endFlags && !strcmp(argv[i], "--tx-power-override")) {
+        if (i + 1 >= argc || !phyTuneParseTxPowerOverride(argv[i + 1], &phyTuneCfg.txPowerOverrideDbm)) return 2;
+        phyTuneCfg.hasTxPowerOverride = true; i += 2;
+      } else if (!endFlags && !strcmp(argv[i], "--force-dfs-tx")) {
+        forceDfsTx = true; i++;
+      } else if (!endFlags && !strcmp(argv[i], "--inject-any-addr")) {
+        injectAnyAddr = true; i++;
       } else if (!endFlags && !strcmp(argv[i], "--rts-threshold")) {
         if (i + 1 >= argc || !phyTuneParseRtsThreshold(argv[i + 1], &phyTuneCfg.rtsThreshold)) return 2;
         i += 2;
@@ -12753,6 +12880,10 @@ int main(int argc, char **argv) {
     if (argc < 2) { wpsDppWipeConfig(&wpsDppCfg); return 2; }
   }
   // Parse optional trailing/interleaved station/AP flags (after command, FILE, SSID).
+  if (phyTuneCfg.hasTxPowerCap && phyTuneCfg.hasTxPowerOverride) {
+    fputs("--tx-power-cap and --tx-power-override cannot be combined\n", stderr);
+    return 2;
+  }
   if (argc >= 2 && !strcmp(argv[1], "dpp-bootstrap")) {
     if (argc > 3 || wpsDppCfg.wpsPbc || wpsDppCfg.wpsPinSet || wpsDppCfg.dppUriSet) {
       wpsDppWipeConfig(&wpsDppCfg);
@@ -12781,7 +12912,7 @@ int main(int argc, char **argv) {
         if (i + 1 >= argc) return 2;
         const char *address = argv[i + 1];
         if (strlen(address) != 17 || hwaddr_aton(address, selectedBssid) ||
-            (selectedBssid[0] & 1) || !memcmp(selectedBssid, (const uint8_t[6]){0}, 6)) return 2;
+            (!injectAnyAddr && ((selectedBssid[0] & 1) || !memcmp(selectedBssid, (const uint8_t[6]){0}, 6)))) return 2;
         bssidSelected = true; i += 2;
       } else if (!strcmp(argv[i], "--open")) {
         secCfg.openMode = true; anySecFlag = true; i++;
@@ -13170,7 +13301,7 @@ int main(int argc, char **argv) {
     if (!capturePlanEx(monitor.channel, monitor.width, monitor.secondaryDir, &monitor.center, &monitor.subchannel)) return 2;
   }
   monitorOnly = monitoring || surveying;
-  if (monitorOnly && (phyTuneCfg.hasTxPowerCap || phyTuneCfg.rtsThreshold != PHY_RTS_THRESHOLD_MAX ||
+  if (monitorOnly && (phyTuneCfg.hasTxPowerCap || phyTuneCfg.hasTxPowerOverride || phyTuneCfg.rtsThreshold != PHY_RTS_THRESHOLD_MAX ||
       phyTuneCfg.ctsToSelf || phyTuneCfg.shortRetryLimit != 0x30 || phyTuneCfg.longRetryLimit != 0x30 ||
       phyTuneCfg.shortPreamble || phyTuneCfg.txLdpc || phyTuneCfg.obssIntolerant))
     return 2;
@@ -13394,7 +13525,7 @@ int main(int argc, char **argv) {
       return 2;
     }
   }
-  if ((bssidSelected || anySecFlag) && ((!apTestMode && (directInject || monInject || modesCfg.ibss || meshCfg.active || modesCfg.p2pScan || anqpScanCmd || !calibrate || !ssid)) ||
+  if ((bssidSelected || (anySecFlag && !injectAnyAddr)) && ((!apTestMode && (directInject || monInject || modesCfg.ibss || meshCfg.active || modesCfg.p2pScan || anqpScanCmd || !calibrate || !ssid)) ||
       (apTestMode && (bssidSelected || secCfg.eapMode != EAP_MODE_NONE)))) return 2;
   if ((wpsDppCfg.wpsPbc || wpsDppCfg.wpsPinSet || wpsDppCfg.dppUriSet) &&
       (!authenticate || repeaterCfg.active || !ssid ||
@@ -13410,6 +13541,11 @@ int main(int argc, char **argv) {
     printUsage(stderr, argv[0]);
     return 2;
   }
+  if (phyTuneCfg.hasTxPowerOverride)
+    fprintf(stderr, "tx-power-override: setting all rate power entries to %u dBm (TXAGC index %d), ignoring EFUSE/regional caps\n",
+            phyTuneCfg.txPowerOverrideDbm, phyTuneOverridePowerIndex(phyTuneCfg.txPowerOverrideDbm));
+  if (injectAnyAddr)
+    fputs("inject-any-addr: injection address/BSSID restrictions and target SSID/BSSID filters disabled\n", stderr);
   uint8_t pmk[32] = {0}, apPmk[32] = {0};
   if (authenticate || monitoring || surveying || monInject || injecting || directInject) {
     struct rlimit noCore = {0,0};

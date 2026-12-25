@@ -594,6 +594,110 @@ class CommandArgs(unittest.TestCase):
                 self.assertEqual(r.returncode, 2, (binary, args))
                 self.assertNotIn(b"interface_claimed", r.stdout)
 
+    def test_lab_override_flags(self):
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as directory:
+            raw = Path(directory) / "frame.bin"
+            raw.write_bytes(b"\xd4" + bytes(9))
+            for binary in ("t2u", "t2u-sanitized"):
+                bin_path = str(root / "build" / binary)
+
+                def run(*args):
+                    return subprocess.run([bin_path, *args],
+                        stdin=subprocess.DEVNULL, capture_output=True,
+                        start_new_session=True, timeout=5)
+
+                help_res = run()
+                self.assertIn(b"--force-dfs-tx", help_res.stderr)
+                self.assertIn(b"--tx-power-override", help_res.stderr)
+                self.assertIn(b"--inject-any-addr", help_res.stderr)
+
+                # Invalid --tx-power-override values exit 2 everywhere on the command line.
+                for bad in ("-1", "64", "99", "abc", "", "12.5", "15x", "+5", "0x10"):
+                    for args in (
+                        ("--tx-power-override", bad, "probe"),
+                        ("probe", "--tx-power-override", bad),
+                        ("inject", "unused", "36", str(raw), "--tx-power-override", bad),
+                    ):
+                        r = run(*args)
+                        self.assertEqual(r.returncode, 2, (binary, args, r.stderr))
+                        self.assertNotIn(b"interface_claimed", r.stdout)
+                r = run("probe", "--tx-power-override")
+                self.assertEqual(r.returncode, 2)
+
+                # Combining --tx-power-cap and --tx-power-override is rejected (either order).
+                for args in (
+                    ("--tx-power-cap", "10", "--tx-power-override", "20", "probe"),
+                    ("--tx-power-override", "20", "--tx-power-cap", "10", "probe"),
+                    ("inject", "unused", "36", str(raw), "--tx-power-cap", "10", "--tx-power-override", "20"),
+                ):
+                    r = run(*args)
+                    self.assertEqual(r.returncode, 2, (binary, args))
+                    self.assertIn(b"cannot be combined", r.stderr)
+
+                # Valid 0 and 63 pass CLI validation and reach USB open (exit 1, notice on stderr).
+                for dbm in ("0", "31", "32", "63"):
+                    r = run("--tx-power-override", dbm, "inject", "unused", "36", str(raw), "4", "1")
+                    self.assertEqual(r.returncode, 1, (binary, dbm, r.stderr))
+                    self.assertIn(b"tx-power-override:", r.stderr)
+                    self.assertNotIn(b"interface_claimed", r.stdout)
+                # Passive monitor rejects TX power overrides like --tx-power-cap.
+                r = run("monitor", "unused", "36", "1", "unused", "--tx-power-override", "20")
+                self.assertEqual(r.returncode, 2)
+
+                # Default DFS TX denial on AP/IBSS/mesh/repeater/inject/inject-test commands.
+                for args in (
+                    ("inject", "unused", "52", str(raw)),
+                    ("inject", "unused", "100", str(raw), "4"),
+                    ("inject", "unused", "144", str(raw), "4", "1", "0", "20"),
+                    ("inject-test", "unused", "Any", "52", str(raw), "4", "1"),
+                    ("ap-local", "unused", "LabAP", "52"),
+                    ("ibss", "unused", "LabIBSS", "100"),
+                    ("mesh", "unused", "LabMesh", "100"),
+                    ("p2p-go", "unused", "Lab", "52"),
+                    ("repeater", "unused", "UpNet", "LocalNet", "52", "--open"),
+                ):
+                    r = run(*args)
+                    self.assertEqual(r.returncode, 2, (binary, args, r.stderr))
+                    self.assertNotIn(b"interface_claimed", r.stdout)
+
+                # Non-capture and non-multiple-of-4 channels stay rejected with --force-dfs-tx.
+                for ch in ("14", "66", "68", "96", "145", "0"):
+                    r = run("inject", "unused", ch, str(raw), "4", "1", "--force-dfs-tx")
+                    self.assertEqual(r.returncode, 2, (binary, ch, r.stderr))
+
+                # CCK on 5 GHz DFS is still rate-invalid even with --force-dfs-tx.
+                r = run("inject", "unused", "52", str(raw), "0", "1", "--force-dfs-tx")
+                self.assertEqual(r.returncode, 2)
+
+                # With --force-dfs-tx: DFS TX commands pass channel validation and reach USB
+                # (exit 1 on absent adapter / no-TTY password prompt, never exit 2).
+                for args in (
+                    ["inject", "unused", "52", str(raw), "4", "1"],
+                    ["inject", "unused", "100", str(raw), "4", "1"],
+                    ["inject", "unused", "144", str(raw), "4", "1"],
+                    ["inject-test", "unused", "Any", "52", str(raw), "4", "1"],
+                    ["ap-local", "unused", "LabAP", "52", "--open"],
+                    ["ibss", "unused", "LabIBSS", "100"],
+                    ["mesh", "unused", "LabMesh", "100"],
+                    ["p2p-go", "unused", "Lab", "52"],
+                    ["repeater", "unused", "UpNet", "LocalNet", "52", "--open"],
+                    ["monitor-inject", "unused", "52,100", "none", "--rate", "4", "--seconds", "1"],
+                ):
+                    r = run(*args, "--force-dfs-tx")
+                    self.assertEqual(r.returncode, 1, (binary, args, r.stderr))
+                    self.assertNotIn(b"interface_claimed", r.stdout)
+
+                # --inject-any-addr allows broadcast/zero --bssid on inject-test and keeps CLI gating off.
+                r = run("inject-test", "unused", "Any", "36", str(raw), "4", "1",
+                        "--bssid", "ff:ff:ff:ff:ff:ff")
+                self.assertEqual(r.returncode, 2)
+                r = run("inject-test", "unused", "Any", "36", str(raw), "4", "1",
+                        "--bssid", "ff:ff:ff:ff:ff:ff", "--inject-any-addr")
+                self.assertEqual(r.returncode, 1, (binary, r.stderr))
+                self.assertIn(b"inject-any-addr:", r.stderr)
+                self.assertNotIn(b"interface_claimed", r.stdout)
+
     def test_firmware_tunnel_arguments(self):
         root = Path(__file__).resolve().parents[1]
         for binary, command in (

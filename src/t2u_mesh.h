@@ -1725,7 +1725,8 @@ static int meshRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
     return LIBUSB_ERROR_INVALID_PARAM;
   unsigned l1 = 0;
   TRY(setRadioChannel(usb, efuse, channel, 20, &l1));
-  TRY(calibrateRadio(usb, channel, 20));
+  TRY(calibrateChannelRadio(usb, channel, 20));
+  forceDfsTxNotice(channel);
   TRY(programChannelTxPower(usb, efuse, channel, 20, 0));
 
   uint8_t bcnBuf[552];
