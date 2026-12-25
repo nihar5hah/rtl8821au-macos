@@ -25,6 +25,8 @@ SCRIPT_EXPECTATIONS = {
     "pmf": "t2u-pmf-probe.py",
     "frag": "t2u-frag-audit.py",
     "fuzz": "t2u-fuzzer.py",
+    "lure": "t2u-lure.py",
+    "passpoint": "t2u-passpoint.py",
     "netsim": "t2u-netsim.py",
     "audit": "t2u-conformance-audit.py",
     "pcap": "t2u-pcap-analyze.py",
@@ -35,7 +37,7 @@ BINARY_COMMANDS = ("inject", "monitor", "ap-local", "deauth", "teardown", "nav",
 BINARY_ALIASES = {"teardown": "deauth", "nav": "nav-test"}
 ALL_COMMANDS = ("inject", "monitor", "deauth", "teardown", "nav", "beacon-gen", "auth-stress",
                 "btm-steer", "eapol-logoff", "karma", "lookalike-ap", "ap-local", "eapol", "wps",
-                "krack", "sae", "pmf", "frag", "fuzz", "netsim", "audit", "pcap", "wardrive")
+                "krack", "sae", "pmf", "frag", "fuzz", "lure", "passpoint", "netsim", "audit", "pcap", "wardrive")
 
 
 def run_lab(args, stdin_data=None, timeout=20):
