@@ -12812,8 +12812,8 @@ int main(int argc, char **argv) {
         char *end; unsigned long ch = strtoul(argv[i + 1], &end, 10);
         if (*end || !apChannel((unsigned)ch)) return 2;
         cloneChannelOverride = (unsigned)ch; cloneChannelOverrideSet = true; i += 2;
-      } else if (!endFlags && !strcmp(argv[i], "--ssid")) {
-        if (strcmp(argv[1], "karma") != 0 || i + 1 >= argc || karmaCfg.hasSsidOverride ||
+      } else if (!endFlags && !strcmp(argv[i], "--ssid") && !strcmp(argv[1], "karma")) {
+        if (i + 1 >= argc || karmaCfg.hasSsidOverride ||
             !argv[i + 1][0] || strlen(argv[i + 1]) > 32) return 2;
         karmaCfg.hasSsidOverride = true;
         karmaCfg.ssidOverrideLen = (uint8_t)strlen(argv[i + 1]);
@@ -12823,26 +12823,24 @@ int main(int argc, char **argv) {
         if (i + 1 >= argc || karmaCfg.bssidSet ||
             !responderParseBssidArg(argv[i + 1], karmaCfg.bssid)) return 2;
         karmaCfg.bssidSet = true; i += 2;
-      } else if (!endFlags && !strcmp(argv[i], "--privacy")) {
-        if (strcmp(argv[1], "karma") != 0) return 2;
+      } else if (!endFlags && !strcmp(argv[i], "--privacy") && !strcmp(argv[1], "karma")) {
         karmaCfg.privacy = true; i++;
-      } else if (!endFlags && !strcmp(argv[i], "--beacon")) {
-        if (strcmp(argv[1], "karma") != 0) return 2;
+      } else if (!endFlags && !strcmp(argv[i], "--beacon") && !strcmp(argv[1], "karma")) {
         karmaCfg.beacon = true; i++;
-      } else if (!endFlags && !strcmp(argv[i], "--beacon-interval")) {
-        if (strcmp(argv[1], "karma") != 0 || i + 1 >= argc ||
+      } else if (!endFlags && !strcmp(argv[i], "--beacon-interval") && !strcmp(argv[1], "karma")) {
+        if (i + 1 >= argc ||
             argv[i + 1][0] < '0' || argv[i + 1][0] > '9') return 2;
         char *end; unsigned long ms = strtoul(argv[i + 1], &end, 10);
         if (*end || ms < 10 || ms > 60000) return 2;
         karmaCfg.beacon = true; karmaCfg.beaconIntervalMs = (unsigned)ms; i += 2;
-      } else if (!endFlags && !strcmp(argv[i], "--max-ssids")) {
-        if (strcmp(argv[1], "karma") != 0 || i + 1 >= argc ||
+      } else if (!endFlags && !strcmp(argv[i], "--max-ssids") && !strcmp(argv[1], "karma")) {
+        if (i + 1 >= argc ||
             argv[i + 1][0] < '0' || argv[i + 1][0] > '9') return 2;
         char *end; unsigned long n = strtoul(argv[i + 1], &end, 10);
         if (*end || n < 1 || n > KARMA_MAX_SSIDS) return 2;
         karmaCfg.maxSsids = (unsigned)n; i += 2;
-      } else if (!endFlags && !strcmp(argv[i], "--rate-limit")) {
-        if (strcmp(argv[1], "karma") != 0 || i + 1 >= argc ||
+      } else if (!endFlags && !strcmp(argv[i], "--rate-limit") && !strcmp(argv[1], "karma")) {
+        if (i + 1 >= argc ||
             argv[i + 1][0] < '0' || argv[i + 1][0] > '9') return 2;
         char *end; unsigned long ms = strtoul(argv[i + 1], &end, 10);
         if (*end || ms > 3600000ul) return 2;
