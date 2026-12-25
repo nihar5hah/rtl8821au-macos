@@ -30,6 +30,13 @@ PMKID and EAPOL lines are skipped with a warning when the ESSID is unknown
 `verify` derives PMK/PTK and checks M2/M3/M4 MICs without printing key
 material. KDV 2 (HMAC-SHA1-128, CCMP) and KDV 1 (HMAC-MD5, TKIP) are
 supported; KDV 3 (AES-128-CMAC) needs AES and is reported unsupported.
+
+`extract --pcap-out FILE` also writes a classic PCAP (mode 0600, O_NOFOLLOW,
+never '-') holding only the original EAPOL-bearing capture records in capture
+order with their frame bytes (radiotap/802.11 header included) intact. PCAP
+input keeps its global header, linktype and exact timestamps; NDJSON input
+yields a little-endian microsecond PCAP with DLT 127 (radiotap) or 105 (raw
+MPDU) chosen from the EAPOL frames, and mixed-linktype NDJSON is rejected.
 """
 
 import argparse
@@ -120,7 +127,7 @@ def is_unicast(mac):
     return bool(mac) and len(mac) == 6 and not (mac[0] & 1)
 
 
-def open_regular_output(path, mode=0o600):
+def open_regular_output(path, mode=0o600, binary=False):
     if not path or path == "-":
         raise EapolError("invalid output file path")
     flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -142,6 +149,8 @@ def open_regular_output(path, mode=0o600):
         os.ftruncate(fd, 0)
         cur = fcntl.fcntl(fd, fcntl.F_GETFL)
         fcntl.fcntl(fd, fcntl.F_SETFL, cur & ~os.O_NONBLOCK)
+        if binary:
+            return os.fdopen(fd, "wb")
         return os.fdopen(fd, "w", encoding="utf-8")
     except Exception:
         try:
@@ -366,6 +375,10 @@ class EapolAnalyzer:
         self.group_frames = []
         self.all_messages = []
         self._frame_no = 0
+        self.eapol_records = []   # original capture records carrying an EAPOL LLC frame
+        self.capture_format = None  # {"kind": "pcap", ...} or {"kind": "ndjson"}
+        self._current_capture = None
+        self._current_is_eapol = False
 
     # -- ESSID bookkeeping -------------------------------------------------
     def _record_bssid_ssid(self, bssid, ssid):
@@ -388,30 +401,43 @@ class EapolAnalyzer:
         return None
 
     # -- frame entry points ------------------------------------------------
-    def feed_capture_frame(self, ts, body, linktype):
+    def _finish_capture_record(self):
+        cap = self._current_capture
+        if self._current_is_eapol and cap is not None:
+            self.eapol_records.append(cap)
+        self._current_capture = None
+        self._current_is_eapol = False
+
+    def feed_capture_frame(self, ts, body, linktype, raw_ts=None):
         self.stats["records"] += 1
         self._frame_no += 1
-        freq = None
-        if linktype == DLT_IEEE802_11_RADIO:
-            rt_len, fields = parse_radiotap(body)
-            if rt_len is None:
-                key = {"truncated": "truncated_radiotap", "namespace": "namespace_skipped"}.get(
-                    fields, "unsupported_radiotap")
-                self.stats[key] += 1
-                return
-            flags = fields["flags"] or 0
-            freq = fields["freq"]
-            frame = body[rt_len:]
-            if flags & FLAG_F_BADFCS:
-                self.stats["bad_fcs"] += 1
-                return
-            if flags & FLAG_F_FCS:
-                if len(frame) < 4:
+        self._current_capture = {"ts": ts, "body": body, "linktype": linktype,
+                                 "raw_ts": raw_ts, "frame_no": self._frame_no}
+        self._current_is_eapol = False
+        try:
+            freq = None
+            if linktype == DLT_IEEE802_11_RADIO:
+                rt_len, fields = parse_radiotap(body)
+                if rt_len is None:
+                    key = {"truncated": "truncated_radiotap", "namespace": "namespace_skipped"}.get(
+                        fields, "unsupported_radiotap")
+                    self.stats[key] += 1
                     return
-                frame = frame[:-4]
-        else:
-            frame = body
-        self._feed_mpdu(ts, frame, freq)
+                flags = fields["flags"] or 0
+                freq = fields["freq"]
+                frame = body[rt_len:]
+                if flags & FLAG_F_BADFCS:
+                    self.stats["bad_fcs"] += 1
+                    return
+                if flags & FLAG_F_FCS:
+                    if len(frame) < 4:
+                        return
+                    frame = frame[:-4]
+            else:
+                frame = body
+            self._feed_mpdu(ts, frame, freq)
+        finally:
+            self._finish_capture_record()
 
     def feed_raw(self, ts, data, allow_raw_fallback=False):
         """Feed a frame that may or may not carry a radiotap header."""
@@ -419,18 +445,30 @@ class EapolAnalyzer:
         self.stats["records"] += 1
         rt_len, fields = parse_radiotap(data)
         if rt_len is not None:
-            flags = fields["flags"] or 0
-            if flags & FLAG_F_BADFCS:
-                self.stats["bad_fcs"] += 1
-                return
-            frame = data[rt_len:]
-            if flags & FLAG_F_FCS:
-                if len(frame) < 4:
-                    return
-                frame = frame[:-4]
-            self._feed_mpdu(ts, frame, fields["freq"])
+            self._current_capture = {"ts": ts, "body": data, "linktype": DLT_IEEE802_11_RADIO,
+                                     "raw_ts": None, "frame_no": self._frame_no}
         elif allow_raw_fallback and len(data) >= 24:
-            self._feed_mpdu(ts, data, None)
+            self._current_capture = {"ts": ts, "body": data, "linktype": DLT_IEEE802_11,
+                                     "raw_ts": None, "frame_no": self._frame_no}
+        else:
+            self._current_capture = None
+        self._current_is_eapol = False
+        try:
+            if rt_len is not None:
+                flags = fields["flags"] or 0
+                if flags & FLAG_F_BADFCS:
+                    self.stats["bad_fcs"] += 1
+                    return
+                frame = data[rt_len:]
+                if flags & FLAG_F_FCS:
+                    if len(frame) < 4:
+                        return
+                    frame = frame[:-4]
+                self._feed_mpdu(ts, frame, fields["freq"])
+            elif allow_raw_fallback and len(data) >= 24:
+                self._feed_mpdu(ts, data, None)
+        finally:
+            self._finish_capture_record()
 
     def feed_ndjson_line(self, raw_line):
         line = raw_line.strip()
@@ -520,6 +558,7 @@ class EapolAnalyzer:
         if frame[hdr_len:hdr_len + len(EAPOL_LLC)] != EAPOL_LLC:
             return
         eapol_off = hdr_len + len(EAPOL_LLC)
+        self._current_is_eapol = True
         self._feed_eapol(ts, frame, eapol_off, bssid, sta, direction, freq)
 
     def _feed_eapol(self, ts, frame, off, bssid, sta, direction, freq):
@@ -642,8 +681,12 @@ class EapolAnalyzer:
         return {"stats": stats, "sessions": sessions, "logoff": logoff_events}
 
 
-def iter_pcap_records(stream):
-    """Yield (ts, body, linktype) from a classic PCAP stream."""
+def _pcap_stream(stream):
+    """Return (generator, stats, meta) for a classic PCAP stream.
+
+    The generator yields (ts, body, linktype, (ts_sec, ts_frac)); meta keeps the
+    raw global header and format details for the filtered-PCAP export.
+    """
     gh = stream.read(24)
     if len(gh) < 24:
         raise EapolError("truncated or empty pcap global header (need 24 bytes)")
@@ -657,7 +700,15 @@ def iter_pcap_records(stream):
             f"unsupported pcap linktype {network} (expected 127 radiotap or 105 raw 802.11)")
     stats = {"truncated_records": 0, "linktype": network, "endian": endian,
              "timestamps": "ns" if is_ns else "us"}
-    return _pcap_gen(stream, endian, is_ns, network, stats), stats
+    meta = {"kind": "pcap", "global_header": gh, "endian": endian, "nano": is_ns,
+            "linktype": network}
+    return _pcap_gen(stream, endian, is_ns, network, stats), stats, meta
+
+
+def iter_pcap_records(stream):
+    """Yield (ts, body, linktype) from a classic PCAP stream."""
+    gen, stats, _meta = _pcap_stream(stream)
+    return ((ts, body, linktype) for ts, body, linktype, _raw_ts in gen), stats
 
 
 def _pcap_gen(stream, endian, is_ns, network, stats):
@@ -678,7 +729,7 @@ def _pcap_gen(stream, endian, is_ns, network, stats):
         if len(body) < incl_len:
             stats["truncated_records"] += 1
             return
-        yield round(ts_sec + ts_frac * scale, digits), body, network
+        yield round(ts_sec + ts_frac * scale, digits), body, network, (ts_sec, ts_frac)
 
 
 def _looks_like_ndjson(stream):
@@ -698,16 +749,18 @@ def analyze_stream(stream, essid_override=None, pcap_name="-"):
     """Parse a PCAP or NDJSON stream. Returns (analyzer, stats)."""
     az = EapolAnalyzer(essid_override)
     if _looks_like_ndjson(stream):
+        az.capture_format = {"kind": "ndjson"}
         for raw_line in stream:
             az.feed_ndjson_line(raw_line)
         az.stats["linktype"] = "ndjson"
         return az, az.stats
-    gen, stats = iter_pcap_records(stream)
+    gen, stats, meta = _pcap_stream(stream)
+    az.capture_format = meta
     az.stats["linktype"] = stats["linktype"]
     az.stats["endian"] = stats["endian"]
     az.stats["timestamps"] = stats["timestamps"]
-    for ts, body, linktype in gen:
-        az.feed_capture_frame(ts, body, linktype)
+    for ts, body, linktype, raw_ts in gen:
+        az.feed_capture_frame(ts, body, linktype, raw_ts=raw_ts)
     az.stats["truncated_records"] = stats["truncated_records"]
     return az, az.stats
 
@@ -715,6 +768,64 @@ def analyze_stream(stream, essid_override=None, pcap_name="-"):
 def analyze_bytes(data, essid_override=None, pcap_name="-"):
     import io
     return analyze_stream(io.BytesIO(data), essid_override, pcap_name)
+
+
+# -- filtered PCAP export ----------------------------------------------------
+
+def _ts_to_sec_frac(ts, scale):
+    try:
+        ts = float(ts)
+    except (TypeError, ValueError):
+        ts = 0.0
+    if ts != ts or ts in (float("inf"), float("-inf")) or ts < 0:
+        ts = 0.0
+    sec = int(ts)
+    frac = int(round((ts - sec) * scale))
+    if frac >= scale:
+        sec += 1
+        frac = 0
+    return sec, frac
+
+
+def filtered_pcap_bytes(az):
+    """Build a classic PCAP with only the original EAPOL-bearing capture records.
+
+    PCAP input keeps its original global header (magic, endianness, timestamp
+    resolution, snaplen, linktype) and exact record timestamps; frame bytes are
+    copied verbatim (radiotap/802.11 header included) in capture order. NDJSON
+    input emits a little-endian microsecond PCAP whose linktype is 127 when the
+    EAPOL frames carry radiotap and 105 when they are raw 802.11 MPDUs; mixed
+    NDJSON input is rejected. With no EAPOL frames the output is a header-only
+    PCAP (linktype from the input PCAP, or 127 for NDJSON).
+    """
+    recs = az.eapol_records
+    meta = az.capture_format or {}
+    if meta.get("kind") == "pcap":
+        header = meta["global_header"]
+        endian = meta["endian"]
+        scale = 1_000_000_000 if meta["nano"] else 1_000_000
+        out = bytearray(header)
+        for rec in recs:
+            raw_ts = rec.get("raw_ts")
+            if raw_ts is not None:
+                sec, frac = raw_ts
+            else:
+                sec, frac = _ts_to_sec_frac(rec.get("ts"), scale)
+            body = rec["body"]
+            out += struct.pack(endian + "IIII", sec, frac, len(body), len(body)) + body
+        return bytes(out), meta["linktype"]
+    links = sorted({rec["linktype"] for rec in recs})
+    if len(links) > 1:
+        raise EapolError("cannot export NDJSON input to one PCAP: EAPOL frames mix linktypes " +
+                         ", ".join(str(x) for x in links) +
+                         " (radiotap 127 and raw 802.11 105); split the input first")
+    linktype = links[0] if links else DLT_IEEE802_11_RADIO
+    out = bytearray(struct.pack("<IHHIIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, linktype))
+    for rec in recs:
+        sec, frac = _ts_to_sec_frac(rec.get("ts"), 1_000_000)
+        body = rec["body"]
+        out += struct.pack("<IIII", sec, frac, len(body), len(body)) + body
+    return bytes(out), linktype
 
 
 # -- hashcat 22000 export ----------------------------------------------------
@@ -1108,6 +1219,22 @@ def cmd_extract(args):
     report["hash_summary"] = hsum
     report["warnings"] = warnings
 
+    pcap_out_info = None
+    if args.pcap_out is not None:
+        if args.pcap_out in ("", "-"):
+            print("error: --pcap-out requires a regular file path (never '-')", file=sys.stderr)
+            return 2
+        pcap_bytes, linktype = filtered_pcap_bytes(az)
+        try:
+            with open_regular_output(args.pcap_out, 0o600, binary=True) as out:
+                out.write(pcap_bytes)
+        except EapolError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        pcap_out_info = {"path": args.pcap_out, "frames": len(az.eapol_records),
+                         "linktype": linktype}
+    report["pcap_out"] = pcap_out_info
+
     if fmt == "json":
         payload = json.dumps(report, indent=2) + "\n"
     else:
@@ -1127,11 +1254,14 @@ def cmd_extract(args):
         for w in warnings:
             print(f"warning: {w}", file=sys.stderr)
         s = report["stats"]
+        extra = ""
+        if pcap_out_info is not None:
+            extra = f" pcap_out={pcap_out_info['frames']}"
         print(f"summary: records={s['records']} sessions={len(report['sessions'])} "
               f"M1={s['msg_counts']['M1']} M2={s['msg_counts']['M2']} "
               f"M3={s['msg_counts']['M3']} M4={s['msg_counts']['M4']} "
               f"pmkid_lines={hsum['pmkid_lines']} eapol_lines={hsum['eapol_lines']} "
-              f"logoff={s['eapol_logoff']} skipped_no_essid={hsum['skipped_no_essid']}",
+              f"logoff={s['eapol_logoff']} skipped_no_essid={hsum['skipped_no_essid']}{extra}",
               file=sys.stderr)
     return 0
 
@@ -1165,6 +1295,9 @@ def build_parser():
     e = sub.add_parser("extract", help="extract hashcat 22000 lines or a JSON report")
     e.add_argument("pcap", help="PCAP (DLT 127/105), NDJSON, or - for stdin")
     e.add_argument("--out", metavar="FILE", help="write output to FILE (mode 0600, O_NOFOLLOW)")
+    e.add_argument("--pcap-out", metavar="FILE",
+                   help="also write a filtered classic PCAP with only the original EAPOL-bearing "
+                        "frames in capture order (same DLT as input; mode 0600, O_NOFOLLOW; never '-')")
     e.add_argument("--format", choices=("hashcat", "json"), default="hashcat")
     e.add_argument("--essid", help="override ESSID for every session (UTF-8)")
     e.add_argument("--json", action="store_true", help="alias for --format json")

@@ -110,6 +110,7 @@ class HelpTests(unittest.TestCase):
             self.assertIn("--dry-run", r.stdout)
             self.assertIn("--binary", r.stdout)
             self.assertIn("--scripts-dir", r.stdout)
+            self.assertIn("--log", r.stdout)
 
     def test_help_command(self):
         r = run_lab(["help", "deauth"])
@@ -305,6 +306,187 @@ class ConsoleTests(unittest.TestCase):
         obj = json.loads(r.stdout)
         self.assertEqual(obj["argv"], ["./build/t2u", "inject", "A", "B"])
         self.assertIn("+ ./build/t2u inject A B", r.stderr)
+
+
+class SessionLogTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.dir = Path(self.td.name)
+        self.bin = write_exec(
+            self.dir / "fake-t2u",
+            '#!/bin/sh\nprintf "ran $*\\n"\nexit 3\n')
+        self.scripts = self.dir / "scripts"
+        self.scripts.mkdir()
+        write_exec(self.scripts / "t2u-eapol-tool.py",
+                   '#!/usr/bin/env python3\nimport sys\nprint("eapol-script", sys.argv[1:])\n')
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def _lines(self, path):
+        return [json.loads(line) for line in Path(path).read_text().splitlines()]
+
+    def test_direct_run_logs_dry_run_and_real_commands(self):
+        log = self.dir / "session.jsonl"
+        r = run_lab(["--dry-run", "--log", str(log), "--binary", "/x/t2u", "inject", "A", "B"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(stat.S_IMODE(os.stat(log).st_mode), 0o600)
+        lines = self._lines(log)
+        self.assertEqual(len(lines), 1)
+        rec = lines[0]
+        self.assertEqual(set(rec), {"ts", "argv", "dry_run", "exit_code", "duration_ms"})
+        self.assertEqual(rec["argv"], ["/x/t2u", "inject", "A", "B"])
+        self.assertIs(rec["dry_run"], True)
+        self.assertEqual(rec["exit_code"], 0)
+        self.assertGreaterEqual(rec["duration_ms"], 0.0)
+        self.assertIsInstance(rec["ts"], float)
+        # A second (real) command appends and records the child exit code.
+        r = run_lab(["--log", str(log), "--binary", str(self.bin), "monitor", "IFACE", "6", "1", "out.pcap"])
+        self.assertEqual(r.returncode, 3)
+        self.assertEqual(r.stdout.strip(), "ran monitor IFACE 6 1 out.pcap")
+        lines = self._lines(log)
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[1]["argv"], [str(self.bin), "monitor", "IFACE", "6", "1", "out.pcap"])
+        self.assertIs(lines[1]["dry_run"], False)
+        self.assertEqual(lines[1]["exit_code"], 3)
+        # --log=PATH equals form and a script subcommand.
+        r = run_lab(["--log=" + str(log), "--scripts-dir", str(self.scripts), "eapol", "x", "--flag"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = self._lines(log)
+        self.assertEqual(len(lines), 3)
+        self.assertEqual(lines[2]["argv"], [sys.executable, str(self.scripts / "t2u-eapol-tool.py"), "x", "--flag"])
+        self.assertEqual(lines[2]["exit_code"], 0)
+        self.assertIs(lines[2]["dry_run"], False)
+        # --json output stays machine readable and the command is still logged.
+        r = run_lab(["--json", "--dry-run", "--log", str(log), "--binary", "/x/t2u", "deauth", "A"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        obj = json.loads(r.stdout)
+        self.assertEqual(obj, {"argv": ["/x/t2u", "deauth", "A"], "dry_run": True})
+        self.assertEqual(len(self._lines(log)), 4)
+        self.assertIs(self._lines(log)[3]["dry_run"], True)
+
+    def test_missing_tool_and_binary_logged_with_exit_code_2(self):
+        log = self.dir / "errors.jsonl"
+        empty = self.dir / "empty"
+        empty.mkdir()
+        r = run_lab(["--log", str(log), "--scripts-dir", str(empty), "eapol", "x"])
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("tool script not found", r.stderr)
+        r = run_lab(["--log", str(log), "--binary", str(self.dir / "missing-bin"), "inject", "A"])
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("binary not found or not executable", r.stderr)
+        lines = self._lines(log)
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[0]["exit_code"], 2)
+        self.assertIs(lines[0]["dry_run"], False)
+        self.assertEqual(lines[0]["argv"][1], str(empty / "t2u-eapol-tool.py"))
+        self.assertEqual(lines[1]["exit_code"], 2)
+        self.assertEqual(lines[1]["argv"], [str(self.dir / "missing-bin"), "inject", "A"])
+
+    def test_log_symlink_refusal_mode_tightening_and_dash(self):
+        victim = self.dir / "victim.jsonl"
+        victim.write_text("keep\n")
+        link = self.dir / "link.jsonl"
+        link.symlink_to(victim)
+        r = run_lab(["--log", str(link), "--binary", str(self.bin), "monitor", "a"])
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("symlink", r.stderr)
+        self.assertEqual(victim.read_text(), "keep\n")
+        self.assertEqual(r.stdout, "")  # nothing ran
+        # Existing 0644 log is tightened to 0600 and appended, not truncated.
+        log = self.dir / "append.jsonl"
+        log.write_text(json.dumps({"ts": 1.0, "argv": ["old"], "dry_run": True,
+                                   "exit_code": 0, "duration_ms": 0.0}) + "\n")
+        os.chmod(log, 0o644)
+        r = run_lab(["--dry-run", "--log", str(log), "monitor", "a"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(stat.S_IMODE(os.stat(log).st_mode), 0o600)
+        lines = self._lines(log)
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[0]["argv"], ["old"])
+        self.assertEqual(lines[1]["argv"], ["./build/t2u", "monitor", "a"])
+        # '-' and empty paths are refused before anything runs.
+        for bad in ("-", ""):
+            r = run_lab([f"--log={bad}", "--binary", str(self.bin), "monitor", "a"])
+            self.assertEqual(r.returncode, 2, (bad, r.stderr))
+            self.assertEqual(r.stdout, "")
+        # Unknown subcommand with --log does not create the log file.
+        unused = self.dir / "unused.jsonl"
+        r = run_lab(["--log", str(unused), "nope"])
+        self.assertEqual(r.returncode, 2)
+        self.assertFalse(unused.exists())
+
+    def test_console_log_path_on_off_and_global(self):
+        log = self.dir / "console.jsonl"
+        script = "\n".join([
+            "log",
+            f"log {log}",
+            "log",
+            "run monitor a b",
+            "log off",
+            "run monitor c d",
+            "log",
+            "quit",
+        ]) + "\n"
+        r = run_lab(["--dry-run", "--binary", str(self.bin), "console"], stdin_data=script)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("log = (off)", r.stdout)
+        self.assertIn(f"logging to {log}", r.stdout)
+        self.assertIn("logging off", r.stdout)
+        self.assertEqual(stat.S_IMODE(os.stat(log).st_mode), 0o600)
+        lines = self._lines(log)
+        self.assertEqual(len(lines), 1)  # only the run between `log PATH` and `log off`
+        self.assertEqual(lines[0]["argv"], [str(self.bin), "monitor", "a", "b"])
+        self.assertIs(lines[0]["dry_run"], True)
+        self.assertEqual(lines[0]["exit_code"], 0)
+        # Global --log starts logging immediately in the console; `log off` stops it.
+        log2 = self.dir / "console2.jsonl"
+        script = ("run monitor a b\nrun eapol x\nlog off\nrun monitor c d\nquit\n")
+        r = run_lab(["--log", str(log2), "--binary", str(self.bin),
+                     "--scripts-dir", str(self.scripts), "console"], stdin_data=script)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = self._lines(log2)
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[0]["argv"], [str(self.bin), "monitor", "a", "b"])
+        self.assertEqual(lines[0]["exit_code"], 3)
+        self.assertIs(lines[0]["dry_run"], False)
+        self.assertEqual(lines[1]["argv"][1], str(self.scripts / "t2u-eapol-tool.py"))
+        self.assertEqual(lines[1]["exit_code"], 0)
+        self.assertIn("ran monitor c d", r.stdout)  # ran after log off, just not logged
+
+    def test_console_log_error_keeps_previous_state_and_logs_exit_2(self):
+        victim = self.dir / "victim.jsonl"
+        victim.write_text("keep\n")
+        link = self.dir / "link.jsonl"
+        link.symlink_to(victim)
+        log = self.dir / "ok.jsonl"
+        script = (f"log {link}\nrun monitor a\nlog {log}\nrun inject b\n"
+                  "run nope\nlog off\nquit\n")
+        r = run_lab(["--binary", str(self.bin), "--scripts-dir", str(self.scripts), "console"],
+                    stdin_data=script)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("symlink", r.stdout)
+        self.assertEqual(victim.read_text(), "keep\n")
+        lines = self._lines(log)
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0]["argv"], [str(self.bin), "inject", "b"])
+        # Missing tool inside a logged console run is recorded with exit code 2.
+        empty = self.dir / "empty"
+        empty.mkdir()
+        log3 = self.dir / "missing.jsonl"
+        script = "run eapol x\nquit\n"
+        r = run_lab(["--log", str(log3), "--binary", str(self.bin),
+                     "--scripts-dir", str(empty), "console"], stdin_data=script)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("[exit 2]", r.stderr)
+        lines = self._lines(log3)
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0]["exit_code"], 2)
+        self.assertIs(lines[0]["dry_run"], False)
+        # Bad global --log for the console exits 2 before reading stdin.
+        r = run_lab(["--log", str(link), "console"], stdin_data="help\n")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("symlink", r.stderr)
 
 
 # ---------------------------------------------------------------------------

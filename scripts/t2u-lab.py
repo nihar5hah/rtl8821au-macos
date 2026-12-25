@@ -9,15 +9,21 @@ Global options (before the subcommand):
   --binary PATH         t2u binary for binary subcommands (default ./build/t2u)
   --scripts-dir PATH    directory holding t2u-*.py tools (default: this script's dir)
   --json                emit one JSON summary object on stdout (child output on stderr)
+  --log PATH            append one JSONL record per command (0600, O_NOFOLLOW):
+                        {ts, argv, dry_run, exit_code, duration_ms}; errors are logged
+                        with exit_code 2. Console: `log PATH` starts, `log off` stops.
 
 Everything after the subcommand is passed verbatim to the underlying tool.
 """
 
+import errno
 import json
 import os
 import shlex
+import stat
 import subprocess
 import sys
+import time
 
 DEFAULT_BINARY = "./build/t2u"
 
@@ -60,9 +66,72 @@ def default_scripts_dir():
     return os.path.dirname(os.path.abspath(__file__))
 
 
+def _open_log_file(path):
+    """Open a JSONL session log (append, 0600, O_NOFOLLOW, regular files only)."""
+    if not path or path == "-":
+        raise LabError("log path must be a regular file (never '-')")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise LabError(f"refusing symlink log path: {path}")
+        if exc.errno in (errno.EISDIR, errno.ENXIO, errno.ENOTDIR):
+            raise LabError(f"refusing non-regular log path: {path}")
+        raise LabError(f"cannot open log {path}: {exc.strerror or exc}")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise LabError(f"refusing non-regular log path: {path}")
+        os.fchmod(fd, 0o600)
+        return os.fdopen(fd, "a", encoding="utf-8")
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+class SessionLog:
+    """Append-only JSONL log: {ts, argv, dry_run, exit_code, duration_ms} per command."""
+
+    def __init__(self):
+        self.path = None
+        self.fp = None
+
+    def open(self, path):
+        fp = _open_log_file(path)
+        self.close()
+        self.fp = fp
+        self.path = path
+
+    def close(self):
+        if self.fp is not None:
+            try:
+                self.fp.close()
+            except OSError:
+                pass
+            self.fp = None
+            self.path = None
+
+    def record(self, argv, dry_run, exit_code, duration_ms):
+        if self.fp is None:
+            return
+        rec = {"ts": round(time.time(), 6), "argv": list(argv), "dry_run": bool(dry_run),
+               "exit_code": exit_code, "duration_ms": round(duration_ms, 3)}
+        try:
+            self.fp.write(json.dumps(rec) + "\n")
+            self.fp.flush()
+        except OSError as exc:
+            print(f"t2u-lab: cannot write log: {exc}", file=sys.stderr)
+
+
 def split_globals(argv):
     opts = {"dry_run": False, "json": False, "binary": DEFAULT_BINARY,
-            "scripts_dir": None, "help": False}
+            "scripts_dir": None, "log": None, "help": False}
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -72,16 +141,20 @@ def split_globals(argv):
         elif a == "--json":
             opts["json"] = True
             i += 1
-        elif a in ("--binary", "--scripts-dir"):
+        elif a in ("--binary", "--scripts-dir", "--log"):
             if i + 1 >= len(argv):
                 raise LabError(f"{a} requires a value")
-            opts["binary" if a == "--binary" else "scripts_dir"] = argv[i + 1]
+            key = {"--binary": "binary", "--scripts-dir": "scripts_dir", "--log": "log"}[a]
+            opts[key] = argv[i + 1]
             i += 2
         elif a.startswith("--binary="):
             opts["binary"] = a.split("=", 1)[1]
             i += 1
         elif a.startswith("--scripts-dir="):
             opts["scripts_dir"] = a.split("=", 1)[1]
+            i += 1
+        elif a.startswith("--log="):
+            opts["log"] = a.split("=", 1)[1]
             i += 1
         elif a in ("-h", "--help"):
             opts["help"] = True
@@ -113,7 +186,7 @@ def tool_location(entry, binary, scripts_dir):
 
 def print_usage(stream):
     stream.write("usage: t2u-lab.py [--dry-run] [--binary PATH] [--scripts-dir PATH] [--json] "
-                 "<command> [args...]\n")
+                 "[--log PATH] <command> [args...]\n")
     stream.write("       t2u-lab.py help [command]\n")
     stream.write("       t2u-lab.py [global options] console\n\n")
     stream.write("commands:\n")
@@ -124,6 +197,7 @@ def print_usage(stream):
     stream.write(f"  --binary PATH      t2u binary for binary commands (default {DEFAULT_BINARY})\n")
     stream.write("  --scripts-dir PATH directory holding t2u-*.py tools (default: this script's dir)\n")
     stream.write("  --json             print one JSON summary object on stdout (child output goes to stderr)\n")
+    stream.write("  --log PATH         append one JSONL record per command (0600, O_NOFOLLOW; never '-')\n")
     stream.write("\nArguments after the command are passed verbatim to the underlying tool.\n")
 
 
@@ -151,7 +225,16 @@ def print_command_help(name, stream, binary=DEFAULT_BINARY, scripts_dir=None):
 
 
 def run_argv(argv, opts, entry, env_extra=None, echo_stream=None):
-    """Run (or dry-run) one prepared argv. Returns the exit code."""
+    """Run (or dry-run) one prepared argv, record it in the session log, return the exit code."""
+    t0 = time.monotonic()
+    rc = _run_argv_inner(argv, opts, entry, env_extra=env_extra, echo_stream=echo_stream)
+    logger = opts.get("logger")
+    if logger is not None:
+        logger.record(argv, opts["dry_run"], rc, (time.monotonic() - t0) * 1000.0)
+    return rc
+
+
+def _run_argv_inner(argv, opts, entry, env_extra=None, echo_stream=None):
     if echo_stream is not None:
         print("+ " + shlex.join(argv), file=echo_stream, flush=True)
     if opts["dry_run"]:
@@ -213,10 +296,12 @@ def run_command(opts, entry, args, echo_stream=None, env_extra=None):
 
 def repl(opts):
     state = {"binary": opts["binary"], "channel": None, "interface": None}
+    logger = opts.get("logger")
     interactive = sys.stdin.isatty()
     echo_stream = sys.stderr if opts["json"] else sys.stdout
     if interactive:
-        print("t2u-lab console; commands: help, set binary|channel|interface, run <cmd ...>, quit")
+        print("t2u-lab console; commands: help, set binary|channel|interface, run <cmd ...>, "
+              "log PATH|off, quit")
     while True:
         try:
             if interactive:
@@ -251,11 +336,31 @@ def repl(opts):
                     print(f"error: unknown subcommand '{rest[0]}' (try `help`)", file=sys.stderr)
             else:
                 print_usage(sys.stdout)
+        elif cmd == "log":
+            if not rest:
+                print(f"log = {logger.path if logger is not None and logger.path else '(off)'}")
+            elif rest[0] == "off" and len(rest) == 1:
+                if logger is not None:
+                    logger.close()
+                print("logging off")
+            elif len(rest) == 1:
+                if logger is None:
+                    logger = SessionLog()
+                    opts["logger"] = logger
+                try:
+                    logger.open(rest[0])
+                except LabError as exc:
+                    print(f"error: {exc}")
+                else:
+                    print(f"logging to {rest[0]}")
+            else:
+                print("usage: log [PATH | off]")
         elif cmd == "set":
             if not rest:
                 print(f"binary = {state['binary']}")
                 print(f"channel = {state['channel'] if state['channel'] is not None else '(unset)'}")
                 print(f"interface = {state['interface'] if state['interface'] is not None else '(unset)'}")
+                print(f"log = {logger.path if logger is not None and logger.path else '(off)'}")
             elif rest[0] == "binary" and len(rest) == 2:
                 state["binary"] = rest[1]
             elif rest[0] == "channel" and len(rest) == 2:
@@ -286,7 +391,7 @@ def repl(opts):
             if rc != 0:
                 print(f"[exit {rc}]", file=sys.stderr)
         else:
-            print(f"error: unknown console command '{cmd}' (commands: help, set, run, quit)")
+            print(f"error: unknown console command '{cmd}' (commands: help, set, run, log, quit)")
     return 0
 
 
@@ -314,12 +419,27 @@ def main(argv=None):
             print_usage(sys.stdout)
         return 0
     if cmd == "console":
-        return repl(opts)
+        return with_session_log(opts, lambda: repl(opts))
     entry = COMMANDS_BY_NAME.get(cmd)
     if entry is None:
         print(f"t2u-lab: unknown subcommand '{cmd}' (try `help`)", file=sys.stderr)
         return 2
-    return run_command(opts, entry, args)
+    return with_session_log(opts, lambda: run_command(opts, entry, args))
+
+
+def with_session_log(opts, fn):
+    logger = SessionLog()
+    if opts.get("log") is not None:
+        try:
+            logger.open(opts["log"])
+        except LabError as exc:
+            print(f"t2u-lab: {exc}", file=sys.stderr)
+            return 2
+    opts["logger"] = logger
+    try:
+        return fn()
+    finally:
+        logger.close()
 
 
 if __name__ == "__main__":
