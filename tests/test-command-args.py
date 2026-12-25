@@ -1075,6 +1075,36 @@ class CommandArgs(unittest.TestCase):
                     self.assertEqual(res.returncode, 1, (binary, args, res.stderr))
                     self.assertNotIn(b"interface_claimed", res.stdout)
 
+    def test_ft_arguments(self):
+        root = Path(__file__).resolve().parents[1]
+        for binary in ("t2u", "t2u-sanitized"):
+            for args in (
+                ["wpa-test", "unused", "Net", "36", "--ft", "--open"],
+                ["wpa-test", "unused", "Net", "36", "--ft", "--owe"],
+                ["probe", "--ft"],
+                ["ap-test", "unused", "Net", "36", "--ft"],
+            ):
+                res = subprocess.run([root / "build" / binary, *args],
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=3)
+                self.assertEqual(res.returncode, 2, (binary, args, res.stderr))
+                self.assertNotIn(b"interface_claimed", res.stdout)
+            # --ft combined with --eap peap --identity is accepted past CLI validation.
+            rfd, wfd = os.pipe()
+            try:
+                os.write(wfd, b"secret-eap-pass\n")
+                os.close(wfd)
+                wfd = -1
+                res = subprocess.run(
+                    [root / "build" / binary, "wpa-test", "unused", "Corp", "36",
+                     "--ft", "--eap", "peap", "--identity", "alice", "--passphrase-fd", str(rfd)],
+                    stdin=subprocess.DEVNULL, pass_fds=(rfd,), capture_output=True, timeout=5)
+                self.assertNotEqual(res.returncode, 2, (binary, res.stdout, res.stderr))
+                self.assertNotIn(b"interface_claimed", res.stdout)
+            finally:
+                if wfd >= 0:
+                    os.close(wfd)
+                os.close(rfd)
+
 
 if __name__ == "__main__":
     unittest.main()

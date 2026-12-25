@@ -31,6 +31,15 @@ static struct {
   bool joinCase;
   uint8_t joinHt[4]; // HT capability byte 0, then HT Operation bytes 0..2.
   bool joinVht;
+  unsigned ftCase, ftPhase;
+  uint8_t ftAp1[6], ftAp2[6], ftOwn[6], ftMdid[2], ftR0khId[24], ftR1kh2[6];
+  size_t ftR0khIdLen;
+  uint8_t ftSnonce[32], ftAnonce[32], ftPmkR0[32], ftPmkR0Name[16];
+  uint8_t ftPmkR1[32], ftPmkR1Name[16], ftGtk[16];
+  struct wpa_ptk ftApPtk;
+  struct Beacon ftAp2Beacon;
+  struct WpaSession ftApSession;
+  bool ftDataOk, ftFallbackAuthSeen, ftFallbackAssocSeen;
   unsigned beaconCase;
   unsigned apCase, apPhase, apRound;
   uint8_t apPreviousKey[16];
@@ -874,6 +883,190 @@ int LIBUSB_CALL libusb_bulk_transfer(libusb_device_handle *usb, unsigned char en
     if (fake.beaconCase == 4) interrupted = 1;
     if (fake.beaconCase != 5) fake.registers[0x20a] |= 1;
     return 0;
+  }
+  if (fake.ftCase) {
+    assert(!usb && data && length > 0 && timeout);
+    uint8_t ftRsnR0[64], ftRsnR1[64];
+    size_t ftRsnR0Len = ftBuildRsnIe(WPA_KEY_MGMT_FT_PSK, 0, fake.ftPmkR0Name, false,
+                                     ftRsnR0, NULL, NULL);
+    size_t ftRsnR1Len = ftBuildRsnIe(WPA_KEY_MGMT_FT_PSK, 0, fake.ftPmkR1Name, false,
+                                     ftRsnR1, NULL, NULL);
+    if (fake.ftPhase == 0) {
+      assert(endpoint == 0x09 && data[40] == 0xb0 &&
+             WPA_GET_LE16(data + 40 + 24) == WLAN_AUTH_FT &&
+             WPA_GET_LE16(data + 40 + 26) == 1);
+      struct FtParsedIes parsed;
+      assert(ftParseFtie(data + 40 + 30, length - 40 - 30, WPA_KEY_MGMT_FT_PSK, &parsed) == 1);
+      assert(parsed.mdie.present && !memcmp(parsed.mdie.mdid, fake.ftMdid, 2));
+      assert(parsed.hasRsnPmkid && !memcmp(parsed.rsnPmkid, fake.ftPmkR0Name, 16));
+      assert(parsed.r0khIdLen == fake.ftR0khIdLen &&
+             !memcmp(parsed.r0khId, fake.ftR0khId, fake.ftR0khIdLen));
+      memcpy(fake.ftSnonce, parsed.snonce, 32);
+      fake.tx++; fake.ftPhase = 1; *actual = length; return 0;
+    }
+    if (fake.ftPhase == 1) {
+      assert(endpoint == 0x84);
+      uint8_t resp[512] = {0};
+      resp[0] = 0xb0;
+      memcpy(resp + 4, fake.ftOwn, 6);
+      memcpy(resp + 10, fake.ftAp2, 6);
+      memcpy(resp + 16, fake.ftAp2, 6);
+      WPA_PUT_LE16(resp + 24, WLAN_AUTH_FT);
+      WPA_PUT_LE16(resp + 26, 2);
+      WPA_PUT_LE16(resp + 28, fake.ftCase == 2 ? 1 : WLAN_STATUS_SUCCESS);
+      size_t rp = 30;
+      if (fake.ftCase != 2) {
+        memcpy(resp + rp, ftRsnR0, ftRsnR0Len); rp += ftRsnR0Len;
+        rp += ftAppendMdie(resp + rp, sizeof(resp) - rp, fake.ftMdid, 0);
+        rp += ftTestBuildFtieIe(resp + rp, 0, NULL, fake.ftAnonce, fake.ftSnonce,
+                                fake.ftR1kh2, fake.ftR0khId, fake.ftR0khIdLen,
+                                NULL, 0, NULL, 0);
+      }
+      WPA_PUT_LE32(resp + rp, (uint32_t)crc32(0, resp, (uInt)rp));
+      rp += 4;
+      memset(data, 0, 24 + rp); WPA_PUT_LE32(data, rp); memcpy(data + 24, resp, rp);
+      *actual = 24 + (int)rp; fake.ftPhase = 2; return 0;
+    }
+    if (fake.ftPhase == 2 && (fake.ftCase == 1 || fake.ftCase == 3)) {
+      assert(endpoint == 0x09 && data[40] == 0x20 &&
+             !memcmp(data + 40 + 28, fake.ftAp1, 6));
+      assert(wpa_derive_pmk_r1(fake.ftPmkR0, 32, fake.ftPmkR0Name, fake.ftR1kh2,
+                               fake.ftOwn, fake.ftPmkR1, fake.ftPmkR1Name) == 0);
+      uint8_t ptkName[16];
+      assert(wpa_pmk_r1_to_ptk(fake.ftPmkR1, 32, fake.ftSnonce, fake.ftAnonce,
+                               fake.ftOwn, fake.ftAp2, fake.ftPmkR1Name,
+                               &fake.ftApPtk, ptkName, WPA_KEY_MGMT_FT_PSK,
+                               WPA_CIPHER_CCMP, 0) == 0);
+      size_t ieOff = 40 + 34 + 2 + fake.ftAp2Beacon.ssidLength + 2 + fake.ftAp2Beacon.rateCount;
+      struct FtParsedIes req;
+      assert(ftParseFtie(data + ieOff, length - ieOff, WPA_KEY_MGMT_FT_PSK, &req) == 1);
+      assert(req.hasRsnPmkid && !memcmp(req.rsnPmkid, fake.ftPmkR1Name, 16) && req.elemCount == 3);
+      const uint8_t *reqMdie = data + ieOff + req.rsnLen;
+      const uint8_t *reqFtie = reqMdie + FT_MDIE_TLV_LEN;
+      uint8_t expMic[16];
+      assert(wpa_ft_mic(WPA_KEY_MGMT_FT_PSK, fake.ftApPtk.kck, fake.ftApPtk.kck_len,
+                        fake.ftOwn, fake.ftAp2, 5, reqMdie, FT_MDIE_TLV_LEN,
+                        reqFtie, reqFtie[1] + 2, data + ieOff, req.rsnLen,
+                        NULL, 0, NULL, 0, NULL, expMic) == 0);
+      assert(!memcmp(expMic, req.mic, 16));
+      fake.tx++; fake.ftPhase = 3; *actual = length; return 0;
+    }
+    if (fake.ftPhase == 3 && (fake.ftCase == 1 || fake.ftCase == 3)) {
+      assert(endpoint == 0x84);
+      uint8_t resp[512] = {0};
+      resp[0] = 0x30;
+      memcpy(resp + 4, fake.ftOwn, 6);
+      memcpy(resp + 10, fake.ftAp2, 6);
+      memcpy(resp + 16, fake.ftAp2, 6);
+      WPA_PUT_LE16(resp + 26, fake.ftCase == 3 ? 1 : WLAN_STATUS_SUCCESS);
+      WPA_PUT_LE16(resp + 28, fake.ftCase == 3 ? 0 : 0xc007);
+      size_t rp = 30;
+      if (fake.ftCase == 1) {
+        uint8_t gtkSub[11 + 24] = {1, 0, 16, 0};
+        assert(aes_wrap(fake.ftApPtk.kek, fake.ftApPtk.kek_len, 2, fake.ftGtk, gtkSub + 11) == 0);
+        memcpy(resp + rp, ftRsnR1, ftRsnR1Len); rp += ftRsnR1Len;
+        uint8_t *rrMdie = resp + rp;
+        rp += ftAppendMdie(resp + rp, sizeof(resp) - rp, fake.ftMdid, 0);
+        uint8_t *rrFtie = resp + rp;
+        size_t rrFtieLen = ftTestBuildFtieIe(resp + rp, 3, NULL, fake.ftAnonce, fake.ftSnonce,
+                                             fake.ftR1kh2, fake.ftR0khId, fake.ftR0khIdLen,
+                                             gtkSub, sizeof(gtkSub), NULL, 0);
+        rp += rrFtieLen;
+        assert(wpa_ft_mic(WPA_KEY_MGMT_FT_PSK, fake.ftApPtk.kck, fake.ftApPtk.kck_len,
+                          fake.ftOwn, fake.ftAp2, 6, rrMdie, FT_MDIE_TLV_LEN,
+                          rrFtie, rrFtieLen, resp + 30, ftRsnR1Len,
+                          NULL, 0, NULL, 0, NULL, rrFtie + 4) == 0);
+        memset(&fake.ftApSession, 0, sizeof(fake.ftApSession));
+        fake.ftApSession.ap = &fake.ftAp2Beacon;
+        memcpy(fake.ftApSession.own, fake.ftOwn, 6);
+        memcpy(fake.ftApSession.keys[4], fake.ftApPtk.tk, 16);
+        fake.ftApSession.keyCipher[4] = WPA_CIPHER_CCMP;
+        fake.ftApSession.keySet[4] = true;
+        fake.ftApSession.state = WPA_COMPLETED;
+      }
+      WPA_PUT_LE32(resp + rp, (uint32_t)crc32(0, resp, (uInt)rp));
+      rp += 4;
+      memset(data, 0, 24 + rp); WPA_PUT_LE32(data, rp); memcpy(data + 24, resp, rp);
+      *actual = 24 + (int)rp; fake.ftPhase = 4; return 0;
+    }
+    if (fake.ftCase == 1 && fake.ftPhase == 4) {
+      // Must go straight to encrypted CCMP data (ep 0x08), zero 4-way EAPOL frames!
+      assert(endpoint == 0x08 && length > 40 + 44 && (data[40] == 0x08 || data[40] == 0x88) &&
+             (data[41] & 0x47) == 0x41);
+      const uint8_t *mpdu = data + 40;
+      size_t mlen = length - 40, hdr = dataHeaderLength(mpdu, mlen);
+      assert(hdr && mlen > hdr + 16 && !memcmp(mpdu + 4, fake.ftAp2, 6) &&
+             !memcmp(mpdu + 10, fake.ftOwn, 6));
+      const uint8_t *iv = mpdu + hdr;
+      assert(!iv[2] && iv[3] == 0x20);
+      uint64_t pn = iv[0] | (uint64_t)iv[1] << 8;
+      for (unsigned i = 2; i < 6; i++) pn |= (uint64_t)iv[i + 2] << (8 * i);
+      uint8_t aad[24], nonce[13], tag[8], plain[4096];
+      size_t aadLen = ccmpHeader(mpdu, mlen, pn, aad, nonce);
+      assert(aadLen);
+      size_t plen = mlen - hdr - 16;
+      memcpy(tag, mpdu + mlen - 8, 8);
+      assert(ccm(false, fake.ftApPtk.tk, nonce, aad, aadLen,
+                 mpdu + hdr + 8, plen, plain, tag) == 0);
+      assert(plen >= 36 && !memcmp(plain, "\xaa\xaa\x03\0\0\0\x08\x00", 8));
+      assert(activeFtCache.valid && !memcmp(activeFtCache.currentAp, fake.ftAp2, 6) &&
+             !activeFtCache.ptkValid);
+      fake.ftDataOk = true;
+      fake.tx++; fake.ftPhase = 5; *actual = length; return 0;
+    }
+    if (fake.ftCase == 1 && fake.ftPhase == 5) {
+      if (endpoint == 0x09 && data[40] == 0xc0) return LIBUSB_ERROR_NO_DEVICE;
+      assert(endpoint == 0x84);
+      return LIBUSB_ERROR_NO_DEVICE;
+    }
+    // Fallback path for ftCase 2 (Auth rejected) and ftCase 3 (Reassoc rejected).
+    unsigned fbStep = fake.ftCase == 2 ? fake.ftPhase - 2 : fake.ftPhase - 4;
+    if (fbStep == 0) {
+      assert(endpoint == 0x09 && data[40] == 0xb0 &&
+             WPA_GET_LE16(data + 40 + 24) == 0 && WPA_GET_LE16(data + 40 + 26) == 1);
+      assert(!activeFtCache.ptkValid);
+      fake.ftFallbackAuthSeen = true;
+      fake.tx++; fake.ftPhase++; *actual = length; return 0;
+    }
+    if (fbStep == 1) {
+      assert(endpoint == 0x84);
+      uint8_t resp[64] = {0};
+      resp[0] = 0xb0;
+      memcpy(resp + 4, fake.ftOwn, 6);
+      memcpy(resp + 10, fake.ftAp2, 6);
+      memcpy(resp + 16, fake.ftAp2, 6);
+      WPA_PUT_LE16(resp + 26, 2);
+      size_t rp = 30;
+      WPA_PUT_LE32(resp + rp, (uint32_t)crc32(0, resp, (uInt)rp)); rp += 4;
+      memset(data, 0, 24 + rp); WPA_PUT_LE32(data, rp); memcpy(data + 24, resp, rp);
+      *actual = 24 + (int)rp; fake.ftPhase++; return 0;
+    }
+    if (fbStep == 2) {
+      assert(endpoint == 0x09 && data[40] == 0x00);
+      fake.ftFallbackAssocSeen = true;
+      fake.tx++; fake.ftPhase++; *actual = length; return 0;
+    }
+    if (fbStep == 3) {
+      assert(endpoint == 0x84);
+      uint8_t resp[256] = {0};
+      resp[0] = 0x10;
+      memcpy(resp + 4, fake.ftOwn, 6);
+      memcpy(resp + 10, fake.ftAp2, 6);
+      memcpy(resp + 16, fake.ftAp2, 6);
+      WPA_PUT_LE16(resp + 28, 0xc009);
+      size_t rp = 30;
+      uint8_t z[32] = {0};
+      size_t rsnLen = ftBuildRsnIe(WPA_KEY_MGMT_FT_PSK, 0, NULL, false, resp + rp, NULL, NULL);
+      rp += rsnLen;
+      rp += ftAppendMdie(resp + rp, sizeof(resp) - rp, fake.ftMdid, 0);
+      rp += ftTestBuildFtieIe(resp + rp, 0, NULL, z, z, fake.ftR1kh2,
+                              fake.ftR0khId, fake.ftR0khIdLen, NULL, 0, NULL, 0);
+      WPA_PUT_LE32(resp + rp, (uint32_t)crc32(0, resp, (uInt)rp)); rp += 4;
+      memset(data, 0, 24 + rp); WPA_PUT_LE32(data, rp); memcpy(data + 24, resp, rp);
+      *actual = 24 + (int)rp; fake.ftPhase++; return 0;
+    }
+    assert(endpoint == 0x09 && data[40] == 0xc0);
+    fake.tx++; *actual = length; return 0;
   }
   if (fake.joinCase) { // Open AP answers for authentication, then WMM/HT association.
     assert(!usb && data && length > 0 && timeout);
@@ -2585,6 +2778,68 @@ int main(int argc, char **argv) {
     dppDwellMs = savedDpp; wpsDppMaxRetries = savedRetries;
     reset();
     puts("PASS: fake-USB WPS (PBC+fragM8+hex+PIN+badPIN+timeout+DFS) and DPP (Auth+GAS+PSK+timeout+DFS) onboarding");
+  }
+  {
+    // IEEE 802.11r Over-the-Air FT roam (direct WPA_COMPLETED CCMP data without 4-way handshake),
+    // rejected FT Auth/Reassoc fallback, and full secret wiping on disconnect.
+    const uint8_t ap1[6] = {2, 0xaa, 0xbb, 0, 0, 1};
+    const uint8_t ap2[6] = {2, 0xaa, 0xbb, 0, 0, 2};
+    const uint8_t r1kh1[6] = {2, 0x10, 0, 0, 0, 1};
+    const uint8_t r1kh2[6] = {2, 0x10, 0, 0, 0, 2};
+    const uint8_t mdid[2] = {0x46, 0x54};
+    const uint8_t r0khId[] = "r0kh.ft.test";
+    const size_t r0khIdLen = sizeof(r0khId) - 1;
+    const uint8_t pmk[32] = {
+      0x21,0x22,0x23,0x24,0x25,0x26,0x27,0x28,0x29,0x2a,0x2b,0x2c,0x2d,0x2e,0x2f,0x30,
+      0x31,0x32,0x33,0x34,0x35,0x36,0x37,0x38,0x39,0x3a,0x3b,0x3c,0x3d,0x3e,0x3f,0x40
+    };
+    uint8_t efuse[512] = {0};
+    for (unsigned g = 0; g < 5; g++) efuse[0x10 + g] = efuse[0x16 + g] = 32;
+    efuse[0x22] = efuse[0x23] = 25;
+    efuse[0x107] = 2; efuse[0x10c] = 2;
+    const uint8_t *own = efuse + 0x107;
+    uint8_t rsnIe[64];
+    size_t rsnLen = ftBuildRsnIe(WPA_KEY_MGMT_FT_PSK, 0, NULL, false, rsnIe, NULL, NULL);
+    struct Beacon ap2B = {.bssid={2,0xaa,0xbb,0,0,2}, .ssid="FT-Test", .ssidLength=7,
+      .channel=36, .rates={12,18,24,36,48,72,96,108}, .rateCount=8,
+      .capability=1, .privacy=true, .hasMdie=true, .mdid={0x46,0x54}, .rsnLength=(uint16_t)rsnLen};
+    memcpy(ap2B.rsn, rsnIe, rsnLen);
+    uint8_t initIes[256], zeroNonce[32] = {0};
+    size_t ip = 0;
+    memcpy(initIes + ip, rsnIe, rsnLen); ip += rsnLen;
+    ip += ftAppendMdie(initIes + ip, sizeof(initIes) - ip, mdid, 0);
+    ip += ftTestBuildFtieIe(initIes + ip, 0, NULL, zeroNonce, zeroNonce,
+                            r1kh1, r0khId, r0khIdLen, NULL, 0, NULL, 0);
+    bool savedFtOptIn = ftOptIn;
+    ftOptIn = true;
+    uint8_t zeroCache[sizeof(activeFtCache)] = {0};
+    for (unsigned ftCase = 1; ftCase <= 3; ftCase++) {
+      reset(); fake.registerIo = true; fake.ftCase = ftCase;
+      fake.registers[0x522] = 0xff;
+      memcpy(fake.ftAp1, ap1, 6); memcpy(fake.ftAp2, ap2, 6);
+      memcpy(fake.ftOwn, own, 6); memcpy(fake.ftMdid, mdid, 2);
+      memcpy(fake.ftR0khId, r0khId, r0khIdLen); fake.ftR0khIdLen = r0khIdLen;
+      memcpy(fake.ftR1kh2, r1kh2, 6);
+      for (unsigned i = 0; i < 32; i++) fake.ftAnonce[i] = (uint8_t)(0x70 + i);
+      for (unsigned i = 0; i < 16; i++) fake.ftGtk[i] = (uint8_t)(0xa0 + i);
+      fake.ftAp2Beacon = ap2B;
+      assert(ftCacheDeriveInitial(&activeFtCache, pmk, 32, ap2B.ssid, ap2B.ssidLength,
+                                  own, ap1, WPA_KEY_MGMT_FT_PSK, initIes, ip) == 0);
+      memcpy(fake.ftPmkR0, activeFtCache.pmkR0, 32);
+      memcpy(fake.ftPmkR0Name, activeFtCache.pmkR0Name, 16);
+      int rc = joinTest(NULL, efuse, &ap2B, ftCase == 1 ? pmk : NULL, ftCase == 1 ? 1 : 0);
+      if (ftCase == 1) {
+        assert(rc == LIBUSB_ERROR_NO_DEVICE && fake.ftDataOk && fake.tx == 3);
+      } else {
+        assert(rc == 0 && fake.ftFallbackAuthSeen && fake.ftFallbackAssocSeen);
+      }
+      assert(!memcmp(&activeFtCache, zeroCache, sizeof(activeFtCache)));
+      forced_memzero(&fake.ftApPtk, sizeof(fake.ftApPtk));
+      forced_memzero(&fake.ftApSession, sizeof(fake.ftApSession));
+    }
+    ftOptIn = savedFtOptIn;
+    reset();
+    puts("PASS: fake-USB 802.11r Over-the-Air FT roam (direct CCMP without 4-way), Auth/Reassoc rejection fallback, and secret wiping");
   }
   return 0;
 }
