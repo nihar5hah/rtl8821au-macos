@@ -5076,6 +5076,8 @@ static size_t apDhcpReply(const struct ApSession *s, struct ApLease *state,
   return s ? apDhcpReplySta(s, &s->stas[0], state, packet, length, reply, destination, now) : 0;
 }
 
+#include "t2u_repeater.h"
+
 struct Gateway {
   uint8_t mac[6];
   uint64_t confirmedAt, nextProbe;
@@ -8345,7 +8347,7 @@ static int selftest(void) {
     (void)decodeBeacon(record, length, &beacon);
   }
   puts("PASS: conditional radio tables, RX descriptor bounds and beacon IE bounds");
-  return phyDmSelftest() || hwAccelSelftest() || ipv6Selftest() || modesSelftest() || monitorSelftest() || monTxSelftest() || securitySelftest() || ccmpSelftest() || psDefragSelftest() || throughputSelftest() || nd6Selftest() || dhcpSelftest() || leaseSelftest() || ipSelftest() || benchSelftest() || blockAckSelftest() || txBlockAckSelftest() || wpaSelftest() || kvrSelftest() || kvrPmfSelftest() || ftSelftest() || sidecarSelftest() || tdlsAnqpSelftest();
+  return phyDmSelftest() || hwAccelSelftest() || ipv6Selftest() || modesSelftest() || monitorSelftest() || monTxSelftest() || securitySelftest() || ccmpSelftest() || psDefragSelftest() || throughputSelftest() || nd6Selftest() || dhcpSelftest() || leaseSelftest() || ipSelftest() || benchSelftest() || blockAckSelftest() || txBlockAckSelftest() || wpaSelftest() || kvrSelftest() || kvrPmfSelftest() || ftSelftest() || sidecarSelftest() || tdlsAnqpSelftest() || repeaterSelftest();
 }
 
 static bool removed; // Set by rxFailure; cleared by any register success or a reopen.
@@ -11470,6 +11472,10 @@ static size_t apProbeReply(const struct Beacon *ap, const struct ApCsaState *csa
 #include "t2u_tdls_anqp.h"
 #undef T2U_TDLS_ANQP_RADIO
 
+#define T2U_REPEATER_RADIO
+#include "t2u_repeater.h"
+#undef T2U_REPEATER_RADIO
+
 static bool anqpScanCmd;
 static uint8_t anqpScanBssid[6];
 
@@ -11525,6 +11531,9 @@ static int radioTest(libusb_device_handle *usb, const uint8_t efuse[512], const 
   if (modesCfg.p2pScan) return p2pScanRadio(usb, efuse, modesCfg.seconds);
   if (modesCfg.p2pGo) return p2pGoRadio(usb, efuse, ssid, calibrationChannel, pmk);
   if (apTestMode) return apRadioTest(usb, efuse, ssid, calibrationChannel, pmk);
+  if (repeaterCfg.active)
+    return repeaterRadioTest(usb, efuse, ssid, repeaterCfg.localSsid, calibrationChannel,
+                             pmk, repeaterCfg.apOpen ? NULL : activeApPmk);
   if (monTxConfig.active) return monitorInjectRadio(usb, efuse, monitor, &monTxConfig);
   if (monitor) return monitorRadio(usb, efuse, monitor);
   if (injection.direct) return injectRadio(usb, efuse, calibrationChannel);
@@ -12066,6 +12075,7 @@ static void printUsage(FILE *stream, const char *program) {
   fputs("ibss FILE SSID CHANNEL [SECONDS]: start an IEEE 802.11 IBSS (Ad-Hoc) network (192.168.78.1 ARP/ICMP responder)\n", stream);
   fputs("p2p-scan FILE [SECONDS]: active Wi-Fi Direct P2P discovery on social channels 1, 6, 11\n", stream);
   fputs("p2p-go FILE SSID_SUFFIX CHANNEL: start a Wi-Fi Direct Group Owner (DIRECT-xx-SUFFIX) with multi-client WPA2/WMM/PS\n", stream);
+  fputs("repeater FILE UPSTREAM_SSID LOCAL_SSID [CHANNEL] [--open] [--passphrase-fd N] [--ap-open | --ap-passphrase-fd N] [--wds]: concurrent same-channel dual-VIF AP+STA repeater (non-DFS only, L3 NAT 192.168.79.2..17, proxy-ARP)\n", stream);
   fputs("rekey-test FILE SSID CHANNEL requests one pairwise-only key renewal, then verifies protected DHCP/IP data\n", stream);
   fputs("ht-auto-test FILE SSID CHANNEL [MCS] enables ACK-guided HT20 rate selection (default initial MCS0)\n", stream);
   fputs("fw-tunnel-test|fw-tunnel-reconnect-test FILE SSID CHANNEL [TEST_IP [SECONDS]] enables firmware HT20 rates for one or two tunnel windows\n", stream);
@@ -12146,7 +12156,7 @@ int main(int argc, char **argv) {
       } else if (!endFlags && !strcmp(argv[i], "--acs")) {
         apCfg.acsMode = true; i++;
       } else if (!endFlags && !strcmp(argv[i], "--wds")) {
-        apCfg.wdsMode = true; i++;
+        apCfg.wdsMode = true; repeaterCfg.wds = true; i++;
       } else if (!endFlags && !strcmp(argv[i], "--owe-transition")) {
         if (i + 1 >= argc || !argv[i + 1][0] || strlen(argv[i + 1]) > 32) return 2;
         snprintf(apCfg.oweTransitionSsid, sizeof(apCfg.oweTransitionSsid), "%s", argv[i + 1]);
@@ -12223,6 +12233,13 @@ int main(int argc, char **argv) {
         if (strlen(address) != 17 || hwaddr_aton(address, tdlsCfg.peerMac) ||
             (tdlsCfg.peerMac[0] & 1) || !memcmp(tdlsCfg.peerMac, (const uint8_t[6]){0}, 6)) return 2;
         tdlsCfg.enabled = true; i += 2;
+      } else if (!endFlags && !strcmp(argv[i], "--ap-open")) {
+        repeaterCfg.apOpen = true; i++;
+      } else if (!endFlags && !strcmp(argv[i], "--ap-passphrase-fd")) {
+        if (i + 1 >= argc) return 2;
+        char *end; long fd = strtol(argv[i + 1], &end, 10);
+        if (!argv[i + 1][0] || *end || fd < 3 || fd > INT_MAX) return 2;
+        repeaterCfg.apPassphraseFd = (int)fd; i += 2;
       } else {
         argv[out++] = argv[i++];
       }
@@ -12373,6 +12390,35 @@ int main(int argc, char **argv) {
       !strcmp(cmd, "reconnect-test") || !strcmp(cmd, "rekey-test") || !strcmp(cmd, "qos-test") ||
       !strcmp(cmd, "ht-test");
     if (!staCmd) return 2;
+  }
+  bool isRepeater = argc >= 2 && !strcmp(argv[1], "repeater");
+  if ((repeaterCfg.apOpen || repeaterCfg.apPassphraseFd >= 3) && !isRepeater) return 2;
+  if (repeaterCfg.apOpen && repeaterCfg.apPassphraseFd >= 3) return 2;
+  if (repeaterCfg.apPassphraseFd >= 3 && passphraseFd >= 3 &&
+      repeaterCfg.apPassphraseFd == passphraseFd) return 2;
+  if (repeaterCfg.wds) {
+    const char *cmd = argv[1];
+    bool wdsCmd = isRepeater || !strcmp(cmd, "ap-test") || !strcmp(cmd, "ap-local") ||
+      !strcmp(cmd, "ap-share-test") || !strcmp(cmd, "p2p-go") ||
+      !strcmp(cmd, "wpa-test") || !strcmp(cmd, "data-test") ||
+      !strcmp(cmd, "ip-test") || !strcmp(cmd, "renew-test") || !strcmp(cmd, "reconnect-test") ||
+      !strcmp(cmd, "tunnel-test") || !strcmp(cmd, "tunnel-reconnect-test") ||
+      !strcmp(cmd, "qos-test") || !strcmp(cmd, "qos-report-test") ||
+      !strcmp(cmd, "ht-test") || !strcmp(cmd, "ht-auto-test") || !strcmp(cmd, "ht-sgi-test") ||
+      !strcmp(cmd, "ht40-test") || !strcmp(cmd, "ht40-auto-test") ||
+      !strcmp(cmd, "fw-rate-test") || !strcmp(cmd, "fw40-rate-test") || !strcmp(cmd, "rekey-test") ||
+      !strcmp(cmd, "fw-tunnel-test") || !strcmp(cmd, "fw-tunnel-reconnect-test") ||
+      !strcmp(cmd, "fw-connect") || !strcmp(cmd, "fw40-connect") ||
+      !strcmp(cmd, "fw-bench") || !strcmp(cmd, "fw40-bench");
+    if (!wdsCmd) return 2;
+  }
+  if (isRepeater) {
+    if (argc != 5 && argc != 6) return 2;
+    if (!argv[3][0] || strlen(argv[3]) > 32 || !argv[4][0] || strlen(argv[4]) > 32) return 2;
+    if (secCfg.eapMode != EAP_MODE_NONE || apCfg.transitionMode || apCfg.csaAfter || apCfg.csaChannel)
+      return 2;
+    repeaterCfg.active = true;
+    snprintf(repeaterCfg.localSsid, sizeof(repeaterCfg.localSsid), "%s", argv[4]);
   }
   if (argc >= 5 && !strcmp(argv[1], "inject") && !strcmp(argv[argc - 1], "--ack")) {
     injection.ack = true;
@@ -12642,7 +12688,7 @@ int main(int argc, char **argv) {
     modesCfg.seconds = (unsigned)s;
   }
   apTestMode = apShareMode || apLocalMode || modesCfg.p2pGo || (argc == 5 && !strcmp(argv[1], "ap-test"));
-  bool authenticate = apTestMode || dataMode || (argc == 5 && strcmp(argv[1], "wpa-test") == 0);
+  bool authenticate = apTestMode || repeaterCfg.active || dataMode || (argc == 5 && strcmp(argv[1], "wpa-test") == 0);
   txReportTest = argc == 5 && strcmp(argv[1], "tx-report-test") == 0;
   bool associate = injecting || authenticate || txReportTest || modesCfg.ibss || (argc == 5 && strcmp(argv[1], "join-test") == 0);
   bool calibrate = associate || (argc == 5 && strcmp(argv[1], "calibrate") == 0);
@@ -12654,6 +12700,16 @@ int main(int argc, char **argv) {
     calibrationChannel = 0;
   } else if (anqpScanCmd) {
     calibrationChannel = anqpChannel;
+  } else if (repeaterCfg.active) {
+    if (argc == 6) {
+      char *end;
+      unsigned long channel = strtoul(argv[5], &end, 10);
+      if (!argv[5][0] || argv[5][0] < '0' || argv[5][0] > '9' || *end || !repeaterChannelAllowed((unsigned)channel)) {
+        fputs("repeater: CHANNEL must be a legal non-DFS channel (1-13, 36-48, 149-165)\n", stderr);
+        return 2;
+      }
+      calibrationChannel = (unsigned)channel;
+    }
   } else if (calibrate && !(autoTest && !strcmp(argv[4], "auto"))) {
     char *end;
     unsigned long channel = strtoul(argv[4], &end, 10);
@@ -12674,7 +12730,7 @@ int main(int argc, char **argv) {
   if (ssid && (!strlen(ssid) || strlen(ssid) > 32)) return 2;
   if (modesCfg.p2pGo && (!ssid || strlen(ssid) > 22)) return 2; // DIRECT-XX- (10B) + <=22B <= 32B.
   if (monitoring && jsonOutput && !strcmp(argv[5], "-")) return 2; // Keep PCAP pipe binary-clean.
-  bool anyAdvApFlag = apCfg.acsMode || apCfg.wdsMode || apCfg.oweTransitionSsid[0] ||
+  bool anyAdvApFlag = apCfg.acsMode || apCfg.oweTransitionSsid[0] ||
                       apCfg.extraSsid[0] || apCfg.staRateLimitKbps ||
                       apCfg.dhcpStart || apCfg.dhcpEnd || apCfg.dhcpLeaseSec || apCfg.dhcpDns;
   bool anyDhcpFlag = apCfg.dhcpStart || apCfg.dhcpEnd || apCfg.dhcpLeaseSec || apCfg.dhcpDns;
@@ -12725,7 +12781,7 @@ int main(int argc, char **argv) {
     printUsage(stderr, argv[0]);
     return 2;
   }
-  uint8_t pmk[32] = {0};
+  uint8_t pmk[32] = {0}, apPmk[32] = {0};
   if (authenticate || monitoring || surveying || monInject || injecting || directInject) {
     struct rlimit noCore = {0,0};
     if (setrlimit(RLIMIT_CORE, &noCore)) { perror("disable core dump"); return 1; }
@@ -12764,6 +12820,28 @@ int main(int argc, char **argv) {
       return 1;
     }
   }
+  if (repeaterCfg.active && !repeaterCfg.apOpen) {
+    char apPass[256];
+    char *read = NULL;
+    if (repeaterCfg.apPassphraseFd >= 3) {
+      if (readPassphraseFromFd(repeaterCfg.apPassphraseFd, apPass, sizeof(apPass)) == 0) read = apPass;
+    } else {
+      read = readpassphrase("New repeater AP password or hex key (hidden, not saved): ", apPass,
+                            sizeof(apPass), RPP_REQUIRE_TTY);
+    }
+    int derived = read && !interrupted ? wifiPmk(repeaterCfg.localSsid, read, apPmk) : -1;
+    if (!derived && strlen(apPass) >= 8 && strlen(apPass) <= 63) {
+      snprintf(repeaterCfg.apPassphrase, sizeof(repeaterCfg.apPassphrase), "%s", apPass);
+      repeaterCfg.hasApPassphrase = true;
+    }
+    forced_memzero(apPass, sizeof(apPass));
+    if (derived) {
+      forced_memzero(pmk, sizeof(pmk)); forced_memzero(apPmk, sizeof(apPmk));
+      forced_memzero(&secCfg, sizeof(secCfg)); forced_memzero(&repeaterCfg, sizeof(repeaterCfg));
+      return 1;
+    }
+  }
+  if (repeaterCfg.active && !repeaterCfg.apOpen) activeApPmk = apPmk;
   libusb_context *context = NULL;
   int result = 0;
   bool openCapture = monitoring || (monInject && strcmp(monTxConfig.outPath, "none") != 0); // survey writes NDJSON, never a pcap
@@ -12935,7 +13013,10 @@ done:
   lastAssocRespIesLen = 0;
   tdClear();
   forced_memzero(pmk, sizeof(pmk));
+  forced_memzero(apPmk, sizeof(apPmk));
+  activeApPmk = NULL;
   forced_memzero(&secCfg, sizeof(secCfg));
+  forced_memzero(&repeaterCfg, sizeof(repeaterCfg));
   if (result < 0) fprintf(stderr, "FAIL: %s\n",
                          result == SESSION_LINK_LOST ? "association lost" :
                          result == SESSION_LEASE_LOST ? "DHCP lease lost" :
