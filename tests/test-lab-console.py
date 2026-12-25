@@ -18,28 +18,21 @@ LAB = ROOT / "scripts" / "t2u-lab.py"
 PCAP_TOOL = ROOT / "scripts" / "t2u-pcap-analyze.py"
 
 SCRIPT_EXPECTATIONS = {
-    "deauth": "t2u-deauth.py",
-    "teardown": "t2u-deauth.py",
-    "nav": "t2u-nav.py",
-    "beacon-gen": "t2u-beacon-gen.py",
-    "auth-stress": "t2u-auth-stress.py",
-    "btm-steer": "t2u-btm-steer.py",
-    "eapol-logoff": "t2u-eapol-logoff.py",
-    "karma": "t2u-karma.py",
-    "lookalike-ap": "t2u-lookalike-ap.py",
-    "eapol": "t2u-eapol.py",
-    "wps": "t2u-wps.py",
-    "krack": "t2u-krack.py",
-    "sae": "t2u-sae.py",
-    "pmf": "t2u-pmf.py",
-    "frag": "t2u-frag.py",
-    "fuzz": "t2u-fuzz.py",
+    "eapol": "t2u-eapol-tool.py",
+    "wps": "t2u-wps-toolkit.py",
+    "krack": "t2u-krack-test.py",
+    "sae": "t2u-sae-audit.py",
+    "pmf": "t2u-pmf-probe.py",
+    "frag": "t2u-frag-audit.py",
+    "fuzz": "t2u-fuzzer.py",
     "netsim": "t2u-netsim.py",
     "audit": "t2u-conformance-audit.py",
     "pcap": "t2u-pcap-analyze.py",
     "wardrive": "t2u-gps-wardrive.py",
 }
-BINARY_COMMANDS = ("inject", "monitor", "ap-local")
+BINARY_COMMANDS = ("inject", "monitor", "ap-local", "deauth", "teardown", "nav", "beacon-gen",
+                   "auth-stress", "btm-steer", "eapol-logoff", "karma", "lookalike-ap")
+BINARY_ALIASES = {"teardown": "deauth", "nav": "nav-test"}
 ALL_COMMANDS = ("inject", "monitor", "deauth", "teardown", "nav", "beacon-gen", "auth-stress",
                 "btm-steer", "eapol-logoff", "karma", "lookalike-ap", "ap-local", "eapol", "wps",
                 "krack", "sae", "pmf", "frag", "fuzz", "netsim", "audit", "pcap", "wardrive")
@@ -62,7 +55,7 @@ class DryRunTests(unittest.TestCase):
             r = run_lab(["--dry-run", "--binary", "/x/t2u", cmd, "IFACE", "arg with space", "--flag"])
             self.assertEqual(r.returncode, 0, r.stderr)
             argv = shlex.split(r.stdout)
-            self.assertEqual(argv, ["/x/t2u", cmd, "IFACE", "arg with space", "--flag"])
+            self.assertEqual(argv, ["/x/t2u", BINARY_ALIASES.get(cmd, cmd), "IFACE", "arg with space", "--flag"])
 
     def test_script_commands_dry_run(self):
         for cmd, script in SCRIPT_EXPECTATIONS.items():
@@ -88,16 +81,18 @@ class DryRunTests(unittest.TestCase):
 
     def test_dry_run_does_not_require_existing_tools(self):
         r = run_lab(["--dry-run", "--binary", "/nonexistent/t2u", "--scripts-dir", "/nonexistent",
-                     "karma", "--iface", "en0"])
+                     "eapol", "--iface", "en0"])
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(shlex.split(r.stdout)[1], "/nonexistent/t2u-karma.py")
+        self.assertEqual(shlex.split(r.stdout)[1], "/nonexistent/t2u-eapol-tool.py")
 
     def test_equals_global_forms(self):
         r = run_lab(["--dry-run", "--binary=/x/t2u", "--scripts-dir=/y", "inject", "A", "B"])
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(shlex.split(r.stdout), ["/x/t2u", "inject", "A", "B"])
         r = run_lab(["--dry-run", "--scripts-dir=/y", "deauth", "A"])
-        self.assertEqual(shlex.split(r.stdout), [sys.executable, "/y/t2u-deauth.py", "A"])
+        self.assertEqual(shlex.split(r.stdout), ["./build/t2u", "deauth", "A"])
+        r = run_lab(["--dry-run", "--scripts-dir=/y", "nav", "A"])
+        self.assertEqual(shlex.split(r.stdout), ["./build/t2u", "nav-test", "A"])
 
     def test_default_binary(self):
         r = run_lab(["--dry-run", "monitor", "IFACE", "36", "1", "out.pcap"])
@@ -119,7 +114,7 @@ class HelpTests(unittest.TestCase):
     def test_help_command(self):
         r = run_lab(["help", "deauth"])
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("t2u-deauth.py", r.stdout)
+        self.assertIn("./build/t2u deauth", r.stdout)
         self.assertIn("deauth", r.stdout)
         r = run_lab(["help", "teardown"])
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -161,8 +156,8 @@ class ExecutionTests(unittest.TestCase):
                               'printf "\\n"\nexit 3\n')
         self.scripts = self.dir / "scripts"
         self.scripts.mkdir()
-        write_exec(self.scripts / "t2u-deauth.py",
-                   '#!/usr/bin/env python3\nimport sys\nprint("deauth-script", sys.argv[1:])\n')
+        write_exec(self.scripts / "t2u-eapol-tool.py",
+                   '#!/usr/bin/env python3\nimport sys\nprint("eapol-script", sys.argv[1:])\n')
 
     def tearDown(self):
         self.td.cleanup()
@@ -170,11 +165,11 @@ class ExecutionTests(unittest.TestCase):
     def test_missing_script_errors_clearly(self):
         empty = self.dir / "empty"
         empty.mkdir()
-        r = run_lab(["--scripts-dir", str(empty), "deauth", "x"])
+        r = run_lab(["--scripts-dir", str(empty), "eapol", "x"])
         self.assertEqual(r.returncode, 2)
         self.assertIn("tool script not found", r.stderr)
-        self.assertIn("t2u-deauth.py", r.stderr)
-        self.assertIn("deauth", r.stderr)
+        self.assertIn("t2u-eapol-tool.py", r.stderr)
+        self.assertIn("eapol", r.stderr)
 
     def test_missing_binary_errors_clearly(self):
         r = run_lab(["--binary", str(self.dir / "no-such-binary"), "inject", "A", "B"])
@@ -187,10 +182,12 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(r.stdout.strip(), "fake-args: [monitor] [IFACE] [36] [1] [out.pcap]")
 
     def test_real_script_execution(self):
-        for cmd in ("deauth", "teardown"):
-            r = run_lab(["--scripts-dir", str(self.scripts), cmd, "--iface", "en0", "--count", "3"])
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertEqual(r.stdout.strip(), "deauth-script ['--iface', 'en0', '--count', '3']")
+        r = run_lab(["--scripts-dir", str(self.scripts), "eapol", "--iface", "en0", "--count", "3"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "eapol-script ['--iface', 'en0', '--count', '3']")
+        r = run_lab(["--binary", str(self.bin), "deauth", "--iface", "en0", "--count", "3"])
+        self.assertEqual(r.returncode, 3)
+        self.assertEqual(r.stdout.strip(), "fake-args: [deauth] [--iface] [en0] [--count] [3]")
 
     def test_json_real_run_keeps_stdout_machine_readable(self):
         r = run_lab(["--json", "--binary", str(self.bin), "inject", "A", "B"])
@@ -219,8 +216,8 @@ class ConsoleTests(unittest.TestCase):
             '#!/bin/sh\nprintf "ran $* env=%s/%s\\n" "$T2U_LAB_CHANNEL" "$T2U_LAB_INTERFACE"\n')
         self.scripts = self.dir / "scripts"
         self.scripts.mkdir()
-        write_exec(self.scripts / "t2u-deauth.py",
-                   '#!/usr/bin/env python3\nimport sys\nprint("deauth-script", sys.argv[1:])\n')
+        write_exec(self.scripts / "t2u-eapol-tool.py",
+                   '#!/usr/bin/env python3\nimport sys\nprint("eapol-script", sys.argv[1:])\n')
 
     def tearDown(self):
         self.td.cleanup()
@@ -245,7 +242,7 @@ class ConsoleTests(unittest.TestCase):
         r = run_lab(["--dry-run", "--scripts-dir", str(self.scripts), "console"], stdin_data=script)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(f"+ {self.bin} monitor IFACE 6 1 out.pcap", r.stdout)
-        self.assertIn(f"+ {sys.executable} {self.scripts / 't2u-deauth.py'} --iface en0", r.stdout)
+        self.assertIn(f"+ {self.bin} deauth --iface en0", r.stdout)
         self.assertIn("binary = " + str(self.bin), r.stdout)
         self.assertIn("channel = 6", r.stdout)
         self.assertIn("interface = en0", r.stdout)
@@ -261,18 +258,18 @@ class ConsoleTests(unittest.TestCase):
 
     def test_repl_real_execution_sets_binary_and_env(self):
         script = (f"set binary {self.bin}\nset channel 11\nset interface en0\n"
-                  "run monitor a b\nrun deauth x\nquit\n")
+                  "run monitor a b\nrun eapol x\nquit\n")
         r = run_lab(["--scripts-dir", str(self.scripts), "console"], stdin_data=script)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(f"+ {self.bin} monitor a b", r.stdout)
         self.assertIn("ran monitor a b env=11/en0", r.stdout)
-        self.assertIn(f"+ {sys.executable} {self.scripts / 't2u-deauth.py'} x", r.stdout)
-        self.assertIn("deauth-script ['x']", r.stdout)
+        self.assertIn(f"+ {sys.executable} {self.scripts / 't2u-eapol-tool.py'} x", r.stdout)
+        self.assertIn("eapol-script ['x']", r.stdout)
 
     def test_repl_missing_tool_continues_then_quits(self):
         empty = self.dir / "empty"
         empty.mkdir()
-        script = "run deauth\nrun monitor a\nquit\n"
+        script = "run eapol\nrun monitor a\nquit\n"
         r = run_lab(["--binary", str(self.bin), "--scripts-dir", str(empty), "console"], stdin_data=script)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("tool script not found", r.stderr)
@@ -289,7 +286,7 @@ class ConsoleTests(unittest.TestCase):
     def test_repl_help_for_command(self):
         r = run_lab(["--dry-run", "console"], stdin_data="help deauth\nhelp nope\nquit\n")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("t2u-deauth.py", r.stdout)
+        self.assertIn("./build/t2u deauth", r.stdout)
         self.assertIn("unknown subcommand 'nope'", r.stderr)
 
     def test_repl_set_validation(self):

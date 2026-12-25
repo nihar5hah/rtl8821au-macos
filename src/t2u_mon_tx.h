@@ -244,7 +244,7 @@ static bool parseChannelSpec(const char *spec, unsigned width, int secondaryDir,
   return hop->count > 0;
 }
 
-// Program TX power registers for the active non-DFS channel & width.
+// Program TX power registers for the active channel & width (DFS needs --force-dfs-tx).
 static int programChannelTxPower(libusb_device_handle *usb, const uint8_t efuse[512],
                                  unsigned channel, unsigned width, int secondaryDir) {
   unsigned center, subchannel;
@@ -255,7 +255,10 @@ static int programChannelTxPower(libusb_device_handle *usb, const uint8_t efuse[
   int ofdm = txPower(efuse, channel, POWER_OFDM);
   int ht = txPower(efuse, htPowerCh, width == 40 ? POWER_HT40 : POWER_HT20);
   int vht = width == 80 ? txPower(efuse, channel, POWER_VHT80) : ht;
-  if (cck < 0 || ofdm < 0 || ht < 0 || vht < 0) return LIBUSB_ERROR_NOT_SUPPORTED;
+  if (cck < 0 || ofdm < 0 || ht < 0 || vht < 0) {
+    fputs("programChannelTxPower: no valid TX power index for channel/width; refusing transmit\n", stderr);
+    return LIBUSB_ERROR_NOT_SUPPORTED;
+  }
   struct Beacon profile = {.channel=(uint8_t)channel, .ht40=width >= 40,
                            .vht=width >= 40 && !band24(channel), .vht80=width == 80};
   if (width == 40 && band24(channel)) profile.htOperation[1] = subchannel == 2 ? 5 : 7;
@@ -308,7 +311,7 @@ static int monitorInjectRadio(libusb_device_handle *usb, const uint8_t efuse[512
   if (!result) result = updateReg(usb, 0x680, 2, 0x0c, 0);
   if (!result) result = writeReg(usb, 0x610, 4, WPA_GET_LE32(own));
   if (!result) result = writeReg(usb, 0x614, 2, WPA_GET_LE16(own + 4));
-  if (!result) result = writeReg(usb, 0x608, 4, 0x90003b2f);
+  if (!result) result = writeReg(usb, 0x608, 4, 0x90003b2f); // Already promiscuous RX for spoofed TA/BSSID.
   if (!result) result = writeReg(usb, 0x6a0, 2, 0xffff);
   if (!result) result = writeReg(usb, 0x6a2, 2, 0xffff);
   if (!result) result = writeReg(usb, 0x6a4, 2, 0xffff);
@@ -344,9 +347,10 @@ static int monitorInjectRadio(libusb_device_handle *usb, const uint8_t efuse[512
       unsigned _band = band24((ch)) ? 0u : 1u; \
       result = programChannelTxPower(usb, efuse, (ch), cfg->width, cfg->secondaryDir); \
       if (!result && !calibratedBand[_band]) { \
-        result = calibrateRadio(usb, _center, cfg->width); \
+        result = calibrateChannelRadio(usb, _center, cfg->width); \
         if (!result) calibratedBand[_band] = true; \
       } \
+      if (!result) forceDfsTxNotice((ch)); \
       if (!result) result = writeReg(usb, 0x51b, 1, band24((ch)) ? 20 : 9); \
       if (!result) result = updateReg(usb, 0x440, 4, 0xfffff, band24((ch)) ? 0x15f : 0x150); \
       if (!result) result = writeReg(usb, 0x522, 1, 0x6f); \

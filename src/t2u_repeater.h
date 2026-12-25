@@ -1175,7 +1175,7 @@ static int repeaterRadioTest(libusb_device_handle *usb, const uint8_t efuse[512]
 
   // 2) Upstream STA auth/assoc with port 0 MAC = staMac for reliable hardware ACKs.
   TRY(setChannel(usb, upAp.channel, efuse));
-  TRY(calibrateRadio(usb, upAp.channel, width));
+  TRY(calibrateChannelRadio(usb, upAp.channel, width));
   TRY(writeReg(usb, 0x610, 4, WPA_GET_LE32(staMac)));
   TRY(writeReg(usb, 0x614, 2, WPA_GET_LE16(staMac + 4)));
   TRY(writeReg(usb, 0x618, 4, WPA_GET_LE32(upAp.bssid)));
@@ -1230,6 +1230,7 @@ static int repeaterRadioTest(libusb_device_handle *usb, const uint8_t efuse[512]
   if (!result && !dpCount) result = LIBUSB_ERROR_INVALID_PARAM;
   if (!result) result = writeReg(usb, 0x522, 1, 0xff);
   if (!result) result = apProgramRates(usb, efuse, &ap.ap, upAp.channel, width);
+  if (!result) forceDfsTxNotice(upAp.channel);
   if (!result) result = repeaterApplyRegOps(usb, dpOps, dpCount);
   if (!result) result = beaconUpload(usb, &ap.ap);
   if (!result) result = beaconStart(usb, &ap.ap);

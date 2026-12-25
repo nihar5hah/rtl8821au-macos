@@ -25,29 +25,31 @@ DEFAULT_BINARY = "./build/t2u"
 COMMANDS = [
     ("inject", "binary", None, "raw 802.11 frame injection (t2u inject IFACE CHANNEL FRAME ...)"),
     ("monitor", "binary", None, "monitor-mode capture to PCAP (t2u monitor IFACE CHANNELS SECONDS OUT ...)"),
-    ("deauth", "script", "t2u-deauth.py", "management-frame deauth/disassoc teardown tester"),
-    ("teardown", "script", "t2u-deauth.py", "alias of deauth"),
-    ("nav", "script", "t2u-nav.py", "virtual carrier-sense (NAV) tester"),
-    ("beacon-gen", "script", "t2u-beacon-gen.py", "beacon / probe-response generator"),
-    ("auth-stress", "script", "t2u-auth-stress.py", "authentication/association stress generator"),
-    ("btm-steer", "script", "t2u-btm-steer.py", "802.11v BSS-transition steering"),
-    ("eapol-logoff", "script", "t2u-eapol-logoff.py", "EAPOL-Logoff generator"),
-    ("karma", "script", "t2u-karma.py", "probe-request responder (Karma)"),
-    ("lookalike-ap", "script", "t2u-lookalike-ap.py", "lookalike AP builder"),
+    ("deauth", "binary", None, "management-frame deauth/disassoc teardown tester (t2u deauth IFACE CHANNEL BSSID TARGET ...)"),
+    ("teardown", "binary", None, "alias of deauth"),
+    ("nav", "binary", None, "virtual carrier-sense (NAV) tester (t2u nav-test IFACE CHANNEL DURATION_US ...)"),
+    ("beacon-gen", "binary", None, "beacon / probe-response generator (t2u beacon-gen IFACE SSID CHANNEL ...)"),
+    ("auth-stress", "binary", None, "authentication/association stress generator"),
+    ("btm-steer", "binary", None, "802.11v BSS-transition steering"),
+    ("eapol-logoff", "binary", None, "EAPOL-Logoff generator"),
+    ("karma", "binary", None, "probe-request responder (Karma)"),
+    ("lookalike-ap", "binary", None, "lookalike AP builder (t2u lookalike-ap IFACE PCAP [SSID] [CHANNEL])"),
     ("ap-local", "binary", None, "local AP/hotspot (t2u ap-local IFACE SSID CHANNEL [flags])"),
-    ("eapol", "script", "t2u-eapol.py", "EAPOL 4-way handshake capture and export"),
-    ("wps", "script", "t2u-wps.py", "WPS test toolkit"),
-    ("krack", "script", "t2u-krack.py", "key-reinstallation conformance tests"),
-    ("sae", "script", "t2u-sae.py", "WPA3/SAE analysis helpers"),
-    ("pmf", "script", "t2u-pmf.py", "PMF capability probe"),
-    ("frag", "script", "t2u-frag.py", "fragmentation/aggregation conformance tester"),
-    ("fuzz", "script", "t2u-fuzz.py", "protocol fuzzing harness"),
+    ("eapol", "script", "t2u-eapol-tool.py", "EAPOL 4-way handshake / PMKID capture and export"),
+    ("wps", "script", "t2u-wps-toolkit.py", "WPS test toolkit"),
+    ("krack", "script", "t2u-krack-test.py", "key-reinstallation conformance tests"),
+    ("sae", "script", "t2u-sae-audit.py", "WPA3/SAE analysis helpers"),
+    ("pmf", "script", "t2u-pmf-probe.py", "PMF capability probe"),
+    ("frag", "script", "t2u-frag-audit.py", "fragmentation/aggregation conformance tester"),
+    ("fuzz", "script", "t2u-fuzzer.py", "protocol fuzzing harness"),
     ("netsim", "script", "t2u-netsim.py", "local network services (http|dns|leases|dhcp)"),
     ("audit", "script", "t2u-conformance-audit.py", "capture conformance audit"),
     ("pcap", "script", "t2u-pcap-analyze.py", "passive PCAP inventory and anomaly analysis"),
     ("wardrive", "script", "t2u-gps-wardrive.py", "GPS wardrive tagger and exporter"),
 ]
 COMMANDS_BY_NAME = {c[0]: c for c in COMMANDS}
+# Display names that map to a different t2u binary subcommand.
+BINARY_ALIASES = {"teardown": "deauth", "nav": "nav-test"}
 
 
 class LabError(Exception):
@@ -98,7 +100,7 @@ def scripts_dir_of(opts):
 def build_argv(entry, args, binary, scripts_dir):
     name, kind, script, _desc = entry
     if kind == "binary":
-        return [binary, name] + list(args)
+        return [binary, BINARY_ALIASES.get(name, name)] + list(args)
     return [sys.executable, os.path.join(scripts_dir, script)] + list(args)
 
 
@@ -134,7 +136,7 @@ def print_command_help(name, stream, binary=DEFAULT_BINARY, scripts_dir=None):
     stream.write(f"{cname} - {desc}\n")
     if kind == "binary":
         stream.write(f"  tool:    t2u binary ({binary})\n")
-        stream.write(f"  argv:    {binary} {cname} [args...]\n")
+        stream.write(f"  argv:    {binary} {BINARY_ALIASES.get(cname, cname)} [args...]\n")
     else:
         path = os.path.join(sdir, script)
         state = "present" if os.path.isfile(path) else "not found"

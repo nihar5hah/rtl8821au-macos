@@ -3555,7 +3555,8 @@ static int apCsaRetune(libusb_device_handle *usb, const uint8_t efuse[512], stru
     if (width == 20) result = setChannel(usb, target, efuse);
     else result = setRadioChannelDir(usb, efuse, target, width, apCfg.secondaryDir, &newL1);
   }
-  if (!result) result = calibrateRadio(usb, center, width);
+  if (!result) result = calibrateChannelRadio(usb, center, width);
+  if (!result) forceDfsTxNotice(target);
   if (!result) result = writeReg(usb, 0x51b, 1, band24(target) ? 20 : 9);
   if (!result) result = updateReg(usb, 0x440, 4, 0xfffff, band24(target) ? 0x15f : 0x150);
   if (!result) {
@@ -3754,7 +3755,8 @@ static int apRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
   unsigned l1 = 0;
   if (width == 20) TRY(setChannel(usb, channel, efuse));
   else TRY(setRadioChannelDir(usb, efuse, channel, width, apCfg.secondaryDir, &l1));
-  TRY(calibrateRadio(usb, center, width));
+  TRY(calibrateChannelRadio(usb, center, width));
+  forceDfsTxNotice(channel);
   if (eloop_init()) return LIBUSB_ERROR_OTHER;
   struct ApSession s = {0};
   struct Beacon profile = {.channel=(uint8_t)channel,
