@@ -1,0 +1,1679 @@
+// 802.11u/Passpoint ANQP GAS Query, 802.11z TDLS (frames, TPK, FTIE MIC, direct CCMP),
+// and offline selftests. Included by src/t2u.c in three stages:
+//   default: types, pure ANQP/TDLS parsers, builders, crypto, and printers
+//   T2U_TDLS_ANQP_DATA: direct ToDS=0/FromDS=0 CCMP data framing & WpaSession hooks
+//   T2U_TDLS_ANQP_RADIO: anqp-scan / --anqp USB radio query helper
+#if !defined(T2U_TDLS_ANQP_DATA) && !defined(T2U_TDLS_ANQP_RADIO)
+#ifndef T2U_TDLS_ANQP_H
+#define T2U_TDLS_ANQP_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <zlib.h>
+#include "common/ieee802_11_defs.h"
+#include "crypto/crypto.h"
+#include "crypto/sha256.h"
+#include "crypto/aes_wrap.h"
+
+// ---------------- 802.11u / Passpoint ANQP & GAS ----------------
+
+enum {
+  ANQP_MAX_OIS = 8,
+  ANQP_MAX_VENUES = 4,
+  ANQP_MAX_AUTH_TYPES = 4,
+  ANQP_MAX_REALMS = 8,
+  ANQP_MAX_EAP_METHODS = 4,
+  ANQP_MAX_PLMNS = 8,
+  ANQP_MAX_DOMAINS = 8,
+  ANQP_GAS_MAX_BUF = 4096,
+  ANQP_ACCESS_NETWORK_QUERY = 0
+};
+
+struct AnqpBeaconInfo {
+  bool hasInterworking, hasVenue, hasHessid;
+  uint8_t accessNetworkOptions, venueGroup, venueType, hessid[6];
+  bool hasAdvProto, hasAnqp, anqpPameBi;
+  uint8_t anqpRespLimit;
+  bool hasRoamingConsortium;
+  uint8_t numAnqpOis, rcOiCount, rcOiLen[3], rcOi[3][15];
+};
+
+struct GasResponse {
+  uint8_t action, dialogToken, fragId;
+  bool moreFrags, needComeback;
+  uint16_t status, comebackDelay, queryLen;
+  const uint8_t *query;
+};
+
+struct AnqpGasBuffer {
+  uint8_t data[ANQP_GAS_MAX_BUF];
+  size_t len;
+  uint8_t nextFrag;
+  bool active;
+};
+
+struct AnqpVenue {
+  char lang[4];
+  char name[128];
+};
+
+struct AnqpAuthType {
+  uint8_t indicator;
+  char url[128];
+};
+
+struct AnqpOi {
+  uint8_t len, bytes[15];
+};
+
+struct AnqpRealm {
+  uint8_t encoding;
+  char name[128];
+  uint8_t eapCount, eapMethods[ANQP_MAX_EAP_METHODS];
+};
+
+struct AnqpPlmn {
+  char mcc[4];
+  char mnc[4];
+};
+
+struct AnqpResult {
+  bool hasVenueName, hasNetworkAuth, hasRoaming, hasIpAvail, hasNaiRealm, has3gpp, hasDomain;
+  uint8_t venueGroup, venueType;
+  unsigned venueCount;
+  struct AnqpVenue venues[ANQP_MAX_VENUES];
+  unsigned authCount;
+  struct AnqpAuthType authTypes[ANQP_MAX_AUTH_TYPES];
+  unsigned oiCount;
+  struct AnqpOi ois[ANQP_MAX_OIS];
+  uint8_t ipv4Avail, ipv6Avail;
+  unsigned realmCount;
+  struct AnqpRealm realms[ANQP_MAX_REALMS];
+  unsigned plmnCount;
+  struct AnqpPlmn plmns[ANQP_MAX_PLMNS];
+  unsigned domainCount;
+  char domains[ANQP_MAX_DOMAINS][128];
+};
+
+static const uint16_t anqpRequestedIds[7] = {
+  ANQP_VENUE_NAME,
+  ANQP_NETWORK_AUTH_TYPE,
+  ANQP_ROAMING_CONSORTIUM,
+  ANQP_IP_ADDR_TYPE_AVAILABILITY,
+  ANQP_NAI_REALM,
+  ANQP_3GPP_CELLULAR_NETWORK,
+  ANQP_DOMAIN_NAME
+};
+
+static void anqpCopyStr(char *dst, size_t dstCap, const uint8_t *src, size_t srcLen) {
+  size_t n = srcLen < dstCap - 1 ? srcLen : dstCap - 1;
+  if (n) memcpy(dst, src, n);
+  dst[n] = '\0';
+}
+
+static int anqpParseInterworkingIe(const uint8_t *p, size_t n, struct AnqpBeaconInfo *out) {
+  if (n != 1 && n != 3 && n != 7 && n != 9) return -1;
+  out->hasInterworking = true;
+  out->accessNetworkOptions = p[0];
+  size_t off = 1;
+  if (n == 3 || n == 9) {
+    out->hasVenue = true;
+    out->venueGroup = p[off];
+    out->venueType = p[off + 1];
+    off += 2;
+  }
+  if (n == 7 || n == 9) {
+    out->hasHessid = true;
+    memcpy(out->hessid, p + off, 6);
+  }
+  return 0;
+}
+
+static int anqpParseAdvProtoIe(const uint8_t *p, size_t n, struct AnqpBeaconInfo *out) {
+  if (n < 2) return -1;
+  out->hasAdvProto = true;
+  for (size_t off = 0; off < n;) {
+    if (n - off < 2) return -1;
+    uint8_t info = p[off], protoId = p[off + 1];
+    if (protoId == 221) {
+      if (n - off < 4 || p[off + 2] != 221 || p[off + 3] > n - off - 4) return -1;
+      off += 4u + p[off + 3];
+    } else {
+      if (protoId == ANQP_ACCESS_NETWORK_QUERY) {
+        out->hasAnqp = true;
+        out->anqpPameBi = (info & 0x80) != 0;
+        out->anqpRespLimit = info & 0x7f;
+      }
+      off += 2;
+    }
+  }
+  return 0;
+}
+
+static int anqpParseRoamingConsortiumIe(const uint8_t *p, size_t n, struct AnqpBeaconInfo *out) {
+  if (n < 1) return -1;
+  out->hasRoamingConsortium = true;
+  out->numAnqpOis = p[0];
+  if (n == 1) return 0;
+  uint8_t oi1Len = p[1] & 0x0f, oi2Len = (uint8_t)(p[1] >> 4);
+  if (oi1Len > 15 || oi2Len > 15 || 2u + oi1Len + oi2Len > n) return -1;
+  size_t off = 2;
+  out->rcOiCount = 0;
+  if (oi1Len) {
+    out->rcOiLen[out->rcOiCount] = oi1Len;
+    memcpy(out->rcOi[out->rcOiCount], p + off, oi1Len);
+    out->rcOiCount++;
+    off += oi1Len;
+  }
+  if (oi2Len) {
+    out->rcOiLen[out->rcOiCount] = oi2Len;
+    memcpy(out->rcOi[out->rcOiCount], p + off, oi2Len);
+    out->rcOiCount++;
+    off += oi2Len;
+  }
+  size_t rem = n - off;
+  if (rem > 0) {
+    if (rem > 15 || out->rcOiCount >= 3) return -1;
+    out->rcOiLen[out->rcOiCount] = (uint8_t)rem;
+    memcpy(out->rcOi[out->rcOiCount], p + off, rem);
+    out->rcOiCount++;
+  }
+  return 0;
+}
+
+// Parse IEs 107, 108, 111 from beacon/probe-response IE body (without FCS).
+static void anqpParseBeaconIes(const uint8_t *ies, size_t len, struct AnqpBeaconInfo *out) {
+  memset(out, 0, sizeof(*out));
+  for (size_t p = 0; p + 2 <= len;) {
+    uint8_t id = ies[p], n = ies[p + 1];
+    if (n > len - p - 2) break;
+    if (id == WLAN_EID_INTERWORKING) {
+      struct AnqpBeaconInfo tmp = *out;
+      if (!anqpParseInterworkingIe(ies + p + 2, n, &tmp)) *out = tmp;
+    } else if (id == WLAN_EID_ADV_PROTO) {
+      struct AnqpBeaconInfo tmp = *out;
+      if (!anqpParseAdvProtoIe(ies + p + 2, n, &tmp)) *out = tmp;
+    } else if (id == WLAN_EID_ROAMING_CONSORTIUM) {
+      struct AnqpBeaconInfo tmp = *out;
+      if (!anqpParseRoamingConsortiumIe(ies + p + 2, n, &tmp)) *out = tmp;
+    }
+    p += 2u + n;
+  }
+}
+
+// Build GAS Initial Request (Public Action Cat 4, Action 10) requesting all 7 ANQP elements.
+// Returns MPDU length without FCS, or 0 if arguments/buffer are invalid.
+static size_t anqpBuildGasInitialReq(const uint8_t own[6], const uint8_t bssid[6],
+                                     uint8_t dialogToken, uint8_t *out, size_t cap) {
+  const size_t queryListLen = sizeof(anqpRequestedIds); // 14 bytes (7 x LE16)
+  const size_t queryReqLen = 4u + queryListLen;         // 18 bytes
+  const size_t total = 24u + 3u + 4u + 2u + queryReqLen; // 51 bytes
+  if (!own || !bssid || !out || cap < total) return 0;
+  memset(out, 0, total);
+  out[0] = 0xd0;
+  memcpy(out + 4, bssid, 6);
+  memcpy(out + 10, own, 6);
+  memcpy(out + 16, bssid, 6);
+  out[24] = WLAN_ACTION_PUBLIC;
+  out[25] = WLAN_PA_GAS_INITIAL_REQ;
+  out[26] = dialogToken;
+  out[27] = WLAN_EID_ADV_PROTO;
+  out[28] = 2;
+  out[29] = 0x00;
+  out[30] = ANQP_ACCESS_NETWORK_QUERY;
+  WPA_PUT_LE16(out + 31, (uint16_t)queryReqLen);
+  WPA_PUT_LE16(out + 33, ANQP_QUERY_LIST);
+  WPA_PUT_LE16(out + 35, (uint16_t)queryListLen);
+  for (size_t i = 0; i < 7; i++)
+    WPA_PUT_LE16(out + 37 + i * 2, anqpRequestedIds[i]);
+  return total;
+}
+
+// Build GAS Comeback Request (Public Action Cat 4, Action 12).
+static size_t anqpBuildGasComebackReq(const uint8_t own[6], const uint8_t bssid[6],
+                                      uint8_t dialogToken, uint8_t *out, size_t cap) {
+  const size_t total = 27u;
+  if (!own || !bssid || !out || cap < total) return 0;
+  memset(out, 0, total);
+  out[0] = 0xd0;
+  memcpy(out + 4, bssid, 6);
+  memcpy(out + 10, own, 6);
+  memcpy(out + 16, bssid, 6);
+  out[24] = WLAN_ACTION_PUBLIC;
+  out[25] = WLAN_PA_GAS_COMEBACK_REQ;
+  out[26] = dialogToken;
+  return total;
+}
+
+// Parse GAS Initial Response (Action 11) or GAS Comeback Response (Action 13) with 4-byte FCS.
+static int anqpParseGasResponse(const uint8_t *frame, size_t lenWithFcs,
+                                const uint8_t own[6], const uint8_t bssid[6],
+                                uint8_t dialogToken, bool checkFcs,
+                                struct GasResponse *out) {
+  if (!frame || !own || !bssid || !out || lenWithFcs < 24u + 13u + 4u) return -1;
+  if (frame[0] != 0xd0 || (frame[1] & 0x40)) return -1;
+  if (memcmp(frame + 4, own, 6) || memcmp(frame + 10, bssid, 6) || memcmp(frame + 16, bssid, 6))
+    return -1;
+  size_t end = lenWithFcs - 4u;
+  if (checkFcs && (uint32_t)crc32(0, frame, (uInt)end) != WPA_GET_LE32(frame + end))
+    return -1;
+  if (frame[24] != WLAN_ACTION_PUBLIC || frame[26] != dialogToken) return -1;
+  uint8_t action = frame[25];
+  memset(out, 0, sizeof(*out));
+  out->action = action;
+  out->dialogToken = dialogToken;
+  size_t off = 27;
+  if (action == WLAN_PA_GAS_INITIAL_RESP) {
+    if (end - off < 10) return -1;
+    out->status = WPA_GET_LE16(frame + off); off += 2;
+    out->comebackDelay = WPA_GET_LE16(frame + off); off += 2;
+  } else if (action == WLAN_PA_GAS_COMEBACK_RESP) {
+    if (end - off < 11) return -1;
+    out->status = WPA_GET_LE16(frame + off); off += 2;
+    uint8_t frag = frame[off++];
+    out->fragId = frag & 0x7f;
+    out->moreFrags = (frag & 0x80) != 0;
+    out->comebackDelay = WPA_GET_LE16(frame + off); off += 2;
+  } else {
+    return -1;
+  }
+  if (frame[off] != WLAN_EID_ADV_PROTO || frame[off + 1] != 2 ||
+      frame[off + 3] != ANQP_ACCESS_NETWORK_QUERY)
+    return -1;
+  off += 4;
+  out->queryLen = WPA_GET_LE16(frame + off); off += 2;
+  if (out->queryLen > end - off) return -1;
+  out->query = frame + off;
+  out->needComeback = (action == WLAN_PA_GAS_INITIAL_RESP && out->comebackDelay > 0 && out->queryLen == 0);
+  return 0;
+}
+
+static int anqpGasBufferAppend(struct AnqpGasBuffer *buf, const struct GasResponse *resp) {
+  if (!buf || !resp || (resp->queryLen && !resp->query)) return -1;
+  if (resp->action == WLAN_PA_GAS_COMEBACK_RESP) {
+    if (resp->fragId != buf->nextFrag) return -1;
+    buf->nextFrag++;
+  }
+  if (resp->queryLen > sizeof(buf->data) - buf->len) return -1;
+  if (resp->queryLen) memcpy(buf->data + buf->len, resp->query, resp->queryLen);
+  buf->len += resp->queryLen;
+  buf->active = true;
+  return 0;
+}
+
+static int anqpDecodeVenueName(const uint8_t *p, size_t n, struct AnqpResult *out) {
+  if (n < 2) return -1;
+  out->hasVenueName = true;
+  out->venueGroup = p[0];
+  out->venueType = p[1];
+  for (size_t off = 2; off < n;) {
+    uint8_t dlen = p[off++];
+    if (dlen < 3 || dlen > n - off) return -1;
+    if (out->venueCount < ANQP_MAX_VENUES) {
+      struct AnqpVenue *v = &out->venues[out->venueCount++];
+      size_t l = 3;
+      while (l > 0 && (p[off + l - 1] == ' ' || p[off + l - 1] == '\0')) l--;
+      anqpCopyStr(v->lang, sizeof(v->lang), p + off, l);
+      anqpCopyStr(v->name, sizeof(v->name), p + off + 3, dlen - 3u);
+    }
+    off += dlen;
+  }
+  return 0;
+}
+
+static int anqpDecodeNetworkAuth(const uint8_t *p, size_t n, struct AnqpResult *out) {
+  out->hasNetworkAuth = true;
+  for (size_t off = 0; off < n;) {
+    if (n - off < 3) return -1;
+    uint8_t ind = p[off];
+    uint16_t urlLen = WPA_GET_LE16(p + off + 1);
+    off += 3;
+    if (urlLen > n - off) return -1;
+    if (out->authCount < ANQP_MAX_AUTH_TYPES) {
+      struct AnqpAuthType *a = &out->authTypes[out->authCount++];
+      a->indicator = ind;
+      anqpCopyStr(a->url, sizeof(a->url), p + off, urlLen);
+    }
+    off += urlLen;
+  }
+  return 0;
+}
+
+static int anqpDecodeRoaming(const uint8_t *p, size_t n, struct AnqpResult *out) {
+  out->hasRoaming = true;
+  for (size_t off = 0; off < n;) {
+    uint8_t oiLen = p[off++];
+    if (oiLen == 0 || oiLen > 15 || oiLen > n - off) return -1;
+    if (out->oiCount < ANQP_MAX_OIS) {
+      struct AnqpOi *oi = &out->ois[out->oiCount++];
+      oi->len = oiLen;
+      memcpy(oi->bytes, p + off, oiLen);
+    }
+    off += oiLen;
+  }
+  return 0;
+}
+
+static int anqpDecodeIpAvail(const uint8_t *p, size_t n, struct AnqpResult *out) {
+  if (n < 1) return -1;
+  out->hasIpAvail = true;
+  out->ipv6Avail = p[0] & 0x03;
+  out->ipv4Avail = (uint8_t)((p[0] >> 2) & 0x3f);
+  return 0;
+}
+
+static int anqpDecodeNaiRealm(const uint8_t *p, size_t n, struct AnqpResult *out) {
+  if (n < 2) return -1;
+  out->hasNaiRealm = true;
+  uint16_t count = WPA_GET_LE16(p);
+  size_t off = 2;
+  for (uint16_t i = 0; i < count; i++) {
+    if (n - off < 4) return -1;
+    uint16_t dlen = WPA_GET_LE16(p + off); off += 2;
+    if (dlen < 3 || dlen > n - off) return -1;
+    size_t fEnd = off + dlen;
+    uint8_t encoding = p[off++];
+    uint8_t rlen = p[off++];
+    if (rlen > fEnd - off) return -1;
+    struct AnqpRealm *r = out->realmCount < ANQP_MAX_REALMS ? &out->realms[out->realmCount++] : NULL;
+    if (r) {
+      r->encoding = encoding;
+      anqpCopyStr(r->name, sizeof(r->name), p + off, rlen);
+      r->eapCount = 0;
+    }
+    off += rlen;
+    if (off >= fEnd) return -1;
+    uint8_t eapCount = p[off++];
+    for (uint8_t e = 0; e < eapCount; e++) {
+      if (fEnd - off < 3) return -1;
+      uint8_t elen = p[off++];
+      if (elen < 2 || elen > fEnd - off) return -1;
+      size_t eEnd = off + elen;
+      uint8_t method = p[off++];
+      uint8_t authCount = p[off++];
+      if (r && r->eapCount < ANQP_MAX_EAP_METHODS) r->eapMethods[r->eapCount++] = method;
+      for (uint8_t a = 0; a < authCount; a++) {
+        if (eEnd - off < 2) return -1;
+        uint8_t alen = p[off + 1];
+        if (2u + alen > eEnd - off) return -1;
+        off += 2u + alen;
+      }
+      off = eEnd;
+    }
+    off = fEnd;
+  }
+  return 0;
+}
+
+static bool anqpBcdDigit(uint8_t v, char *ch) {
+  if (v > 9) return false;
+  *ch = (char)('0' + v);
+  return true;
+}
+
+static int anqpDecode3gpp(const uint8_t *p, size_t n, struct AnqpResult *out) {
+  if (n < 2) return -1;
+  uint8_t udhl = p[1];
+  if (udhl > n - 2) return -1;
+  out->has3gpp = true;
+  size_t off = 2, end = 2u + udhl;
+  while (off + 2 <= end) {
+    uint8_t iei = p[off], ielen = p[off + 1];
+    off += 2;
+    if (ielen > end - off) return -1;
+    if (iei == 0 && ielen >= 1) {
+      uint8_t numPlmns = p[off];
+      if (1u + (size_t)numPlmns * 3u > ielen) return -1;
+      for (uint8_t i = 0; i < numPlmns; i++) {
+        const uint8_t *b = p + off + 1 + i * 3;
+        char c0, c1, c2, m0, m1, m2;
+        if (!anqpBcdDigit(b[0] & 0x0f, &c0) || !anqpBcdDigit(b[0] >> 4, &c1) ||
+            !anqpBcdDigit(b[1] & 0x0f, &c2) || !anqpBcdDigit(b[2] & 0x0f, &m0) ||
+            !anqpBcdDigit(b[2] >> 4, &m1))
+          return -1;
+        uint8_t hi = (uint8_t)(b[1] >> 4);
+        if (hi != 0x0f && !anqpBcdDigit(hi, &m2)) return -1;
+        if (out->plmnCount < ANQP_MAX_PLMNS) {
+          struct AnqpPlmn *pl = &out->plmns[out->plmnCount++];
+          pl->mcc[0] = c0; pl->mcc[1] = c1; pl->mcc[2] = c2; pl->mcc[3] = '\0';
+          pl->mnc[0] = m0; pl->mnc[1] = m1;
+          if (hi == 0x0f) { pl->mnc[2] = '\0'; }
+          else { pl->mnc[2] = m2; pl->mnc[3] = '\0'; }
+        }
+      }
+    }
+    off += ielen;
+  }
+  return 0;
+}
+
+static int anqpDecodeDomain(const uint8_t *p, size_t n, struct AnqpResult *out) {
+  out->hasDomain = true;
+  for (size_t off = 0; off < n;) {
+    uint8_t dlen = p[off++];
+    if (dlen > n - off) return -1;
+    if (out->domainCount < ANQP_MAX_DOMAINS)
+      anqpCopyStr(out->domains[out->domainCount++], sizeof(out->domains[0]), p + off, dlen);
+    off += dlen;
+  }
+  return 0;
+}
+
+static int anqpDecodePayload(const uint8_t *data, size_t len, struct AnqpResult *out) {
+  memset(out, 0, sizeof(*out));
+  for (size_t off = 0; off < len;) {
+    if (len - off < 4) return -1;
+    uint16_t infoId = WPA_GET_LE16(data + off);
+    uint16_t elemLen = WPA_GET_LE16(data + off + 2);
+    off += 4;
+    if (elemLen > len - off) return -1;
+    const uint8_t *body = data + off;
+    int r = 0;
+    switch (infoId) {
+      case ANQP_VENUE_NAME: r = anqpDecodeVenueName(body, elemLen, out); break;
+      case ANQP_NETWORK_AUTH_TYPE: r = anqpDecodeNetworkAuth(body, elemLen, out); break;
+      case ANQP_ROAMING_CONSORTIUM: r = anqpDecodeRoaming(body, elemLen, out); break;
+      case ANQP_IP_ADDR_TYPE_AVAILABILITY: r = anqpDecodeIpAvail(body, elemLen, out); break;
+      case ANQP_NAI_REALM: r = anqpDecodeNaiRealm(body, elemLen, out); break;
+      case ANQP_3GPP_CELLULAR_NETWORK: r = anqpDecode3gpp(body, elemLen, out); break;
+      case ANQP_DOMAIN_NAME: r = anqpDecodeDomain(body, elemLen, out); break;
+      default: break; // Skip unrecognized/vendor elements cleanly.
+    }
+    if (r) return -1;
+    off += elemLen;
+  }
+  return 0;
+}
+
+static const char *anqpIpv4Name(uint8_t v) {
+  switch (v) {
+    case 0: return "not_available";
+    case 1: return "public";
+    case 2: return "port_restricted";
+    case 3: return "single_nat";
+    case 4: return "double_nat";
+    case 5: return "port_restricted_single_nat";
+    case 6: return "port_restricted_double_nat";
+    case 7: return "unknown";
+    default: return "reserved";
+  }
+}
+
+static const char *anqpIpv6Name(uint8_t v) {
+  switch (v) {
+    case 0: return "not_available";
+    case 1: return "available";
+    case 2: return "unknown";
+    default: return "reserved";
+  }
+}
+
+static const char *anqpAuthTypeName(uint8_t v) {
+  switch (v) {
+    case 0: return "terms_acceptance";
+    case 1: return "online_enrollment";
+    case 2: return "http_https_redirect";
+    case 3: return "dns_redirect";
+    default: return "reserved";
+  }
+}
+
+static void anqpPrintOiHex(const uint8_t *oi, uint8_t len) {
+  for (uint8_t i = 0; i < len; i++) printf("%02x", oi[i]);
+}
+
+static void anqpPrintSummary(const uint8_t bssid[6], const struct AnqpBeaconInfo *bi,
+                             const struct AnqpResult *r) {
+  printf("anqp bssid=%02x:%02x:%02x:%02x:%02x:%02x", bssid[0], bssid[1], bssid[2],
+         bssid[3], bssid[4], bssid[5]);
+  if (bi && bi->hasInterworking) {
+    printf(" interworking=type:%u internet:%u asra:%u esr:%u uesa:%u",
+           bi->accessNetworkOptions & 0x0f, (bi->accessNetworkOptions >> 4) & 1,
+           (bi->accessNetworkOptions >> 5) & 1, (bi->accessNetworkOptions >> 6) & 1,
+           (bi->accessNetworkOptions >> 7) & 1);
+    if (bi->hasHessid)
+      printf(" hessid=%02x:%02x:%02x:%02x:%02x:%02x", bi->hessid[0], bi->hessid[1],
+             bi->hessid[2], bi->hessid[3], bi->hessid[4], bi->hessid[5]);
+  }
+  if (bi && bi->hasAdvProto) printf(" anqp=%s", bi->hasAnqp ? "yes" : "no");
+  if (bi && bi->hasRoamingConsortium) {
+    printf(" beacon_ois=%u", bi->numAnqpOis);
+    for (unsigned i = 0; i < bi->rcOiCount; i++) {
+      putchar(i ? ',' : '=');
+      anqpPrintOiHex(bi->rcOi[i], bi->rcOiLen[i]);
+    }
+  }
+  putchar('\n');
+  if (!r) return;
+  if (r->hasVenueName) {
+    printf("  venue group=%u type=%u", r->venueGroup, r->venueType);
+    for (unsigned i = 0; i < r->venueCount; i++)
+      printf(" [%s]=\"%s\"", r->venues[i].lang, r->venues[i].name);
+    putchar('\n');
+  }
+  if (r->hasNetworkAuth) {
+    for (unsigned i = 0; i < r->authCount; i++)
+      printf("  auth type=%s url=\"%s\"\n", anqpAuthTypeName(r->authTypes[i].indicator),
+             r->authTypes[i].url);
+  }
+  if (r->hasRoaming && r->oiCount) {
+    fputs("  roaming_consortium=", stdout);
+    for (unsigned i = 0; i < r->oiCount; i++) {
+      if (i) putchar(',');
+      anqpPrintOiHex(r->ois[i].bytes, r->ois[i].len);
+    }
+    putchar('\n');
+  }
+  if (r->hasIpAvail)
+    printf("  ip_availability ipv4=%s ipv6=%s\n", anqpIpv4Name(r->ipv4Avail), anqpIpv6Name(r->ipv6Avail));
+  if (r->hasNaiRealm && r->realmCount) {
+    for (unsigned i = 0; i < r->realmCount; i++) {
+      printf("  nai_realm=\"%s\" eap=", r->realms[i].name);
+      for (unsigned e = 0; e < r->realms[i].eapCount; e++)
+        printf("%s%u", e ? "," : "", r->realms[i].eapMethods[e]);
+      putchar('\n');
+    }
+  }
+  if (r->has3gpp && r->plmnCount) {
+    fputs("  3gpp_plmns=", stdout);
+    for (unsigned i = 0; i < r->plmnCount; i++)
+      printf("%s%s-%s", i ? "," : "", r->plmns[i].mcc, r->plmns[i].mnc);
+    putchar('\n');
+  }
+  if (r->hasDomain && r->domainCount) {
+    fputs("  domains=", stdout);
+    for (unsigned i = 0; i < r->domainCount; i++)
+      printf("%s%s", i ? "," : "", r->domains[i]);
+    putchar('\n');
+  }
+}
+
+static void anqpPrintJson(const uint8_t bssid[6], const struct AnqpBeaconInfo *bi,
+                          const struct AnqpResult *r) {
+  printf("{\"type\":\"anqp\",\"bssid\":\"%02x:%02x:%02x:%02x:%02x:%02x\"",
+         bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5]);
+  printf(",\"interworking\":%s,\"anqp_advertised\":%s",
+         (bi && bi->hasInterworking) ? "true" : "false",
+         (bi && bi->hasAnqp) ? "true" : "false");
+  if (bi && bi->hasInterworking)
+    printf(",\"access_network_type\":%u,\"internet\":%s",
+           bi->accessNetworkOptions & 0x0f, (bi->accessNetworkOptions & 0x10) ? "true" : "false");
+  fputs(",\"venues\":[", stdout);
+  if (r) for (unsigned i = 0; i < r->venueCount; i++) {
+    if (i) putchar(',');
+    fputs("{\"lang\":", stdout);
+    jsonPrintEscaped((const uint8_t *)r->venues[i].lang, strlen(r->venues[i].lang));
+    fputs(",\"name\":", stdout);
+    jsonPrintEscaped((const uint8_t *)r->venues[i].name, strlen(r->venues[i].name));
+    putchar('}');
+  }
+  fputs("],\"network_auth\":[", stdout);
+  if (r) for (unsigned i = 0; i < r->authCount; i++) {
+    if (i) putchar(',');
+    printf("{\"type\":\"%s\",\"url\":", anqpAuthTypeName(r->authTypes[i].indicator));
+    jsonPrintEscaped((const uint8_t *)r->authTypes[i].url, strlen(r->authTypes[i].url));
+    putchar('}');
+  }
+  fputs("],\"roaming_consortium\":[", stdout);
+  if (r) for (unsigned i = 0; i < r->oiCount; i++) {
+    if (i) putchar(',');
+    putchar('"'); anqpPrintOiHex(r->ois[i].bytes, r->ois[i].len); putchar('"');
+  }
+  putchar(']');
+  if (r && r->hasIpAvail)
+    printf(",\"ipv4\":\"%s\",\"ipv6\":\"%s\"", anqpIpv4Name(r->ipv4Avail), anqpIpv6Name(r->ipv6Avail));
+  fputs(",\"nai_realms\":[", stdout);
+  if (r) for (unsigned i = 0; i < r->realmCount; i++) {
+    if (i) putchar(',');
+    fputs("{\"realm\":", stdout);
+    jsonPrintEscaped((const uint8_t *)r->realms[i].name, strlen(r->realms[i].name));
+    fputs(",\"eap_methods\":[", stdout);
+    for (unsigned e = 0; e < r->realms[i].eapCount; e++)
+      printf("%s%u", e ? "," : "", r->realms[i].eapMethods[e]);
+    fputs("]}", stdout);
+  }
+  fputs("],\"plmns\":[", stdout);
+  if (r) for (unsigned i = 0; i < r->plmnCount; i++) {
+    if (i) putchar(',');
+    printf("\"%s-%s\"", r->plmns[i].mcc, r->plmns[i].mnc);
+  }
+  fputs("],\"domains\":[", stdout);
+  if (r) for (unsigned i = 0; i < r->domainCount; i++) {
+    if (i) putchar(',');
+    jsonPrintEscaped((const uint8_t *)r->domains[i], strlen(r->domains[i]));
+  }
+  fputs("]}\n", stdout);
+}
+
+// ---------------- 802.11z TDLS (Tunneled Direct Link Setup) ----------------
+
+enum {
+  TDLS_RFTYPE = 2,
+  TDLS_CAT_ACTION = 12,
+  TDLS_MIC_LEN = 16,
+  TDLS_DEFAULT_LIFETIME_SEC = 43200,
+  TDLS_MAX_IE_LEN = 80
+};
+
+static const uint8_t tdlsSnapHdr[8] = {0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00, 0x89, 0x0d};
+
+enum TdlsState {
+  TDLS_IDLE = 0,
+  TDLS_SETUP_SENT = 1,
+  TDLS_SETUP_RESP_SENT = 2,
+  TDLS_ACTIVE = 3
+};
+
+struct TdlsPeer {
+  bool enabled, active, initiator, tpkSet, discoverySeen;
+  enum TdlsState state;
+  uint8_t bssid[6], ownMac[6], peerMac[6], dialogToken;
+  uint8_t inonce[32], rnonce[32];
+  struct {
+    uint8_t kck[16];
+    uint8_t tk[16];
+  } tpk;
+  uint8_t ownRsn[22];
+  size_t ownRsnLen;
+  uint8_t peerRsn[TDLS_MAX_IE_LEN];
+  size_t peerRsnLen;
+  uint32_t lifetimeSec;
+  uint64_t txPn, rxPn[8];
+  uint16_t txSeq[8];
+  uint8_t pendingTx[512];
+  size_t pendingTxLen;
+  bool pendingTxDirect;
+};
+
+struct TdlsParsedFrame {
+  uint8_t category, action, dialogToken;
+  uint16_t statusOrReason, capability;
+  const uint8_t *rsnIe, *ftie, *timeoutIe, *linkIdIe;
+  size_t rsnLen, ftieLen, timeoutLen, linkIdLen;
+};
+
+static void tdlsClearPeer(struct TdlsPeer *p) {
+  if (p) forced_memzero(p, sizeof(*p));
+}
+
+struct WpaSession;
+static void tdlsInitSession(struct WpaSession *w);
+
+static bool tdlsMicEqual(const uint8_t a[TDLS_MIC_LEN], const uint8_t b[TDLS_MIC_LEN]) {
+  uint8_t diff = 0;
+  for (size_t i = 0; i < TDLS_MIC_LEN; i++) diff |= (uint8_t)(a[i] ^ b[i]);
+  return diff == 0;
+}
+
+// IEEE 802.11z / 802.11-2020 §12.7.9.2 (matches wpa_supplicant rsn_supp/tdls.c:470):
+// TPK-Key-Input = SHA-256(min(SNonce, ANonce) || max(SNonce, ANonce))
+// TPK = KDF-SHA256-256(TPK-Key-Input, "TDLS PMK", min(MAC_I, MAC_R) || max(MAC_I, MAC_R) || BSSID)
+// Note: CCMP-128 uses 256 bits (16B TPK-KCK + 16B TPK-TK); 384 bits was only for TKIP.
+static int tdlsDeriveTpk(const uint8_t inonce[32], const uint8_t rnonce[32],
+                         const uint8_t macA[6], const uint8_t macB[6], const uint8_t bssid[6],
+                         uint8_t kckOut[16], uint8_t tkOut[16]) {
+  if (!inonce || !rnonce || !macA || !macB || !bssid || !kckOut || !tkOut) return -1;
+  uint8_t keyInput[32], ctx[18], tpk[32];
+  const uint8_t *nonces[2];
+  size_t lens[2] = {32, 32};
+  if (memcmp(inonce, rnonce, 32) < 0) {
+    nonces[0] = inonce; nonces[1] = rnonce;
+  } else {
+    nonces[0] = rnonce; nonces[1] = inonce;
+  }
+  int res = -1;
+  if (!sha256_vector(2, nonces, lens, keyInput)) {
+    if (memcmp(macA, macB, 6) < 0) {
+      memcpy(ctx, macA, 6); memcpy(ctx + 6, macB, 6);
+    } else {
+      memcpy(ctx, macB, 6); memcpy(ctx + 6, macA, 6);
+    }
+    memcpy(ctx + 12, bssid, 6);
+    if (!sha256_prf(keyInput, sizeof(keyInput), "TDLS PMK", ctx, sizeof(ctx), tpk, sizeof(tpk))) {
+      memcpy(kckOut, tpk, 16);
+      memcpy(tkOut, tpk + 16, 16);
+      res = 0;
+    }
+  }
+  forced_memzero(keyInput, sizeof(keyInput));
+  forced_memzero(tpk, sizeof(tpk));
+  return res;
+}
+
+// AES-CMAC-128 FTIE MIC for Setup Response (transSeq=2) and Setup Confirm (transSeq=3).
+static int tdlsFtMic(const uint8_t kck[16], uint8_t transSeq, const uint8_t *lnkid,
+                     const uint8_t *rsne, size_t rsneLen, const uint8_t *timeoutIe,
+                     const uint8_t *ftie, size_t ftieLen, uint8_t micOut[TDLS_MIC_LEN]) {
+  if (!kck || !lnkid || !rsne || rsneLen < 2 || !timeoutIe || !ftie || !micOut) return -1;
+  if (lnkid[0] != WLAN_EID_LINK_ID || lnkid[1] != 18) return -1;
+  if (timeoutIe[0] != WLAN_EID_TIMEOUT_INTERVAL || timeoutIe[1] != 5) return -1;
+  if (ftie[0] != WLAN_EID_FAST_BSS_TRANSITION || ftie[1] < 82 ||
+      ftieLen != 2u + ftie[1] || ftieLen > 257) return -1;
+  uint8_t ftieZero[257];
+  memcpy(ftieZero, ftie, ftieLen);
+  memset(ftieZero + 4, 0, TDLS_MIC_LEN);
+  const uint8_t *addr[7] = {lnkid + 8, lnkid + 14, &transSeq, lnkid, rsne, timeoutIe, ftieZero};
+  size_t lens[7] = {6, 6, 1, 20, rsneLen, 7, ftieLen};
+  int r = omac1_aes_128_vector(kck, 7, addr, lens, micOut);
+  forced_memzero(ftieZero, ftieLen);
+  return r;
+}
+
+// AES-CMAC-128 FTIE MIC for TDLS Teardown (transSeq=4).
+static int tdlsTeardownMic(const uint8_t kck[16], uint16_t reasonCode, uint8_t dialogToken,
+                           const uint8_t *lnkid, const uint8_t *ftie, size_t ftieLen,
+                           uint8_t micOut[TDLS_MIC_LEN]) {
+  if (!kck || !lnkid || !ftie || !micOut) return -1;
+  if (lnkid[0] != WLAN_EID_LINK_ID || lnkid[1] != 18) return -1;
+  if (ftie[0] != WLAN_EID_FAST_BSS_TRANSITION || ftie[1] < 82 ||
+      ftieLen != 2u + ftie[1] || ftieLen > 257) return -1;
+  uint8_t rcode[2], tseq = 4, ftieZero[257];
+  WPA_PUT_LE16(rcode, reasonCode);
+  memcpy(ftieZero, ftie, ftieLen);
+  memset(ftieZero + 4, 0, TDLS_MIC_LEN);
+  const uint8_t *addr[5] = {lnkid, rcode, &dialogToken, &tseq, ftieZero};
+  size_t lens[5] = {20, 2, 1, 1, ftieLen};
+  int r = omac1_aes_128_vector(kck, 5, addr, lens, micOut);
+  forced_memzero(ftieZero, ftieLen);
+  return r;
+}
+
+static size_t tdlsBuildRsnIe(uint8_t out[22]) {
+  // CCMP-128 pairwise, No-Group-Addressed (00:0f:ac:7), TPK Handshake AKM (00:0f:ac:7).
+  out[0] = WLAN_EID_RSN;
+  out[1] = 20;
+  WPA_PUT_LE16(out + 2, 1);
+  out[4] = 0x00; out[5] = 0x0f; out[6] = 0xac; out[7] = 0x07;
+  WPA_PUT_LE16(out + 8, 1);
+  out[10] = 0x00; out[11] = 0x0f; out[12] = 0xac; out[13] = 0x04;
+  WPA_PUT_LE16(out + 14, 1);
+  out[16] = 0x00; out[17] = 0x0f; out[18] = 0xac; out[19] = 0x07;
+  uint16_t caps = WPA_CAPABILITY_PEERKEY_ENABLED | (RSN_NUM_REPLAY_COUNTERS_16 << 2);
+  WPA_PUT_LE16(out + 20, caps);
+  return 22;
+}
+
+static size_t tdlsBuildLinkIdIe(const uint8_t bssid[6], const uint8_t initSta[6],
+                                const uint8_t respSta[6], uint8_t out[20]) {
+  out[0] = WLAN_EID_LINK_ID;
+  out[1] = 18;
+  memcpy(out + 2, bssid, 6);
+  memcpy(out + 8, initSta, 6);
+  memcpy(out + 14, respSta, 6);
+  return 20;
+}
+
+static size_t tdlsBuildTimeoutIe(uint32_t lifetimeSec, uint8_t out[7]) {
+  out[0] = WLAN_EID_TIMEOUT_INTERVAL;
+  out[1] = 5;
+  out[2] = 2; // Key Lifetime Interval
+  WPA_PUT_LE32(out + 3, lifetimeSec ? lifetimeSec : TDLS_DEFAULT_LIFETIME_SEC);
+  return 7;
+}
+
+static size_t tdlsBuildFtie(const uint8_t anonce[32], const uint8_t snonce[32], uint8_t out[84]) {
+  memset(out, 0, 84);
+  out[0] = WLAN_EID_FAST_BSS_TRANSITION;
+  out[1] = 82;
+  if (anonce) memcpy(out + 20, anonce, 32);
+  if (snonce) memcpy(out + 52, snonce, 32);
+  return 84;
+}
+
+// Encapsulated TDLS Discovery Request (sent via AP with LLC/SNAP 0x890d).
+static size_t tdlsBuildDiscoveryReq(const uint8_t bssid[6], const uint8_t initSta[6],
+                                    const uint8_t respSta[6], uint8_t dialogToken,
+                                    uint8_t *out, size_t cap) {
+  const size_t total = 8u + 3u + 1u + 20u;
+  if (!bssid || !initSta || !respSta || !out || cap < total) return 0;
+  memcpy(out, tdlsSnapHdr, 8);
+  out[8] = TDLS_RFTYPE;
+  out[9] = TDLS_CAT_ACTION;
+  out[10] = WLAN_TDLS_DISCOVERY_REQUEST;
+  out[11] = dialogToken;
+  tdlsBuildLinkIdIe(bssid, initSta, respSta, out + 12);
+  return total;
+}
+
+// Direct Public Action TDLS Discovery Response (ToDS=0/FromDS=0, Cat 4 Action 14, no FCS).
+static size_t tdlsBuildDiscoveryResp(const uint8_t bssid[6], const uint8_t initSta[6],
+                                     const uint8_t respSta[6], uint8_t dialogToken,
+                                     uint8_t *out, size_t cap) {
+  const size_t total = 24u + 3u + 2u + 20u;
+  if (!bssid || !initSta || !respSta || !out || cap < total) return 0;
+  memset(out, 0, total);
+  out[0] = 0xd0;
+  memcpy(out + 4, initSta, 6);
+  memcpy(out + 10, respSta, 6);
+  memcpy(out + 16, bssid, 6);
+  out[24] = WLAN_ACTION_PUBLIC;
+  out[25] = WLAN_TDLS_DISCOVERY_RESPONSE;
+  out[26] = dialogToken;
+  WPA_PUT_LE16(out + 27, 0x0431); // Capability (ESS | Privacy | ShortSlot)
+  tdlsBuildLinkIdIe(bssid, initSta, respSta, out + 29);
+  return total;
+}
+
+static size_t tdlsBuildSetupReq(struct TdlsPeer *p, uint8_t *out, size_t cap) {
+  const uint8_t ratesIe[] = {WLAN_EID_SUPP_RATES, 8, 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c};
+  const size_t total = 8u + 3u + 1u + 2u + sizeof(ratesIe) + 22u + 84u + 7u + 20u;
+  if (!p || !out || cap < total) return 0;
+  size_t off = 0;
+  memcpy(out + off, tdlsSnapHdr, 8); off += 8;
+  out[off++] = TDLS_RFTYPE;
+  out[off++] = TDLS_CAT_ACTION;
+  out[off++] = WLAN_TDLS_SETUP_REQUEST;
+  out[off++] = p->dialogToken;
+  WPA_PUT_LE16(out + off, 0x0431); off += 2;
+  memcpy(out + off, ratesIe, sizeof(ratesIe)); off += sizeof(ratesIe);
+  p->ownRsnLen = tdlsBuildRsnIe(p->ownRsn);
+  memcpy(out + off, p->ownRsn, p->ownRsnLen); off += p->ownRsnLen;
+  off += tdlsBuildFtie(NULL, p->inonce, out + off);
+  off += tdlsBuildTimeoutIe(p->lifetimeSec, out + off);
+  off += tdlsBuildLinkIdIe(p->bssid, p->ownMac, p->peerMac, out + off);
+  p->initiator = true;
+  p->state = TDLS_SETUP_SENT;
+  return off;
+}
+
+static size_t tdlsBuildSetupResp(struct TdlsPeer *p, uint16_t statusCode, uint8_t *out, size_t cap) {
+  const uint8_t ratesIe[] = {WLAN_EID_SUPP_RATES, 8, 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c};
+  const size_t total = 8u + 3u + 2u + 1u + 2u + sizeof(ratesIe) + 22u + 84u + 7u + 20u;
+  if (!p || !out || cap < total) return 0;
+  if (statusCode == 0 && !p->tpkSet) {
+    if (tdlsDeriveTpk(p->inonce, p->rnonce, p->peerMac, p->ownMac, p->bssid, p->tpk.kck, p->tpk.tk))
+      return 0;
+    p->tpkSet = true;
+  }
+  size_t off = 0;
+  memcpy(out + off, tdlsSnapHdr, 8); off += 8;
+  out[off++] = TDLS_RFTYPE;
+  out[off++] = TDLS_CAT_ACTION;
+  out[off++] = WLAN_TDLS_SETUP_RESPONSE;
+  WPA_PUT_LE16(out + off, statusCode); off += 2;
+  out[off++] = p->dialogToken;
+  WPA_PUT_LE16(out + off, 0x0431); off += 2;
+  memcpy(out + off, ratesIe, sizeof(ratesIe)); off += sizeof(ratesIe);
+  size_t rsnOff = off;
+  p->ownRsnLen = tdlsBuildRsnIe(p->ownRsn);
+  memcpy(out + off, p->ownRsn, p->ownRsnLen); off += p->ownRsnLen;
+  size_t ftieOff = off;
+  off += tdlsBuildFtie(p->rnonce, p->inonce, out + off);
+  size_t tmoOff = off;
+  off += tdlsBuildTimeoutIe(p->lifetimeSec, out + off);
+  size_t lnkOff = off;
+  off += tdlsBuildLinkIdIe(p->bssid, p->peerMac, p->ownMac, out + off);
+  if (statusCode == 0 &&
+      tdlsFtMic(p->tpk.kck, 2, out + lnkOff, out + rsnOff, p->ownRsnLen,
+                out + tmoOff, out + ftieOff, 84, out + ftieOff + 4)) {
+    forced_memzero(&p->tpk, sizeof(p->tpk));
+    p->tpkSet = false;
+    return 0;
+  }
+  p->initiator = false;
+  p->state = statusCode == 0 ? TDLS_SETUP_RESP_SENT : TDLS_IDLE;
+  return off;
+}
+
+static size_t tdlsBuildSetupConfirm(struct TdlsPeer *p, uint16_t statusCode, uint8_t *out, size_t cap) {
+  const size_t total = 8u + 3u + 2u + 1u + 22u + 84u + 7u + 20u;
+  if (!p || !out || cap < total || (statusCode == 0 && !p->tpkSet)) return 0;
+  size_t off = 0;
+  memcpy(out + off, tdlsSnapHdr, 8); off += 8;
+  out[off++] = TDLS_RFTYPE;
+  out[off++] = TDLS_CAT_ACTION;
+  out[off++] = WLAN_TDLS_SETUP_CONFIRM;
+  WPA_PUT_LE16(out + off, statusCode); off += 2;
+  out[off++] = p->dialogToken;
+  size_t rsnOff = off;
+  if (!p->ownRsnLen) p->ownRsnLen = tdlsBuildRsnIe(p->ownRsn);
+  memcpy(out + off, p->ownRsn, p->ownRsnLen); off += p->ownRsnLen;
+  size_t ftieOff = off;
+  off += tdlsBuildFtie(p->rnonce, p->inonce, out + off);
+  size_t tmoOff = off;
+  off += tdlsBuildTimeoutIe(p->lifetimeSec, out + off);
+  size_t lnkOff = off;
+  off += tdlsBuildLinkIdIe(p->bssid, p->ownMac, p->peerMac, out + off);
+  if (statusCode == 0 &&
+      tdlsFtMic(p->tpk.kck, 3, out + lnkOff, p->peerRsnLen ? p->peerRsn : out + rsnOff,
+                p->peerRsnLen ? p->peerRsnLen : p->ownRsnLen,
+                out + tmoOff, out + ftieOff, 84, out + ftieOff + 4))
+    return 0;
+  return off;
+}
+
+static size_t tdlsBuildTeardown(const struct TdlsPeer *p, uint16_t reasonCode, uint8_t *out, size_t cap) {
+  const size_t base = 8u + 3u + 2u + 20u;
+  const size_t total = base + (p && p->tpkSet ? 84u : 0u);
+  if (!p || !out || cap < total) return 0;
+  const uint8_t *initSta = p->initiator ? p->ownMac : p->peerMac;
+  const uint8_t *respSta = p->initiator ? p->peerMac : p->ownMac;
+  size_t off = 0;
+  memcpy(out + off, tdlsSnapHdr, 8); off += 8;
+  out[off++] = TDLS_RFTYPE;
+  out[off++] = TDLS_CAT_ACTION;
+  out[off++] = WLAN_TDLS_TEARDOWN;
+  WPA_PUT_LE16(out + off, reasonCode); off += 2;
+  size_t lnkOff = off;
+  off += tdlsBuildLinkIdIe(p->bssid, initSta, respSta, out + off);
+  if (p->tpkSet) {
+    size_t ftieOff = off;
+    off += tdlsBuildFtie(p->rnonce, p->inonce, out + off);
+    if (tdlsTeardownMic(p->tpk.kck, reasonCode, p->dialogToken,
+                        out + lnkOff, out + ftieOff, 84, out + ftieOff + 4))
+      return 0;
+  }
+  return off;
+}
+
+static void tdlsScanIes(const uint8_t *ies, size_t len, struct TdlsParsedFrame *out) {
+  for (size_t p = 0; p + 2 <= len;) {
+    uint8_t id = ies[p], n = ies[p + 1];
+    if (n > len - p - 2) break;
+    if (id == WLAN_EID_RSN && !out->rsnIe) { out->rsnIe = ies + p; out->rsnLen = 2u + n; }
+    else if (id == WLAN_EID_FAST_BSS_TRANSITION && !out->ftie) { out->ftie = ies + p; out->ftieLen = 2u + n; }
+    else if (id == WLAN_EID_TIMEOUT_INTERVAL && !out->timeoutIe) { out->timeoutIe = ies + p; out->timeoutLen = 2u + n; }
+    else if (id == WLAN_EID_LINK_ID && !out->linkIdIe) { out->linkIdIe = ies + p; out->linkIdLen = 2u + n; }
+    p += 2u + n;
+  }
+}
+
+static int tdlsParseEncapFrame(const uint8_t *payload, size_t len, struct TdlsParsedFrame *out) {
+  if (!payload || !out || len < 12) return -1;
+  if (memcmp(payload, tdlsSnapHdr, 8) || payload[8] != TDLS_RFTYPE || payload[9] != TDLS_CAT_ACTION)
+    return -1;
+  memset(out, 0, sizeof(*out));
+  out->category = payload[9];
+  out->action = payload[10];
+  size_t off = 11;
+  switch (out->action) {
+    case WLAN_TDLS_SETUP_REQUEST:
+      if (len - off < 3) return -1;
+      out->dialogToken = payload[off++];
+      out->capability = WPA_GET_LE16(payload + off); off += 2;
+      break;
+    case WLAN_TDLS_SETUP_RESPONSE:
+      if (len - off < 5) return -1;
+      out->statusOrReason = WPA_GET_LE16(payload + off); off += 2;
+      out->dialogToken = payload[off++];
+      out->capability = WPA_GET_LE16(payload + off); off += 2;
+      break;
+    case WLAN_TDLS_SETUP_CONFIRM:
+      if (len - off < 3) return -1;
+      out->statusOrReason = WPA_GET_LE16(payload + off); off += 2;
+      out->dialogToken = payload[off++];
+      break;
+    case WLAN_TDLS_TEARDOWN:
+      if (len - off < 2) return -1;
+      out->statusOrReason = WPA_GET_LE16(payload + off); off += 2;
+      break;
+    case WLAN_TDLS_DISCOVERY_REQUEST:
+      if (len - off < 1) return -1;
+      out->dialogToken = payload[off++];
+      break;
+    default:
+      return -1;
+  }
+  tdlsScanIes(payload + off, len - off, out);
+  return 0;
+}
+
+static int tdlsParseDiscoveryResp(const uint8_t *frame, size_t lenWithFcs,
+                                  const uint8_t own[6], const uint8_t bssid[6],
+                                  bool checkFcs, struct TdlsParsedFrame *out) {
+  if (!frame || !own || !bssid || !out || lenWithFcs < 24u + 5u + 20u + 4u) return -1;
+  if (frame[0] != 0xd0 || (frame[1] & 0x43) != 0) return -1; // ToDS=0, FromDS=0, unprotected
+  if (memcmp(frame + 4, own, 6) || memcmp(frame + 16, bssid, 6)) return -1;
+  size_t end = lenWithFcs - 4u;
+  if (checkFcs && (uint32_t)crc32(0, frame, (uInt)end) != WPA_GET_LE32(frame + end)) return -1;
+  if (frame[24] != WLAN_ACTION_PUBLIC || frame[25] != WLAN_TDLS_DISCOVERY_RESPONSE) return -1;
+  memset(out, 0, sizeof(*out));
+  out->category = frame[24];
+  out->action = frame[25];
+  out->dialogToken = frame[26];
+  out->capability = WPA_GET_LE16(frame + 27);
+  tdlsScanIes(frame + 29, end - 29u, out);
+  if (!out->linkIdIe || out->linkIdLen != 20) return -1;
+  return 0;
+}
+
+static bool tdlsLinkIdMatches(const uint8_t *lnkid, size_t len, const uint8_t bssid[6],
+                              const uint8_t initSta[6], const uint8_t respSta[6]) {
+  return lnkid && len == 20 && lnkid[0] == WLAN_EID_LINK_ID && lnkid[1] == 18 &&
+         !memcmp(lnkid + 2, bssid, 6) && !memcmp(lnkid + 8, initSta, 6) && !memcmp(lnkid + 14, respSta, 6);
+}
+
+// Process a received encapsulated TDLS Action frame; queues response into p->pendingTx if needed.
+// Returns 1 on valid state transition, 0 if ignored/rejected.
+static int tdlsProcessEncapFrame(struct TdlsPeer *p, const uint8_t *srcMac,
+                                 const uint8_t *payload, size_t len) {
+  struct TdlsParsedFrame f;
+  if (!p || !srcMac || memcmp(srcMac, p->peerMac, 6) || tdlsParseEncapFrame(payload, len, &f))
+    return 0;
+  if (f.action == WLAN_TDLS_DISCOVERY_REQUEST) {
+    if (!tdlsLinkIdMatches(f.linkIdIe, f.linkIdLen, p->bssid, p->peerMac, p->ownMac)) return 0;
+    size_t n = tdlsBuildDiscoveryResp(p->bssid, p->peerMac, p->ownMac, f.dialogToken,
+                                      p->pendingTx, sizeof(p->pendingTx));
+    if (!n) return 0;
+    p->pendingTxLen = n;
+    p->pendingTxDirect = true;
+    return 1;
+  }
+  if (f.action == WLAN_TDLS_SETUP_REQUEST) {
+    if (!f.rsnIe || f.rsnLen > TDLS_MAX_IE_LEN || !f.ftie || f.ftieLen < 84 ||
+        !f.timeoutIe || f.timeoutLen != 7 ||
+        !tdlsLinkIdMatches(f.linkIdIe, f.linkIdLen, p->bssid, p->peerMac, p->ownMac))
+      return 0;
+    if (os_get_random(p->rnonce, 32)) return 0;
+    p->dialogToken = f.dialogToken;
+    memcpy(p->inonce, f.ftie + 52, 32);
+    memcpy(p->peerRsn, f.rsnIe, f.rsnLen);
+    p->peerRsnLen = f.rsnLen;
+    p->lifetimeSec = WPA_GET_LE32(f.timeoutIe + 3);
+    p->tpkSet = false;
+    p->active = false;
+    forced_memzero(&p->tpk, sizeof(p->tpk));
+    size_t n = tdlsBuildSetupResp(p, 0, p->pendingTx, sizeof(p->pendingTx));
+    if (!n) return 0;
+    p->pendingTxLen = n;
+    p->pendingTxDirect = false;
+    return 1;
+  }
+  if (f.action == WLAN_TDLS_SETUP_RESPONSE) {
+    if (p->state != TDLS_SETUP_SENT || f.dialogToken != p->dialogToken) return 0;
+    if (f.statusOrReason != 0) { p->state = TDLS_IDLE; return 0; }
+    if (!f.rsnIe || f.rsnLen > TDLS_MAX_IE_LEN || !f.ftie || f.ftieLen < 84 ||
+        !f.timeoutIe || f.timeoutLen != 7 ||
+        !tdlsLinkIdMatches(f.linkIdIe, f.linkIdLen, p->bssid, p->ownMac, p->peerMac))
+      return 0;
+    if (memcmp(f.ftie + 52, p->inonce, 32)) return 0;
+    uint8_t candKck[16], candTk[16], mic[TDLS_MIC_LEN];
+    if (tdlsDeriveTpk(p->inonce, f.ftie + 20, p->ownMac, p->peerMac, p->bssid, candKck, candTk))
+      return 0;
+    bool ok = !tdlsFtMic(candKck, 2, f.linkIdIe, f.rsnIe, f.rsnLen,
+                         f.timeoutIe, f.ftie, f.ftieLen, mic) &&
+              tdlsMicEqual(mic, f.ftie + 4);
+    forced_memzero(mic, sizeof(mic));
+    if (!ok) {
+      forced_memzero(candKck, sizeof(candKck));
+      forced_memzero(candTk, sizeof(candTk));
+      return 0;
+    }
+    memcpy(p->rnonce, f.ftie + 20, 32);
+    memcpy(p->tpk.kck, candKck, 16);
+    memcpy(p->tpk.tk, candTk, 16);
+    forced_memzero(candKck, sizeof(candKck));
+    forced_memzero(candTk, sizeof(candTk));
+    memcpy(p->peerRsn, f.rsnIe, f.rsnLen);
+    p->peerRsnLen = f.rsnLen;
+    p->lifetimeSec = WPA_GET_LE32(f.timeoutIe + 3);
+    p->tpkSet = true;
+    p->txPn = 0;
+    memset(p->rxPn, 0, sizeof(p->rxPn));
+    memset(p->txSeq, 0, sizeof(p->txSeq));
+    size_t n = tdlsBuildSetupConfirm(p, 0, p->pendingTx, sizeof(p->pendingTx));
+    if (!n) return 0;
+    p->pendingTxLen = n;
+    p->pendingTxDirect = false;
+    p->state = TDLS_ACTIVE;
+    p->active = true;
+    return 1;
+  }
+  if (f.action == WLAN_TDLS_SETUP_CONFIRM) {
+    if (p->state != TDLS_SETUP_RESP_SENT || !p->tpkSet || f.dialogToken != p->dialogToken ||
+        f.statusOrReason != 0)
+      return 0;
+    if (!f.ftie || f.ftieLen < 84 || !f.timeoutIe || f.timeoutLen != 7 ||
+        !tdlsLinkIdMatches(f.linkIdIe, f.linkIdLen, p->bssid, p->peerMac, p->ownMac))
+      return 0;
+    uint8_t mic[TDLS_MIC_LEN];
+    const uint8_t *rsn = f.rsnIe ? f.rsnIe : p->ownRsn;
+    size_t rsnLen = f.rsnIe ? f.rsnLen : p->ownRsnLen;
+    bool ok = !tdlsFtMic(p->tpk.kck, 3, f.linkIdIe, rsn, rsnLen,
+                         f.timeoutIe, f.ftie, f.ftieLen, mic) &&
+              tdlsMicEqual(mic, f.ftie + 4);
+    forced_memzero(mic, sizeof(mic));
+    if (!ok) return 0;
+    p->txPn = 0;
+    memset(p->rxPn, 0, sizeof(p->rxPn));
+    memset(p->txSeq, 0, sizeof(p->txSeq));
+    p->state = TDLS_ACTIVE;
+    p->active = true;
+    return 1;
+  }
+  if (f.action == WLAN_TDLS_TEARDOWN) {
+    const uint8_t *initSta = p->initiator ? p->ownMac : p->peerMac;
+    const uint8_t *respSta = p->initiator ? p->peerMac : p->ownMac;
+    if (!tdlsLinkIdMatches(f.linkIdIe, f.linkIdLen, p->bssid, initSta, respSta)) return 0;
+    if (p->tpkSet) {
+      if (!f.ftie || f.ftieLen < 84) return 0;
+      uint8_t mic[TDLS_MIC_LEN];
+      bool ok = !tdlsTeardownMic(p->tpk.kck, f.statusOrReason, p->dialogToken,
+                                 f.linkIdIe, f.ftie, f.ftieLen, mic) &&
+                tdlsMicEqual(mic, f.ftie + 4);
+      forced_memzero(mic, sizeof(mic));
+      if (!ok) return 0;
+    }
+    forced_memzero(&p->tpk, sizeof(p->tpk));
+    forced_memzero(p->inonce, sizeof(p->inonce));
+    forced_memzero(p->rnonce, sizeof(p->rnonce));
+    p->tpkSet = false;
+    p->active = false;
+    p->state = TDLS_IDLE;
+    return 1;
+  }
+  return 0;
+}
+
+#endif // T2U_TDLS_ANQP_H
+#endif
+
+// ---------------- Stage 2: direct ToDS=0/FromDS=0 CCMP & WpaSession hooks ----------------
+#ifdef T2U_TDLS_ANQP_DATA
+
+#include "eap_peer/eap_methods.h"
+static void ensureEapProvidersRegistered(void);
+
+static struct {
+  bool enabled;
+  uint8_t peerMac[6];
+} tdlsCfg;
+
+// Encrypt direct TDLS QoS Data frame: ToDS=0, FromDS=0, A1=peer, A2=own, A3=BSSID, key=TPK-TK.
+static size_t tdlsEncryptDirect(struct WpaSession *w, struct TdlsPeer *peer,
+                                const uint8_t *payload, size_t length, int tid,
+                                uint8_t buffer[4096]) {
+  if (!w || !peer || !peer->active || !peer->tpkSet || w->open || w->state != WPA_COMPLETED ||
+      !payload || !length || length > 3900 || tid < 0 || tid > 7 ||
+      peer->txPn >= UINT64_C(0xffffffffffff))
+    return 0;
+  memset(buffer, 0, 80);
+  uint8_t *frame = buffer + 40;
+  frame[0] = 0x88; // QoS Data
+  frame[1] = 0x40; // ToDS=0, FromDS=0, Protected=1
+  uint16_t seq = peer->txSeq[tid];
+  peer->txSeq[tid] = (uint16_t)((seq + 1) & 0xfff);
+  WPA_PUT_LE16(frame + 22, (uint16_t)(seq << 4));
+  frame[24] = (uint8_t)tid;
+  memcpy(frame + 4, peer->peerMac, 6);  // A1 = RA = peer
+  memcpy(frame + 10, w->own, 6);        // A2 = TA = own
+  memcpy(frame + 16, w->ap->bssid, 6);  // A3 = BSSID
+  uint64_t pn = ++peer->txPn;
+  uint8_t *iv = frame + 26;
+  iv[0] = (uint8_t)pn; iv[1] = (uint8_t)(pn >> 8); iv[2] = 0; iv[3] = 0x20;
+  for (unsigned i = 2; i < 6; i++) iv[i + 2] = (uint8_t)(pn >> (8 * i));
+  uint8_t aad[24], nonce[13];
+  size_t aadLen = ccmpHeader(frame, 26, pn, aad, nonce);
+  if (!aadLen || ccm(true, peer->tpk.tk, nonce, aad, aadLen, payload, length,
+                     iv + 8, iv + 8 + length)) {
+    forced_memzero(buffer, 40 + 26 + 16 + length);
+    return 0;
+  }
+  size_t mpduLen = 26 + 16 + length;
+  txDescriptor(buffer, mpduLen, w->ap->channel, (unsigned)tid);
+  WPA_PUT_LE32(buffer, WPA_GET_LE32(buffer) & ~(1u << 31));
+  WPA_PUT_LE32(buffer + 32, 0);
+  WPA_PUT_LE32(buffer + 36, (uint32_t)seq << 12);
+  txChecksum(buffer);
+  return 40 + mpduLen;
+}
+
+// Decrypt direct TDLS QoS Data frame (with 4-byte FCS) using peer->tpk.tk.
+static size_t tdlsDecryptDirect(struct WpaSession *w, struct TdlsPeer *peer,
+                                const uint8_t *frame, size_t length, uint8_t plain[4096]) {
+  if (!w || !peer || !peer->active || !peer->tpkSet || w->open ||
+      !frame || length < 47 || length > 4096 ||
+      frame[0] != 0x88 || (frame[1] & 0x47) != 0x40 ||
+      memcmp(frame + 4, w->own, 6) || memcmp(frame + 10, peer->peerMac, 6) ||
+      memcmp(frame + 16, w->ap->bssid, 6))
+    return 0;
+  const uint8_t *iv = frame + 26;
+  if (iv[2] || iv[3] != 0x20) return 0;
+  uint8_t tid = frame[24] & 15;
+  if (tid >= 8) return 0;
+  uint64_t pn = iv[0] | ((uint64_t)iv[1] << 8);
+  for (unsigned i = 2; i < 6; i++) pn |= (uint64_t)iv[i + 2] << (8 * i);
+  if (pn <= peer->rxPn[tid]) return 0;
+  size_t payloadLen = length - 26 - 20;
+  if (!payloadLen || payloadLen > 4096) return 0;
+  uint8_t aad[24], nonce[13], tag[8];
+  size_t aadLen = ccmpHeader(frame, length, pn, aad, nonce);
+  if (!aadLen) return 0;
+  memcpy(tag, frame + length - 12, 8);
+  if (ccm(false, peer->tpk.tk, nonce, aad, aadLen, iv + 8, payloadLen, plain, tag))
+    return 0;
+  peer->rxPn[tid] = pn;
+  return payloadLen;
+}
+
+static void tdlsInitSession(struct WpaSession *w) {
+  if (!tdlsCfg.enabled || !w || w->open || !w->ap) return;
+  tdlsClearPeer(&w->tdls);
+  w->tdls.enabled = true;
+  w->tdls.initiator = true;
+  w->tdls.dialogToken = 1;
+  w->tdls.lifetimeSec = TDLS_DEFAULT_LIFETIME_SEC;
+  memcpy(w->tdls.bssid, w->ap->bssid, 6);
+  memcpy(w->tdls.ownMac, w->own, 6);
+  memcpy(w->tdls.peerMac, tdlsCfg.peerMac, 6);
+  if (os_get_random(w->tdls.inonce, 32)) {
+    tdlsClearPeer(&w->tdls);
+    return;
+  }
+  size_t n = tdlsBuildSetupReq(&w->tdls, w->tdls.pendingTx, sizeof(w->tdls.pendingTx));
+  if (n) {
+    w->tdls.pendingTxLen = n;
+    w->tdls.pendingTxDirect = false;
+  }
+}
+
+static bool tdlsHandleDiscoveryResp(struct WpaSession *w, const uint8_t *frame, size_t len) {
+  if (!w || !w->tdls.enabled) return false;
+  struct TdlsParsedFrame f;
+  if (tdlsParseDiscoveryResp(frame, len, w->own, w->ap->bssid, true, &f)) return false;
+  if (memcmp(frame + 10, w->tdls.peerMac, 6)) return false;
+  w->tdls.discoverySeen = true;
+  puts("INFO: TDLS Discovery Response verified from peer");
+  return true;
+}
+
+static int tdlsAnqpSelftest(void) {
+  const uint8_t own[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x02};
+  const uint8_t peerMac[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x03};
+  const uint8_t bssid[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x01};
+
+  // 1. Beacon Interworking (107), Advertisement Protocol (108), Roaming Consortium (111).
+  const uint8_t beaconIes[] = {
+    107, 9, 0x12, 2, 1, 0x02, 0x11, 0x22, 0x33, 0x44, 0x55, // Interworking + Venue + HESSID
+    108, 2, 0x7f, 0x00,                                     // AdvProto: ANQP, limit=127
+    111, 10, 2, 0x53, 0x5a, 0x03, 0xbd, 0x00, 0x1b, 0xc5, 0x04, 0xbd // 2 ANQP OIs + 2 inline OIs
+  };
+  struct AnqpBeaconInfo bi;
+  anqpParseBeaconIes(beaconIes, sizeof(beaconIes), &bi);
+  if (!bi.hasInterworking || bi.accessNetworkOptions != 0x12 || !bi.hasVenue ||
+      bi.venueGroup != 2 || bi.venueType != 1 || !bi.hasHessid ||
+      bi.hessid[0] != 0x02 || bi.hessid[5] != 0x55 || !bi.hasAdvProto ||
+      !bi.hasAnqp || bi.anqpPameBi || bi.anqpRespLimit != 127 ||
+      !bi.hasRoamingConsortium || bi.numAnqpOis != 2 || bi.rcOiCount != 2 ||
+      bi.rcOiLen[0] != 3 || bi.rcOiLen[1] != 5)
+    return 1;
+  // Truncated/invalid Interworking length ignored cleanly.
+  const uint8_t badIw[] = {107, 2, 0x00, 0x01};
+  anqpParseBeaconIes(badIw, sizeof(badIw), &bi);
+  if (bi.hasInterworking) return 1;
+
+  // 2. GAS Initial Request & Comeback Request build + Initial/Comeback Response round-trip.
+  uint8_t gasReq[128], cbReq[64];
+  size_t reqLen = anqpBuildGasInitialReq(own, bssid, 7, gasReq, sizeof(gasReq));
+  if (reqLen != 51 || gasReq[24] != 4 || gasReq[25] != 10 || gasReq[26] != 7 ||
+      gasReq[27] != 108 || gasReq[28] != 2 || gasReq[29] != 0 || gasReq[30] != 0 ||
+      WPA_GET_LE16(gasReq + 31) != 18 || WPA_GET_LE16(gasReq + 33) != 256 ||
+      WPA_GET_LE16(gasReq + 35) != 14)
+    return 1;
+  for (size_t i = 0; i < 7; i++)
+    if (WPA_GET_LE16(gasReq + 37 + i * 2) != anqpRequestedIds[i]) return 1;
+  if (anqpBuildGasComebackReq(own, bssid, 7, cbReq, sizeof(cbReq)) != 27 ||
+      cbReq[24] != 4 || cbReq[25] != 12 || cbReq[26] != 7)
+    return 1;
+
+  // Build synthetic payload containing all 7 ANQP elements.
+  uint8_t anqpPayload[256];
+  size_t apOff = 0;
+  // 258 Venue Name: group=2, type=1, len=8, "eng", "Lobby"
+  const uint8_t venueBody[] = {2, 1, 8, 'e', 'n', 'g', 'L', 'o', 'b', 'b', 'y'};
+  WPA_PUT_LE16(anqpPayload + apOff, 258); WPA_PUT_LE16(anqpPayload + apOff + 2, sizeof(venueBody));
+  memcpy(anqpPayload + apOff + 4, venueBody, sizeof(venueBody)); apOff += 4 + sizeof(venueBody);
+  // 260 Network Auth Type: indicator=2 (HTTP/HTTPS redirect), url="https://hs.test"
+  const char *authUrl = "https://hs.test";
+  size_t authUrlLen = strlen(authUrl);
+  WPA_PUT_LE16(anqpPayload + apOff, 260); WPA_PUT_LE16(anqpPayload + apOff + 2, (uint16_t)(3 + authUrlLen));
+  anqpPayload[apOff + 4] = 2; WPA_PUT_LE16(anqpPayload + apOff + 5, (uint16_t)authUrlLen);
+  memcpy(anqpPayload + apOff + 7, authUrl, authUrlLen); apOff += 7 + authUrlLen;
+  // 261 Roaming Consortium: 3-byte OI + 5-byte OI
+  const uint8_t roamBody[] = {3, 0x5a, 0x03, 0xbd, 5, 0x00, 0x1b, 0xc5, 0x04, 0xbd};
+  WPA_PUT_LE16(anqpPayload + apOff, 261); WPA_PUT_LE16(anqpPayload + apOff + 2, sizeof(roamBody));
+  memcpy(anqpPayload + apOff + 4, roamBody, sizeof(roamBody)); apOff += 4 + sizeof(roamBody);
+  // 262 IP Addr Type Availability: IPv4=3 (single NAT -> 3<<2=12), IPv6=1 (available) -> 0x0d
+  WPA_PUT_LE16(anqpPayload + apOff, 262); WPA_PUT_LE16(anqpPayload + apOff + 2, 1);
+  anqpPayload[apOff + 4] = 0x0d; apOff += 5;
+  // 263 NAI Realm: 1 realm "corp.example" with EAP-PEAP(25) + EAP-TLS(13)
+  const uint8_t naiBody[] = {
+    1, 0,       // realmCount = 1
+    21, 0,      // dlen = 21 (1 + 1 + 12 + 1 + 3 + 3)
+    0,          // encoding = 0
+    12, 'c','o','r','p','.','e','x','a','m','p','l','e',
+    2,          // eapCount = 2
+    2, 25, 0,   // PEAP, 0 auth params
+    2, 13, 0    // TLS, 0 auth params
+  };
+  WPA_PUT_LE16(anqpPayload + apOff, 263); WPA_PUT_LE16(anqpPayload + apOff + 2, sizeof(naiBody));
+  memcpy(anqpPayload + apOff + 4, naiBody, sizeof(naiBody)); apOff += 4 + sizeof(naiBody);
+  // 264 3GPP Cellular Network: gud=0, udhl=9, iei=0, ielen=7, num=2, 310-410 & 234-15
+  const uint8_t gppBody[] = {0, 9, 0, 7, 2, 0x13, 0x00, 0x14, 0x32, 0xf4, 0x51};
+  WPA_PUT_LE16(anqpPayload + apOff, 264); WPA_PUT_LE16(anqpPayload + apOff + 2, sizeof(gppBody));
+  memcpy(anqpPayload + apOff + 4, gppBody, sizeof(gppBody)); apOff += 4 + sizeof(gppBody);
+  // 268 Domain Name: "wifi.corp.example"
+  const char *dom = "wifi.corp.example";
+  size_t domLen = strlen(dom);
+  WPA_PUT_LE16(anqpPayload + apOff, 268); WPA_PUT_LE16(anqpPayload + apOff + 2, (uint16_t)(1 + domLen));
+  anqpPayload[apOff + 4] = (uint8_t)domLen;
+  memcpy(anqpPayload + apOff + 5, dom, domLen); apOff += 5 + domLen;
+
+  // Test Initial Response comeback-deferred + 2 fragmented Comeback Responses.
+  uint8_t initResp[64] = {0xd0};
+  memcpy(initResp + 4, own, 6); memcpy(initResp + 10, bssid, 6); memcpy(initResp + 16, bssid, 6);
+  initResp[24] = 4; initResp[25] = 11; initResp[26] = 7;
+  WPA_PUT_LE16(initResp + 27, 0); WPA_PUT_LE16(initResp + 29, 100);
+  initResp[31] = 108; initResp[32] = 2; initResp[33] = 0x7f; initResp[34] = 0;
+  WPA_PUT_LE16(initResp + 35, 0);
+  WPA_PUT_LE32(initResp + 37, (uint32_t)crc32(0, initResp, 37));
+  struct GasResponse gr;
+  if (anqpParseGasResponse(initResp, 41, own, bssid, 7, true, &gr) || !gr.needComeback ||
+      gr.comebackDelay != 100 || gr.queryLen != 0)
+    return 1;
+  // Wrong dialog token rejected.
+  if (!anqpParseGasResponse(initResp, 41, own, bssid, 8, true, &gr)) return 1;
+
+  size_t split = apOff / 2;
+  struct AnqpGasBuffer gb = {0};
+  for (unsigned frag = 0; frag < 2; frag++) {
+    uint8_t cbResp[320] = {0xd0};
+    size_t partLen = frag == 0 ? split : apOff - split;
+    const uint8_t *part = frag == 0 ? anqpPayload : anqpPayload + split;
+    memcpy(cbResp + 4, own, 6); memcpy(cbResp + 10, bssid, 6); memcpy(cbResp + 16, bssid, 6);
+    cbResp[24] = 4; cbResp[25] = 13; cbResp[26] = 7;
+    WPA_PUT_LE16(cbResp + 27, 0);
+    cbResp[29] = (uint8_t)(frag | (frag == 0 ? 0x80 : 0));
+    WPA_PUT_LE16(cbResp + 30, 0);
+    cbResp[32] = 108; cbResp[33] = 2; cbResp[34] = 0x7f; cbResp[35] = 0;
+    WPA_PUT_LE16(cbResp + 36, (uint16_t)partLen);
+    memcpy(cbResp + 38, part, partLen);
+    size_t fl = 38 + partLen;
+    WPA_PUT_LE32(cbResp + fl, (uint32_t)crc32(0, cbResp, (uInt)fl));
+    if (anqpParseGasResponse(cbResp, fl + 4, own, bssid, 7, true, &gr) ||
+        gr.fragId != frag || gr.moreFrags != (frag == 0) ||
+        anqpGasBufferAppend(&gb, &gr))
+      return 1;
+  }
+  struct AnqpResult ar;
+  if (anqpDecodePayload(gb.data, gb.len, &ar) ||
+      !ar.hasVenueName || ar.venueCount != 1 || strcmp(ar.venues[0].lang, "eng") ||
+      strcmp(ar.venues[0].name, "Lobby") ||
+      !ar.hasNetworkAuth || ar.authCount != 1 || ar.authTypes[0].indicator != 2 ||
+      strcmp(ar.authTypes[0].url, authUrl) ||
+      !ar.hasRoaming || ar.oiCount != 2 || ar.ois[0].len != 3 || ar.ois[1].len != 5 ||
+      !ar.hasIpAvail || ar.ipv4Avail != 3 || ar.ipv6Avail != 1 ||
+      !ar.hasNaiRealm || ar.realmCount != 1 || strcmp(ar.realms[0].name, "corp.example") ||
+      ar.realms[0].eapCount != 2 || ar.realms[0].eapMethods[0] != 25 || ar.realms[0].eapMethods[1] != 13 ||
+      !ar.has3gpp || ar.plmnCount != 2 ||
+      strcmp(ar.plmns[0].mcc, "310") || strcmp(ar.plmns[0].mnc, "410") ||
+      strcmp(ar.plmns[1].mcc, "234") || strcmp(ar.plmns[1].mnc, "15") ||
+      !ar.hasDomain || ar.domainCount != 1 || strcmp(ar.domains[0], dom))
+    return 1;
+  // Truncated ANQP TLV rejected cleanly.
+  if (!anqpDecodePayload(gb.data, gb.len - 1, &ar)) return 1;
+
+  // 3. TDLS Discovery, Setup Req/Resp/Confirm, TPK derivation symmetry, FTIE CMAC & Teardown.
+  struct TdlsPeer initP = {0}, respP = {0};
+  memcpy(initP.bssid, bssid, 6); memcpy(initP.ownMac, own, 6); memcpy(initP.peerMac, peerMac, 6);
+  initP.dialogToken = 3; initP.lifetimeSec = 3600;
+  memset(initP.inonce, 0x11, 32);
+  memcpy(respP.bssid, bssid, 6); memcpy(respP.ownMac, peerMac, 6); memcpy(respP.peerMac, own, 6);
+  respP.lifetimeSec = 3600;
+
+  uint8_t discReq[128], discResp[128], f1[256];
+  size_t drLen = tdlsBuildDiscoveryReq(bssid, own, peerMac, 3, discReq, sizeof(discReq));
+  if (!drLen || !tdlsProcessEncapFrame(&respP, own, discReq, drLen) || !respP.pendingTxDirect)
+    return 1;
+  size_t dresLen = respP.pendingTxLen;
+  memcpy(discResp, respP.pendingTx, dresLen);
+  WPA_PUT_LE32(discResp + dresLen, (uint32_t)crc32(0, discResp, (uInt)dresLen));
+  struct TdlsParsedFrame dpf;
+  if (tdlsParseDiscoveryResp(discResp, dresLen + 4, own, bssid, true, &dpf) || dpf.dialogToken != 3)
+    return 1;
+  respP.pendingTxLen = 0;
+
+  size_t s1Len = tdlsBuildSetupReq(&initP, f1, sizeof(f1));
+  if (!s1Len || initP.state != TDLS_SETUP_SENT) return 1;
+  // Responder processes Setup Req -> builds Setup Resp with TPK + FTIE MIC.
+  if (!tdlsProcessEncapFrame(&respP, own, f1, s1Len) || respP.state != TDLS_SETUP_RESP_SENT ||
+      respP.pendingTxDirect || !respP.tpkSet)
+    return 1;
+  // Corrupt one byte of FTIE MIC in Setup Resp: initiator MUST reject it.
+  uint8_t badS2[512];
+  memcpy(badS2, respP.pendingTx, respP.pendingTxLen);
+  struct TdlsParsedFrame pf2;
+  if (tdlsParseEncapFrame(badS2, respP.pendingTxLen, &pf2) || !pf2.ftie) return 1;
+  badS2[(size_t)(pf2.ftie - badS2) + 4] ^= 1;
+  if (tdlsProcessEncapFrame(&initP, peerMac, badS2, respP.pendingTxLen) || initP.active)
+    return 1;
+  // Valid Setup Resp -> initiator derives identical TPK, becomes ACTIVE, queues Setup Confirm.
+  if (!tdlsProcessEncapFrame(&initP, peerMac, respP.pendingTx, respP.pendingTxLen) ||
+      !initP.active || !initP.tpkSet || initP.pendingTxDirect)
+    return 1;
+  if (memcmp(initP.tpk.kck, respP.tpk.kck, 16) || memcmp(initP.tpk.tk, respP.tpk.tk, 16))
+    return 1;
+  // Verify TPK derivation order-independence between initiator and responder.
+  uint8_t chkKck[16], chkTk[16];
+  if (tdlsDeriveTpk(initP.inonce, respP.rnonce, peerMac, own, bssid, chkKck, chkTk) ||
+      memcmp(chkKck, initP.tpk.kck, 16) || memcmp(chkTk, initP.tpk.tk, 16))
+    return 1;
+  // Responder verifies Setup Confirm FTIE MIC -> becomes ACTIVE.
+  if (!tdlsProcessEncapFrame(&respP, own, initP.pendingTx, initP.pendingTxLen) || !respP.active)
+    return 1;
+
+  // 4. Direct ToDS=0 / FromDS=0 QoS CCMP data round-trip + replay & wrong-address rejection.
+  struct Beacon ap = {.bssid={0x02,0,0,0,0,1}, .channel=36, .qosEnabled=true};
+  struct WpaSession wInit = {.ap=&ap, .state=WPA_COMPLETED};
+  struct WpaSession wResp = {.ap=&ap, .state=WPA_COMPLETED};
+  memcpy(wInit.own, own, 6);
+  memcpy(wResp.own, peerMac, 6);
+  const uint8_t msg[] = {0xaa,0xaa,3,0,0,0,8,0,0x45,0,0,20,1,2,3,4};
+  uint8_t txBuf[4096], wire[256], plain[4096];
+  size_t txLen = tdlsEncryptDirect(&wInit, &initP, msg, sizeof(msg), 0, txBuf);
+  if (txLen != 40 + 26 + 16 + sizeof(msg)) return 1;
+  // Verify ToDS=0, FromDS=0, Protected=1, A1=peer, A2=own, A3=BSSID.
+  if (txBuf[40] != 0x88 || (txBuf[41] & 0x43) != 0x40 ||
+      memcmp(txBuf + 44, peerMac, 6) || memcmp(txBuf + 50, own, 6) || memcmp(txBuf + 56, bssid, 6))
+    return 1;
+  size_t mpduLen = txLen - 40;
+  memcpy(wire, txBuf + 40, mpduLen);
+  WPA_PUT_LE32(wire + mpduLen, (uint32_t)crc32(0, wire, (uInt)mpduLen));
+  size_t decLen = tdlsDecryptDirect(&wResp, &respP, wire, mpduLen + 4, plain);
+  if (decLen != sizeof(msg) || memcmp(plain, msg, sizeof(msg))) return 1;
+  // Replay rejected.
+  if (tdlsDecryptDirect(&wResp, &respP, wire, mpduLen + 4, plain)) return 1;
+  // Tampered BSSID (A3) rejected.
+  wire[16] ^= 1;
+  if (tdlsDecryptDirect(&wResp, &respP, wire, mpduLen + 4, plain)) return 1;
+
+  // 5. Authenticated TDLS Teardown zeros TPK and transitions back to IDLE.
+  uint8_t tdBuf[256];
+  size_t tdLen = tdlsBuildTeardown(&initP, 26, tdBuf, sizeof(tdBuf));
+  if (!tdLen) return 1;
+  tdBuf[tdLen - 1] ^= 1; // Bad FTIE MIC rejected.
+  if (tdlsProcessEncapFrame(&respP, own, tdBuf, tdLen) || !respP.active) return 1;
+  tdBuf[tdLen - 1] ^= 1;
+  if (!tdlsProcessEncapFrame(&respP, own, tdBuf, tdLen) || respP.active || respP.tpkSet)
+    return 1;
+  uint8_t zero16[16] = {0};
+  if (memcmp(respP.tpk.kck, zero16, 16) || memcmp(respP.tpk.tk, zero16, 16)) return 1;
+  tdlsClearPeer(&initP);
+  tdlsClearPeer(&respP);
+
+  // 6. Expanded 802.1X EAP methods registered (GTC, MD5, PWD).
+  ensureEapProvidersRegistered();
+  if (!eap_peer_get_eap_method(EAP_VENDOR_IETF, EAP_TYPE_GTC) ||
+      !eap_peer_get_eap_method(EAP_VENDOR_IETF, EAP_TYPE_MD5) ||
+      !eap_peer_get_eap_method(EAP_VENDOR_IETF, EAP_TYPE_PWD))
+    return 1;
+
+  puts("PASS: ANQP beacon/GAS/7-TLV, TDLS handshake/TPK/CMAC/ToDS=0-FromDS=0 CCMP, and EAP GTC/MD5/PWD");
+  return 0;
+}
+
+#endif // T2U_TDLS_ANQP_DATA
+
+// ---------------- Stage 3: live USB ANQP GAS Query ----------------
+#ifdef T2U_TDLS_ANQP_RADIO
+
+static bool anqpScanOptIn;
+
+static int anqpSendAction(libusb_device_handle *usb, unsigned channel, const uint8_t *mpdu, size_t len) {
+  uint8_t tx[1024];
+  if (!mpdu || len < 26 || len > sizeof(tx) - 40) return LIBUSB_ERROR_INVALID_PARAM;
+  memset(tx, 0, sizeof(tx));
+  memcpy(tx + 40, mpdu, len);
+  txDescriptor(tx, len, channel, 18);
+  return transmitFrame(usb, 0x09, tx, 40 + len);
+}
+
+static int anqpQueryAp(libusb_device_handle *usb, const uint8_t efuse[512],
+                       const struct Beacon *ap, bool strict) {
+  if (!ap || !efuse) return LIBUSB_ERROR_INVALID_PARAM;
+  if (!ap->anqp.hasAnqp) {
+    anqpPrintSummary(ap->bssid, &ap->anqp, NULL);
+    if (jsonOutput) anqpPrintJson(ap->bssid, &ap->anqp, NULL);
+    if (strict) {
+      fputs("target AP does not advertise ANQP (IE 108 protocol 0)\n", stderr);
+      return LIBUSB_ERROR_NOT_SUPPORTED;
+    }
+    return 0;
+  }
+  if (!stationTxChannel(ap->channel)) return LIBUSB_ERROR_NOT_SUPPORTED;
+  int cckPwr = band24(ap->channel) ? staTxPower(efuse, ap->channel, POWER_CCK) : 0;
+  int ofdmPwr = staTxPower(efuse, ap->channel, POWER_OFDM);
+  if (cckPwr < 0 || ofdmPwr < 0) {
+    fputs("missing/invalid factory TX power; refusing ANQP GAS TX\n", stderr);
+    return LIBUSB_ERROR_NOT_SUPPORTED;
+  }
+  TRY(setChannel(usb, ap->channel, efuse));
+  uint32_t rb;
+  if (band24(ap->channel)) {
+    for (unsigned r = 0; r < 4; r++) {
+      uint32_t idx = ratePower(ap, r, cckPwr);
+      TRY(writeReg(usb, 0xc20 + r, 1, idx));
+      TRY(readReg(usb, 0xc20 + r, 1, &rb));
+      if (rb != idx) return LIBUSB_ERROR_IO;
+    }
+  } else {
+    TRY(writeReg(usb, 0xc20, 4, 0));
+  }
+  for (unsigned r = 4; r < 12; r++) {
+    uint32_t idx = ratePower(ap, r, ofdmPwr);
+    TRY(writeReg(usb, 0xc20 + r, 1, idx));
+    TRY(readReg(usb, 0xc20 + r, 1, &rb));
+    if (rb != idx) return LIBUSB_ERROR_IO;
+  }
+  const uint8_t *own = activeOwnMac(efuse);
+  TRY(writeReg(usb, 0x610, 4, WPA_GET_LE32(own)));
+  TRY(writeReg(usb, 0x614, 2, WPA_GET_LE16(own + 4)));
+  TRY(writeReg(usb, 0x618, 4, WPA_GET_LE32(ap->bssid)));
+  TRY(writeReg(usb, 0x61c, 2, WPA_GET_LE16(ap->bssid + 4)));
+  TRY(writeReg(usb, 0x608, 4, 0x9000208a));
+  TRY(writeReg(usb, 0x6a0, 2, 0x2100)); // Beacon + Action
+  TRY(writeReg(usb, 0x522, 1, 0x6f));
+  uint8_t token = 1;
+  uint8_t req[128], rxBuf[32768];
+  size_t reqLen = anqpBuildGasInitialReq(own, ap->bssid, token, req, sizeof(req));
+  int res = LIBUSB_ERROR_OTHER;
+  if (!reqLen) goto out;
+  res = anqpSendAction(usb, ap->channel, req, reqLen);
+  if (res < 0) goto out;
+  struct AnqpGasBuffer gb = {0};
+  bool done = false, sendComeback = false;
+  uint64_t deadline = monotonicMs() + 2500;
+  while (!interrupted && !done && monotonicMs() < deadline) {
+    if (sendComeback) {
+      size_t cbLen = anqpBuildGasComebackReq(own, ap->bssid, token, req, sizeof(req));
+      if (!cbLen) { res = LIBUSB_ERROR_OTHER; goto out; }
+      res = anqpSendAction(usb, ap->channel, req, cbLen);
+      if (res < 0) goto out;
+      sendComeback = false;
+      deadline = monotonicMs() + 2500;
+    }
+    int received = 0;
+    res = libusb_bulk_transfer(usb, 0x84, rxBuf, sizeof(rxBuf), &received, 100);
+    if (res < 0 && res != LIBUSB_ERROR_TIMEOUT) goto out;
+    if (received < 0 || received > (int)sizeof(rxBuf)) { res = LIBUSB_ERROR_IO; goto out; }
+    for (size_t off = 0; off + 24 <= (size_t)received;) {
+      struct RxRecord rx;
+      if (decodeRx(rxBuf + off, (size_t)received - off, &rx)) break;
+      off += rx.consumed;
+      if (rx.bad || rx.c2h) continue;
+      struct GasResponse gr;
+      if (anqpParseGasResponse(rx.frame, rx.length, own, ap->bssid, token, true, &gr)) continue;
+      if (gr.status != 0 && !gr.needComeback) {
+        fprintf(stderr, "ANQP GAS query failed: status=%u\n", gr.status);
+        res = LIBUSB_ERROR_ACCESS;
+        goto out;
+      }
+      if (gr.needComeback) {
+        unsigned delayMs = (unsigned)(((uint32_t)gr.comebackDelay * 1024u + 999u) / 1000u);
+        if (delayMs > 2000) delayMs = 2000;
+        for (unsigned waited = 0; waited < delayMs && !interrupted; waited += 20)
+          usleep(20000);
+        sendComeback = true;
+        break;
+      }
+      if (anqpGasBufferAppend(&gb, &gr)) { res = LIBUSB_ERROR_IO; goto out; }
+      if (gr.action == WLAN_PA_GAS_COMEBACK_RESP && gr.moreFrags) {
+        sendComeback = true;
+        break;
+      }
+      done = true;
+      break;
+    }
+  }
+  if (!done) { res = interrupted ? LIBUSB_ERROR_INTERRUPTED : LIBUSB_ERROR_TIMEOUT; goto out; }
+  struct AnqpResult ar;
+  if (anqpDecodePayload(gb.data, gb.len, &ar)) {
+    fputs("ANQP response malformed\n", stderr);
+    res = LIBUSB_ERROR_IO;
+    goto out;
+  }
+  anqpPrintSummary(ap->bssid, &ap->anqp, &ar);
+  if (jsonOutput) anqpPrintJson(ap->bssid, &ap->anqp, &ar);
+  res = 0;
+out:
+  (void)writeReg(usb, 0x522, 1, 0xff);
+  return res;
+}
+
+static int anqpScanRadio(libusb_device_handle *usb, const uint8_t efuse[512],
+                         unsigned channel, const uint8_t bssid[6]) {
+  if (!stationTxChannel(channel)) return LIBUSB_ERROR_NOT_SUPPORTED;
+  TRY(setChannel(usb, channel, efuse));
+  uint8_t rxBuf[32768];
+  struct Beacon target = {0};
+  bool found = false;
+  uint64_t start = monotonicMs();
+  while (!interrupted && !found && monotonicMs() - start < 2000) {
+    int received = 0;
+    int r = libusb_bulk_transfer(usb, 0x84, rxBuf, sizeof(rxBuf), &received, 100);
+    if (r < 0 && r != LIBUSB_ERROR_TIMEOUT) return r;
+    if (received < 0 || received > (int)sizeof(rxBuf)) return LIBUSB_ERROR_IO;
+    for (size_t off = 0; off + 24 <= (size_t)received;) {
+      struct RxRecord rx;
+      if (decodeRx(rxBuf + off, (size_t)received - off, &rx)) break;
+      off += rx.consumed;
+      if (rx.bad || rx.c2h) continue;
+      struct Beacon b;
+      if (!decodeBeacon(rx.frame, rx.length, &b) && !memcmp(b.bssid, bssid, 6)) {
+        target = b;
+        if (!target.channel) target.channel = (uint8_t)channel;
+        found = true;
+        break;
+      }
+    }
+  }
+  if (!found) {
+    fputs("no beacon heard from target BSSID on channel; refusing unsolicited GAS TX\n", stderr);
+    return interrupted ? LIBUSB_ERROR_INTERRUPTED : LIBUSB_ERROR_NOT_FOUND;
+  }
+  return anqpQueryAp(usb, efuse, &target, true);
+}
+
+#endif // T2U_TDLS_ANQP_RADIO

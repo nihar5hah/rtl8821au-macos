@@ -741,6 +741,39 @@ class CommandArgs(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 2, (binary, args, result.stderr))
                 self.assertNotIn(b"interface_claimed", result.stdout)
 
+    def test_anqp_tdls_and_eap_arguments(self):
+        root = Path(__file__).resolve().parents[1]
+        for binary in ("t2u", "t2u-sanitized"):
+            for args in (
+                ["anqp-scan", "unused", "36"],
+                ["anqp-scan", "unused", "52", "02:00:00:00:00:01"],
+                ["anqp-scan", "unused", "36", "01:00:00:00:00:01"],
+                ["anqp-scan", "unused", "36", "00:00:00:00:00:00"],
+                ["anqp-scan", "unused", "36", "02:00:00:00:00:01", "--bssid", "02:00:00:00:00:02"],
+                ["monitor", "unused", "36", "1", "unused", "--anqp"],
+                ["wpa-test", "unused", "Net", "36", "--anqp"],
+                ["ap-test", "unused", "Net", "36", "--tdls-peer", "02:00:00:00:00:03"],
+                ["wpa-test", "unused", "Net", "36", "--open", "--tdls-peer", "02:00:00:00:00:03"],
+                ["wpa-test", "unused", "Net", "36", "--tdls-peer", "01:00:00:00:00:03"],
+                ["wpa-test", "unused", "Net", "36", "--tdls-peer", "bad"],
+                ["wpa-test", "unused", "Net", "36", "--eap", "pwd"],
+            ):
+                result = subprocess.run([root / "build" / binary, *args],
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=3)
+                self.assertEqual(result.returncode, 2, (binary, args))
+                self.assertNotIn(b"interface_claimed", result.stdout)
+            # Valid --eap pwd, --phase2 auth=GTC/MD5, and --tdls-peer stop at the hidden prompt (exit 1).
+            for args in (
+                ["wpa-test", "unused", "Corp", "36", "--eap", "pwd", "--identity", "alice"],
+                ["wpa-test", "unused", "Corp", "36", "--eap", "peap", "--identity", "alice", "--phase2", "auth=GTC"],
+                ["wpa-test", "unused", "Corp", "36", "--eap", "ttls", "--identity", "alice", "--phase2", "auth=MD5"],
+                ["wpa-test", "unused", "Corp", "36", "--tdls-peer", "02:00:00:00:00:03"],
+            ):
+                result = subprocess.run([root / "build" / binary, *args],
+                    stdin=subprocess.DEVNULL, capture_output=True, start_new_session=True, timeout=3)
+                self.assertEqual(result.returncode, 1, (binary, args))
+                self.assertNotIn(b"interface_claimed", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

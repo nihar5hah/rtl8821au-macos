@@ -829,6 +829,9 @@ static void ensureEapProvidersRegistered(void) {
     (void)eap_peer_peap_register();
     (void)eap_peer_ttls_register();
     (void)eap_peer_mschapv2_register();
+    (void)eap_peer_gtc_register();
+    (void)eap_peer_md5_register();
+    (void)eap_peer_pwd_register();
     eapMethodsRegistered = true;
   }
 }
@@ -890,6 +893,7 @@ static int startEapolSupplicant(struct WpaSession *w) {
   w->eapMethods[0].vendor = EAP_VENDOR_IETF;
   if (secCfg.eapMode == EAP_MODE_PEAP) w->eapMethods[0].method = EAP_TYPE_PEAP;
   else if (secCfg.eapMode == EAP_MODE_TTLS) w->eapMethods[0].method = EAP_TYPE_TTLS;
+  else if (secCfg.eapMode == EAP_MODE_PWD) w->eapMethods[0].method = EAP_TYPE_PWD;
   else w->eapMethods[0].method = EAP_TYPE_TLS;
   w->eapMethods[1].vendor = EAP_VENDOR_IETF;
   w->eapMethods[1].method = EAP_TYPE_NONE;
@@ -900,17 +904,19 @@ static int startEapolSupplicant(struct WpaSession *w) {
     w->eapPeerCfg.anonymous_identity = (uint8_t *)secCfg.eapAnonIdentity;
     w->eapPeerCfg.anonymous_identity_len = strlen(secCfg.eapAnonIdentity);
   }
-  if (secCfg.eapMode != EAP_MODE_TLS) {
+  if (secCfg.eapMode == EAP_MODE_PWD) {
     w->eapPeerCfg.password = (uint8_t *)secCfg.eapPassword;
     w->eapPeerCfg.password_len = strlen(secCfg.eapPassword);
-    w->eapPeerCfg.phase2 = (char *)(secCfg.eapPhase2[0] ? secCfg.eapPhase2 :
-      (secCfg.eapMode == EAP_MODE_PEAP ? "auth=MSCHAPV2" : "auth=MSCHAPV2"));
+  } else if (secCfg.eapMode != EAP_MODE_TLS) {
+    w->eapPeerCfg.password = (uint8_t *)secCfg.eapPassword;
+    w->eapPeerCfg.password_len = strlen(secCfg.eapPassword);
+    w->eapPeerCfg.phase2 = (char *)(secCfg.eapPhase2[0] ? secCfg.eapPhase2 : "auth=MSCHAPV2");
   } else {
     w->eapPeerCfg.cert.client_cert = secCfg.eapClientCert[0] ? secCfg.eapClientCert : NULL;
     w->eapPeerCfg.cert.private_key = secCfg.eapPrivateKey[0] ? secCfg.eapPrivateKey : NULL;
     w->eapPeerCfg.cert.private_key_passwd = secCfg.eapPassword[0] ? secCfg.eapPassword : NULL;
   }
-  if (!secCfg.eapNoCaVerify) {
+  if (!secCfg.eapNoCaVerify && secCfg.eapMode != EAP_MODE_PWD) {
     w->eapPeerCfg.cert.ca_cert = secCfg.eapCaCert[0] ? secCfg.eapCaCert : "/etc/ssl/cert.pem";
   }
   w->eapPeerCfg.fragment_size = 1398;
