@@ -204,8 +204,8 @@ def open_regular_output(path, mode):
         raise
 
 
-def read_regular_input(path, max_bytes=None):
-    """Read a regular file safely, refusing symlinks and FIFOs."""
+def open_regular_input(path):
+    """Open a regular input file safely, refusing symlinks and FIFOs."""
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     if hasattr(os, "O_CLOEXEC"):
         flags |= os.O_CLOEXEC
@@ -219,22 +219,29 @@ def read_regular_input(path, max_bytes=None):
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ToolError(f"refusing non-regular input path: {path}")
-        if max_bytes is not None and st.st_size > max_bytes:
-            raise ToolError(f"input file too large ({st.st_size} > {max_bytes} bytes): {path}")
         cur_flags = fcntl.fcntl(fd, fcntl.F_GETFL)
         fcntl.fcntl(fd, fcntl.F_SETFL, cur_flags & ~os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
-            data = fh.read() if max_bytes is None else fh.read(max_bytes + 1)
-        if max_bytes is not None and len(data) > max_bytes:
-            raise ToolError(f"input file exceeded limit ({max_bytes} bytes): {path}")
-        return data
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        return os.fdopen(fd, "rb")
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def read_regular_input(path, max_bytes=None):
+    """Read a regular file safely, refusing symlinks and FIFOs."""
+    with open_regular_input(path) as fh:
+        if max_bytes is not None:
+            st = os.fstat(fh.fileno())
+            if st.st_size > max_bytes:
+                raise ToolError(f"input file too large ({st.st_size} > {max_bytes} bytes): {path}")
+            data = fh.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                raise ToolError(f"input file exceeded limit ({max_bytes} bytes): {path}")
+            return data
+        return fh.read()
 
 
 def parse_secrets_type(spec):
@@ -369,7 +376,7 @@ def inspect_pcapng(in_fh):
     dsb_count = 0
     epb_count = 0
     offset = 0
-    ts_scales = {}
+    ts_meta = {}
 
     while True:
         hdr = in_fh.read(8)
@@ -451,7 +458,8 @@ def inspect_pcapng(in_fh):
                 elif code == OPT_COMMENT:
                     info["comment"] = val.decode("utf-8", errors="replace")
             info["tsresol"] = tsresol
-            ts_scales[idb_count] = 10 ** tsresol if (tsresol & 0x80) == 0 else 2 ** (tsresol & 0x7F)
+            scale = 10 ** tsresol if (tsresol & 0x80) == 0 else 2 ** (tsresol & 0x7F)
+            ts_meta[idb_count] = (scale, tsresol)
             idb_count += 1
         elif btype == BLOCK_DSB:
             dsb_count += 1
@@ -479,10 +487,20 @@ def inspect_pcapng(in_fh):
             padded_cap = (caplen + 3) & ~3
             if 20 + padded_cap > len(body):
                 raise ToolError(f"truncated EPB packet data at offset {offset}")
-            scale = ts_scales.get(iface_id, 1_000_000)
+            scale, resol = ts_meta.get(iface_id, (1_000_000, 6))
             ts_raw = (ts_hi << 32) | ts_lo
+            sec, rem = divmod(ts_raw, scale)
+            if (resol & 0x80) == 0:
+                ts_str = f"{sec}.{rem:0{resol}d}" if resol > 0 else f"{sec}"
+                nsec = rem if resol == 9 else (rem * 1_000_000_000) // scale
+            else:
+                nsec = (rem * 1_000_000_000) // scale
+                ts_str = f"{sec}.{nsec:09d}"
             info["interface_id"] = iface_id
-            info["timestamp"] = round(ts_raw / scale, 9)
+            info["timestamp"] = round(sec + rem / scale, 9)
+            info["timestamp_sec"] = sec
+            info["timestamp_nsec"] = nsec
+            info["timestamp_str"] = ts_str
             info["caplen"] = caplen
             info["origlen"] = origlen
 
@@ -527,9 +545,8 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     try:
         if args.inspect:
-            data = read_regular_input(args.inspect)
-            import io
-            report = inspect_pcapng(io.BytesIO(data))
+            with open_regular_input(args.inspect) as in_fh:
+                report = inspect_pcapng(in_fh)
             if args.json:
                 print(json.dumps(report, indent=2))
             else:
@@ -556,7 +573,7 @@ def main(argv=None):
                         )
                     elif b["name"] == "EPB":
                         extra = (
-                            f" iface={b['interface_id']} ts={b['timestamp']:.6f} "
+                            f" iface={b['interface_id']} ts={b['timestamp_str']} "
                             f"cap={b['caplen']} orig={b['origlen']}"
                         )
                     if "comment" in b:
@@ -575,9 +592,7 @@ def main(argv=None):
             in_ctx = None
             in_fh = sys.stdin.buffer
         else:
-            raw_pcap = read_regular_input(args.input)
-            import io
-            in_ctx = io.BytesIO(raw_pcap)
+            in_ctx = open_regular_input(args.input)
             in_fh = in_ctx
 
         try:

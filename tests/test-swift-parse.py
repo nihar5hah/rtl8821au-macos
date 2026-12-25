@@ -223,6 +223,25 @@ class TestSwiftMenuHelpers(unittest.TestCase):
         expect(isCaptivePortalResponse(statusCode: 200, body: "Sign in to Wi-Fi"), "200 login page")
         expect(isCaptivePortalResponse(statusCode: 511, body: "Auth required"), "511 portal")
 
+        // Captive portal redirect safety checks (loopback, link-local, userinfo, schemes).
+        expect(isAllowedCaptiveRedirectURL(URL(string: "http://captive.apple.com/hotspot-detect.html")!), "apple probe allowed")
+        expect(isAllowedCaptiveRedirectURL(URL(string: "https://login.cafe.example/portal")!), "public https allowed")
+        expect(!isAllowedCaptiveRedirectURL(URL(string: "http://127.0.0.1:8080/admin")!), "ipv4 loopback blocked")
+        expect(!isAllowedCaptiveRedirectURL(URL(string: "http://127.1/admin")!), "short ipv4 loopback blocked")
+        expect(!isAllowedCaptiveRedirectURL(URL(string: "http://2130706433/")!), "decimal loopback blocked")
+        expect(!isAllowedCaptiveRedirectURL(URL(string: "http://localhost/login")!), "localhost blocked")
+        expect(!isAllowedCaptiveRedirectURL(URL(string: "http://sub.localhost/login")!), "sub.localhost blocked")
+        expect(!isAllowedCaptiveRedirectURL(URL(string: "http://[::1]/login")!), "ipv6 loopback blocked")
+        expect(!isAllowedCaptiveRedirectURL(URL(string: "http://[::ffff:127.0.0.1]/login")!), "v4-mapped loopback blocked")
+        expect(!isAllowedCaptiveRedirectURL(URL(string: "http://169.254.169.254/latest/meta-data/")!), "ipv4 link-local blocked")
+        expect(!isAllowedCaptiveRedirectURL(URL(string: "http://[::ffff:169.254.169.254]/")!), "v4-mapped link-local blocked")
+        expect(!isAllowedCaptiveRedirectURL(URL(string: "http://[fe80::1]/login")!), "ipv6 link-local blocked")
+        expect(!isAllowedCaptiveRedirectURL(URL(string: "http://0.0.0.0/")!), "unspecified ipv4 blocked")
+        expect(!isAllowedCaptiveRedirectURL(URL(string: "http://user:pass@login.cafe.example/")!), "userinfo blocked")
+        expect(!isAllowedCaptiveRedirectURL(URL(string: "http://@login.cafe.example/")!), "empty userinfo blocked")
+        expect(!isAllowedCaptiveRedirectURL(URL(string: "javascript:alert(1)")!), "non-http scheme blocked")
+        expect(!isAllowedCaptiveRedirectURL(URL(string: "file:///etc/passwd")!), "file scheme blocked")
+
         // New telemetry JSON event parsing.
         if case .csaSwitch(let f, let t, let w, let txt) = parseTelemetrySummary(event: "csa_switch", obj: ["from": 36, "to": 149, "width": 80]) {
             expect(f == 36 && t == 149 && w == 80 && txt.contains("36 → 149"), "csa_switch with from")
@@ -260,6 +279,18 @@ class TestSwiftMenuHelpers(unittest.TestCase):
         self.assertIn("willSleepNotification", text)
         self.assertIn("didWakeNotification", text)
         self.assertIn("kSecAttrAccessibleWhenUnlockedThisDeviceOnly", text)
+
+    def test_wave3_safety_guards_present(self):
+        text = SRC.read_text()
+        self.assertIn("private var wakeGeneration: UInt64 = 0", text)
+        self.assertIn("generation == self.wakeGeneration", text)
+        self.assertIn("wakeRetryCount", text)
+        self.assertIn("terminateSynchronously", text)
+        self.assertIn("withStdinPipe: true", text)
+        self.assertIn("writeStdinLine", text)
+        self.assertIn("F_SETNOSIGPIPE", text)
+        self.assertIn("private let lock = NSLock()", text)
+        self.assertIn("isAllowedCaptiveRedirectURL", text)
 
 
 if __name__ == "__main__":

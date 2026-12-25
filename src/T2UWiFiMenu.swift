@@ -398,6 +398,58 @@ func isCaptivePortalResponse(statusCode: Int, body: String) -> Bool {
     return statusCode != 200 || !body.contains("Success")
 }
 
+func isAllowedCaptiveRedirectURL(_ url: URL) -> Bool {
+    guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+        return false
+    }
+    if url.user != nil || url.password != nil { return false }
+    if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+       comps.user != nil || comps.password != nil ||
+       comps.percentEncodedUser != nil || comps.percentEncodedPassword != nil {
+        return false
+    }
+    guard let rawHost = url.host?.lowercased(), !rawHost.isEmpty else { return false }
+    let host = rawHost.hasSuffix(".") ? String(rawHost.dropLast()) : rawHost
+    let bareHost = (host.hasPrefix("[") && host.hasSuffix("]"))
+        ? String(host.dropFirst().dropLast())
+        : host
+    if bareHost == "localhost" || bareHost.hasSuffix(".localhost") { return false }
+
+    var v4 = in_addr()
+    if inet_pton(AF_INET, bareHost, &v4) == 1 {
+        let addr = UInt32(bigEndian: v4.s_addr)
+        if (addr & 0xFF00_0000) == 0x7F00_0000 { return false } // 127.0.0.0/8
+        if (addr & 0xFFFF_0000) == 0xA9FE_0000 { return false } // 169.254.0.0/16
+        if (addr & 0xFF00_0000) == 0x0000_0000 { return false } // 0.0.0.0/8
+        return true
+    }
+
+    let v6Text = bareHost.split(separator: "%", maxSplits: 1).first.map(String.init) ?? bareHost
+    var v6 = in6_addr()
+    if inet_pton(AF_INET6, v6Text, &v6) == 1 {
+        let bytes = withUnsafeBytes(of: v6) { Array($0) }
+        if bytes[0..<15].allSatisfy({ $0 == 0 }) && (bytes[15] == 0 || bytes[15] == 1) { return false } // :: or ::1
+        if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 { return false } // fe80::/10
+        let isV4Mapped = bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xFF && bytes[11] == 0xFF
+        if isV4Mapped {
+            let b0 = bytes[12], b1 = bytes[13]
+            if b0 == 127 || b0 == 0 || (b0 == 169 && b1 == 254) { return false }
+        }
+        return true
+    }
+
+    // Also reject decimal/hex/octal/short IPv4 forms such as 2130706433, 0x7f000001, or 127.1.
+    var v4Alt = in_addr()
+    if inet_aton(bareHost, &v4Alt) == 1 {
+        let addr = UInt32(bigEndian: v4Alt.s_addr)
+        if (addr & 0xFF00_0000) == 0x7F00_0000 { return false }
+        if (addr & 0xFFFF_0000) == 0xA9FE_0000 { return false }
+        if (addr & 0xFF00_0000) == 0x0000_0000 { return false }
+        return true
+    }
+    return true
+}
+
 enum TelemetrySummary: Equatable {
     case csaSwitch(from: Int?, to: Int, width: Int?, text: String)
     case acsChoice(channel: Int, width: Int?, text: String)
@@ -767,6 +819,7 @@ final class ShareBrokerSession {
 
 final class DriverProcess {
     private(set) var pid: pid_t = 0
+    private var stdinWriteFd: Int32 = -1
     private var stdoutSource: DispatchSourceRead?
     private var stderrSource: DispatchSourceRead?
     private var stdoutBuf = Data()
@@ -785,14 +838,23 @@ final class DriverProcess {
         args: [String],
         passphrase: String? = nil,
         extraInheritFd: Int32? = nil,
+        withStdinPipe: Bool = false,
         onStdoutLine: @escaping (String) -> Void,
         onStderrLine: @escaping (String) -> Void,
         onExit: @escaping (Int32) -> Void
     ) -> Bool {
+        var inPipe: [Int32] = [-1, -1]
         var outPipe: [Int32] = [-1, -1]
         var errPipe: [Int32] = [-1, -1]
-        guard pipe(&outPipe) == 0 else { return false }
+        if withStdinPipe {
+            guard pipe(&inPipe) == 0 else { return false }
+        }
+        guard pipe(&outPipe) == 0 else {
+            if inPipe[0] >= 0 { close(inPipe[0]); close(inPipe[1]) }
+            return false
+        }
         guard pipe(&errPipe) == 0 else {
+            if inPipe[0] >= 0 { close(inPipe[0]); close(inPipe[1]) }
             close(outPipe[0]); close(outPipe[1])
             return false
         }
@@ -801,6 +863,7 @@ final class DriverProcess {
         var fullArgs = [executable] + args
         if let secret = passphrase {
             guard pipe(&secPipe) == 0 else {
+                if inPipe[0] >= 0 { close(inPipe[0]); close(inPipe[1]) }
                 close(outPipe[0]); close(outPipe[1])
                 close(errPipe[0]); close(errPipe[1])
                 return false
@@ -820,7 +883,11 @@ final class DriverProcess {
 
         var actions: posix_spawn_file_actions_t?
         posix_spawn_file_actions_init(&actions)
-        posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
+        if withStdinPipe {
+            posix_spawn_file_actions_adddup2(&actions, inPipe[0], STDIN_FILENO)
+        } else {
+            posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
+        }
         posix_spawn_file_actions_adddup2(&actions, outPipe[1], STDOUT_FILENO)
         posix_spawn_file_actions_adddup2(&actions, errPipe[1], STDERR_FILENO)
         if secPipe[0] >= 0 {
@@ -844,18 +911,27 @@ final class DriverProcess {
 
         var childPid: pid_t = 0
         let rc = posix_spawn(&childPid, executable, &actions, &attr, cArgs, environ)
+        if inPipe[0] >= 0 { close(inPipe[0]) }
         close(outPipe[1])
         close(errPipe[1])
         if secPipe[0] >= 0 { close(secPipe[0]) }
 
         guard rc == 0 else {
+            if inPipe[1] >= 0 { close(inPipe[1]) }
             close(outPipe[0])
             close(errPipe[0])
             return false
         }
 
+        if inPipe[1] >= 0 {
+            _ = fcntl(inPipe[1], F_SETNOSIGPIPE, 1)
+            let cur = fcntl(inPipe[1], F_GETFL)
+            if cur >= 0 { _ = fcntl(inPipe[1], F_SETFL, cur | O_NONBLOCK) }
+        }
+
         lock.lock()
         pid = childPid
+        stdinWriteFd = inPipe[1]
         running = true
         lock.unlock()
 
@@ -883,19 +959,59 @@ final class DriverProcess {
             var status: Int32 = 0
             while waitpid(childPid, &status, 0) < 0 && errno == EINTR {}
             let exitCode: Int32 = (status & 0x7f) == 0 ? ((status >> 8) & 0xff) : (128 + (status & 0x7f))
+            if let self {
+                self.lock.lock()
+                if self.pid == childPid {
+                    if self.stdinWriteFd >= 0 {
+                        close(self.stdinWriteFd)
+                        self.stdinWriteFd = -1
+                    }
+                    self.running = false
+                    self.pid = 0
+                }
+                self.lock.unlock()
+            }
             queue.async {
                 self?.stdoutSource?.cancel()
                 self?.stderrSource?.cancel()
                 self?.stdoutSource = nil
                 self?.stderrSource = nil
-                self?.lock.lock()
-                self?.running = false
-                self?.pid = 0
-                self?.lock.unlock()
                 DispatchQueue.main.async { onExit(exitCode) }
             }
         }
         return true
+    }
+
+    func writeStdinLine(_ line: String) {
+        let payload = Array((line.hasSuffix("\n") ? line : line + "\n").utf8)
+        lock.lock()
+        let fd = running ? stdinWriteFd : -1
+        if fd >= 0 {
+            payload.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var written = 0
+                while written < raw.count {
+                    let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+                    if n > 0 {
+                        written += n
+                    } else if n < 0 && errno == EINTR {
+                        continue
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+        lock.unlock()
+    }
+
+    func closeStdin() {
+        lock.lock()
+        if stdinWriteFd >= 0 {
+            close(stdinWriteFd)
+            stdinWriteFd = -1
+        }
+        lock.unlock()
     }
 
     private func drainFD(_ fd: Int32, isStdout: Bool, handler: @escaping (String) -> Void) {
@@ -939,6 +1055,38 @@ final class DriverProcess {
             let stillSame = self.running && self.pid == target
             self.lock.unlock()
             if stillSame { kill(target, SIGTERM) }
+        }
+    }
+
+    func terminateSynchronously(timeoutMs: Int = 800) {
+        closeStdin()
+        lock.lock()
+        let target = pid
+        let active = running
+        lock.unlock()
+        guard active, target > 0 else { return }
+        kill(target, SIGTERM)
+        let deadline = Date().addingTimeInterval(Double(max(0, timeoutMs)) / 1000.0)
+        while Date() < deadline {
+            lock.lock()
+            let stillSame = running && pid == target
+            lock.unlock()
+            if !stillSame { return }
+            usleep(20_000)
+        }
+        lock.lock()
+        let stillSame = running && pid == target
+        lock.unlock()
+        if stillSame {
+            kill(target, SIGKILL)
+            let killDeadline = Date().addingTimeInterval(0.2)
+            while Date() < killDeadline {
+                lock.lock()
+                let alive = running && pid == target
+                lock.unlock()
+                if !alive { return }
+                usleep(10_000)
+            }
         }
     }
 }
@@ -1037,7 +1185,21 @@ enum AdapterMode {
 }
 
 private final class CaptiveRedirectBlocker: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    var redirectURL: URL?
+    private let lock = NSLock()
+    private var _redirectURL: URL?
+
+    var redirectURL: URL? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _redirectURL
+        }
+        set {
+            lock.lock()
+            _redirectURL = newValue
+            lock.unlock()
+        }
+    }
 
     func urlSession(
         _ session: URLSession,
@@ -1046,7 +1208,7 @@ private final class CaptiveRedirectBlocker: NSObject, URLSessionTaskDelegate, @u
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        if let url = request.url, let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+        if let url = request.url, isAllowedCaptiveRedirectURL(url) {
             redirectURL = url
         }
         completionHandler(nil)
@@ -1107,12 +1269,16 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
     private var activeProcess: DriverProcess?
     private var dashboardProcess: DriverProcess?
     private var dashboardPort: UInt16?
+    private var dashboardHistory: [String] = []
+    private let maxDashboardHistory = 200
     private var shareBroker: ShareBrokerSession?
 
     private var adapterPresent = false
     private var userStoppedSession = false
     private var isSleeping = false
     private var waitingForWakeReconnect = false
+    private var wakeGeneration: UInt64 = 0
+    private var wakeRetryCount = 0
     private var pendingAutoConnectAfterScan = false
     private var activeConnectionProfile: SavedProfile?
     private var resumeAfterWake: SavedProfile?
@@ -1230,7 +1396,7 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
                     } else {
                         self.userStoppedSession = false
                         if self.waitingForWakeReconnect && self.resumeAfterWake != nil {
-                            self.scheduleWakeReconnectAttempt(delay: 0.8)
+                            self.scheduleWakeReconnectAttempt(delay: 0.8, generation: self.wakeGeneration)
                         } else {
                             self.scheduleAutoConnectIfEligible()
                         }
@@ -1246,7 +1412,7 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         cancelCaptivePortalProbe()
         activeProcess?.stopGracefully()
-        dashboardProcess?.stopGracefully()
+        dashboardProcess?.terminateSynchronously()
         dashboardProcess = nil
         dashboardPort = nil
         shareBroker?.cleanup()
@@ -1254,8 +1420,10 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func handleWillSleep(_ notification: Notification) {
+        wakeGeneration &+= 1
         isSleeping = true
         waitingForWakeReconnect = false
+        wakeRetryCount = 0
         pendingAutoConnectAfterScan = false
         if activeProcess?.isRunning == true {
             if case .connected = mode, let activeProfile = activeConnectionProfile, !userStoppedSession {
@@ -1276,31 +1444,50 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func handleDidWake(_ notification: Notification) {
         isSleeping = false
+        wakeGeneration &+= 1
+        let gen = wakeGeneration
         guard let target = resumeAfterWake, !userStoppedSession else {
             resumeAfterWake = nil
             return
         }
         waitingForWakeReconnect = true
+        wakeRetryCount = 0
         logWindow.append("System woke — waiting for USB re-enumeration to resume “\(target.ssid)”…")
-        scheduleWakeReconnectAttempt(delay: 1.5)
+        scheduleWakeReconnectAttempt(delay: 1.5, generation: gen)
     }
 
     @objc private func handleWillPowerOff(_ notification: Notification) {
+        wakeGeneration &+= 1
         isSleeping = true
         resumeAfterWake = nil
         waitingForWakeReconnect = false
+        wakeRetryCount = 0
         cancelCaptivePortalProbe()
         activeProcess?.stopGracefully()
-        dashboardProcess?.stopGracefully()
+        dashboardProcess?.terminateSynchronously()
         shareBroker?.cleanup()
         shareBroker = nil
     }
 
-    private func scheduleWakeReconnectAttempt(delay: TimeInterval) {
+    private func scheduleWakeReconnectAttempt(delay: TimeInterval, generation: UInt64) {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self, !self.isSleeping, self.waitingForWakeReconnect, !self.userStoppedSession,
+            guard let self,
+                  generation == self.wakeGeneration,
+                  !self.isSleeping,
+                  self.waitingForWakeReconnect,
+                  !self.userStoppedSession,
                   let target = self.resumeAfterWake else { return }
-            guard self.activeProcess?.isRunning != true else { return }
+            if self.activeProcess?.isRunning == true {
+                if self.wakeRetryCount < 12 {
+                    self.wakeRetryCount += 1
+                    self.scheduleWakeReconnectAttempt(delay: 0.5, generation: generation)
+                } else {
+                    self.waitingForWakeReconnect = false
+                    self.resumeAfterWake = nil
+                    self.logWindow.append("Wake resume timed out: previous driver session still running")
+                }
+                return
+            }
             if self.usbWatcher?.checkConnectedNow() ?? self.adapterPresent {
                 self.adapterPresent = true
                 self.waitingForWakeReconnect = false
@@ -1310,7 +1497,9 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 // Keep waiting briefly for slow USB re-enumeration; usbWatcher will also trigger us.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) { [weak self] in
-                    guard let self, self.waitingForWakeReconnect else { return }
+                    guard let self,
+                          generation == self.wakeGeneration,
+                          self.waitingForWakeReconnect else { return }
                     self.waitingForWakeReconnect = false
                     self.resumeAfterWake = nil
                     self.logWindow.append("Wake resume timed out: adapter not re-enumerated")
@@ -1451,7 +1640,14 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
                 }
                 if isCaptivePortalResponse(statusCode: code, body: body) {
                     self.captivePortalDetected = true
-                    self.captivePortalURL = redirect ?? probeURL
+                    if let redirect, isAllowedCaptiveRedirectURL(redirect) {
+                        self.captivePortalURL = redirect
+                    } else {
+                        if let redirect {
+                            self.logWindow.append("Blocked unsafe captive portal redirect: \(redirect.absoluteString)")
+                        }
+                        self.captivePortalURL = probeURL
+                    }
                     self.logWindow.append("Captive Portal Detected (HTTP \(code)) — open \(self.captivePortalURL.absoluteString)")
                     self.updateStatusIcon()
                     self.rebuildMenu()
@@ -1908,6 +2104,11 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         if line.hasPrefix("{"), let data = line.data(using: .utf8),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let event = obj["type"] as? String {
+            if dashboardHistory.count >= maxDashboardHistory {
+                dashboardHistory.removeFirst()
+            }
+            dashboardHistory.append(line)
+            dashboardProcess?.writeStdinLine(line)
             handleJsonEvent(event, obj)
             return
         }
@@ -2083,15 +2284,21 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Actions
 
     @objc private func actionStop() {
+        wakeGeneration &+= 1
         userStoppedSession = true
         pendingAutoConnectAfterScan = false
         waitingForWakeReconnect = false
+        wakeRetryCount = 0
         resumeAfterWake = nil
         logWindow.append("Sending SIGINT to stop active session…")
         activeProcess?.stopGracefully()
     }
 
     @objc private func actionOpenCaptivePortal() {
+        guard isAllowedCaptiveRedirectURL(captivePortalURL) else {
+            logWindow.append("Blocked unsafe captive portal URL: \(captivePortalURL.absoluteString)")
+            return
+        }
         NSWorkspace.shared.open(captivePortalURL)
     }
 
@@ -2644,6 +2851,7 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         let ok = proc.start(
             executable: pythonBin,
             args: [script, "--port", String(port)],
+            withStdinPipe: true,
             onStdoutLine: { [weak self] line in self?.logWindow.append("[dash] \(line)") },
             onStderrLine: { [weak self] line in self?.logWindow.append("[dash:err] \(line)") },
             onExit: { [weak self] code in
@@ -2660,6 +2868,9 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
             showAlert(title: "Failed to Start Dashboard", message: "Could not launch \(pythonBin) \(script).")
             return
         }
+        for line in dashboardHistory {
+            proc.writeStdinLine(line)
+        }
         rebuildMenu()
         logWindow.append("Live dashboard listening on http://127.0.0.1:\(port)/")
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
@@ -2670,6 +2881,7 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func actionStopDashboard() {
+        dashboardProcess?.closeStdin()
         dashboardProcess?.stopGracefully()
     }
 
@@ -2710,7 +2922,9 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func actionQuit() {
         activeProcess?.stopGracefully()
-        dashboardProcess?.stopGracefully()
+        dashboardProcess?.terminateSynchronously()
+        dashboardProcess = nil
+        dashboardPort = nil
         shareBroker?.cleanup()
         NSApp.terminate(nil)
     }
