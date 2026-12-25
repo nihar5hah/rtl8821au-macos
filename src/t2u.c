@@ -49,6 +49,7 @@
 #include "t2u_ps_defrag.h"
 #include "t2u_phy_tune.h"
 #include "t2u_ft.h"
+#include "t2u_wps_dpp.h"
 
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 static volatile sig_atomic_t interrupted;
@@ -8347,7 +8348,7 @@ static int selftest(void) {
     (void)decodeBeacon(record, length, &beacon);
   }
   puts("PASS: conditional radio tables, RX descriptor bounds and beacon IE bounds");
-  return phyDmSelftest() || hwAccelSelftest() || ipv6Selftest() || modesSelftest() || monitorSelftest() || monTxSelftest() || securitySelftest() || ccmpSelftest() || psDefragSelftest() || throughputSelftest() || nd6Selftest() || dhcpSelftest() || leaseSelftest() || ipSelftest() || benchSelftest() || blockAckSelftest() || txBlockAckSelftest() || wpaSelftest() || kvrSelftest() || kvrPmfSelftest() || ftSelftest() || sidecarSelftest() || tdlsAnqpSelftest() || repeaterSelftest();
+  return phyDmSelftest() || hwAccelSelftest() || ipv6Selftest() || modesSelftest() || monitorSelftest() || monTxSelftest() || securitySelftest() || ccmpSelftest() || psDefragSelftest() || throughputSelftest() || nd6Selftest() || dhcpSelftest() || leaseSelftest() || ipSelftest() || benchSelftest() || blockAckSelftest() || txBlockAckSelftest() || wpaSelftest() || kvrSelftest() || kvrPmfSelftest() || ftSelftest() || sidecarSelftest() || tdlsAnqpSelftest() || repeaterSelftest() || wpsDppSelftest();
 }
 
 static bool removed; // Set by rxFailure; cleared by any register success or a reopen.
@@ -12067,6 +12068,8 @@ static void printUsage(FILE *stream, const char *program) {
   fputs("fw40-rate-test FILE SSID 36..48|149..161 requests firmware-controlled HT40 MCS0..7 with RSSI feedback\n", stream);
   fputs("Global flags: --json (NDJSON telemetry), --mac random|XX:XX:XX:XX:XX:XX (custom MAC), --passphrase-fd N (pipe/socketpair secret input), --hw-crypto (HW AES CAM), --anqp (query ANQP during scan), --tdls-peer MAC (802.11z TDLS direct peer)\n", stream);
   fputs("anqp-scan FILE CHANNEL BSSID: query 802.11u/Passpoint ANQP GAS elements from an advertising AP\n", stream);
+  fputs("dpp-bootstrap [CHANNEL]: generate an ephemeral P-256 Wi-Fi Easy Connect (DPP) QR bootstrap URI\n", stream);
+  fputs("Onboarding flags: --wps-pbc (WPS push-button), --wps-pin PIN (authorized 8-digit WPS PIN with checksum), --dpp-uri URI (Wi-Fi Easy Connect DPP QR URI)\n", stream);
   fputs("PHY tuning flags: --tx-power-cap DBM (0..30, cap-down only), --rts-threshold N (0..2347), --cts-to-self, --retry-limit SHORT:LONG (1..63 each), --short-preamble, --tx-ldpc (gated on AP RX-LDPC), --obss-intolerant\n", stream);
   fputs("Sidecar flags (STA session commands only): --monitor-pcap PATH (DLT 127 Radiotap pcap of STA RX + EAPOL/SW TX, O_CREAT|O_TRUNC|O_NOFOLLOW 0600; never '-') and --keylog PATH (0600 Wireshark 80211_keys UAT file with own-session PMK)\n", stream);
   fputs("AP flags (ap-local/ap-test/ap-share-test/p2p-go): --ap-width 20|40|40+|40-|80 (5G VHT80=433Mbps), --acs (or channel 'auto'), --open, --owe, --owe-transition HIDDEN_SSID, --extra-ssid NAME, --sta-rate-limit KBPS, --wds, --wpa3, --wpa2-wpa3, --pmf optional|required|off, --csa SECONDS:CHANNEL (announce IE 37 and switch), --dhcp-range START-END, --dhcp-lease SEC, --dhcp-dns IP, --hw-crypto, --mac\n", stream);
@@ -12240,6 +12243,21 @@ int main(int argc, char **argv) {
         char *end; long fd = strtol(argv[i + 1], &end, 10);
         if (!argv[i + 1][0] || *end || fd < 3 || fd > INT_MAX) return 2;
         repeaterCfg.apPassphraseFd = (int)fd; i += 2;
+      } else if (!endFlags && !strcmp(argv[i], "--wps-pbc")) {
+        wpsDppCfg.wpsPbc = true; i++;
+      } else if (!endFlags && !strcmp(argv[i], "--wps-pin")) {
+        if (i + 1 >= argc || !wpsPinValid(argv[i + 1])) return 2;
+        snprintf(wpsDppCfg.wpsPin, sizeof(wpsDppCfg.wpsPin), "%s", argv[i + 1]);
+        wpsDppCfg.wpsPinSet = true; i += 2;
+      } else if (!endFlags && !strcmp(argv[i], "--dpp-uri")) {
+        if (i + 1 >= argc || !argv[i + 1][0] || strlen(argv[i + 1]) >= sizeof(wpsDppCfg.dppUri))
+          return 2;
+        struct dpp_global *checkDpp = dpp_global_init(NULL);
+        int ok = checkDpp ? dppParseQrUri(checkDpp, argv[i + 1], NULL) : -1;
+        if (checkDpp) dpp_global_deinit(checkDpp);
+        if (ok != 0) return 2;
+        snprintf(wpsDppCfg.dppUri, sizeof(wpsDppCfg.dppUri), "%s", argv[i + 1]);
+        wpsDppCfg.dppUriSet = true; i += 2;
       } else {
         argv[out++] = argv[i++];
       }
@@ -12248,6 +12266,19 @@ int main(int argc, char **argv) {
     if (argc < 2) return 2;
   }
   // Parse optional trailing/interleaved station/AP flags (after command, FILE, SSID).
+  if (argc >= 2 && !strcmp(argv[1], "dpp-bootstrap")) {
+    if (argc > 3 || wpsDppCfg.wpsPbc || wpsDppCfg.wpsPinSet || wpsDppCfg.dppUriSet) return 2;
+    unsigned dppCh = 0;
+    if (argc == 3) {
+      char *end; unsigned long ch = strtoul(argv[2], &end, 10);
+      if (!argv[2][0] || argv[2][0] < '0' || argv[2][0] > '9' || *end || ch == 0 || ch > UINT_MAX)
+        return 2;
+      dppCh = (unsigned)ch;
+    }
+    int rc = dppBootstrapCommand(dppCh, jsonOutput);
+    wpsDppWipeConfig(&wpsDppCfg);
+    return rc;
+  }
   bool anySecFlag = false;
   if (argc >= 5 && strcmp(argv[1], "monitor") != 0 && strcmp(argv[1], "survey") != 0 &&
       strcmp(argv[1], "monitor-inject") != 0 && strcmp(argv[1], "inject") != 0 &&
@@ -12329,6 +12360,13 @@ int main(int argc, char **argv) {
   if (secCfg.eapMode != EAP_MODE_NONE) {
     if (!secCfg.eapIdentity[0]) return 2;
     if (secCfg.eapMode == EAP_MODE_TLS && (!secCfg.eapClientCert[0] || !secCfg.eapPrivateKey[0])) return 2;
+  }
+  if ((wpsDppCfg.wpsPbc && wpsDppCfg.wpsPinSet) ||
+      ((wpsDppCfg.wpsPbc || wpsDppCfg.wpsPinSet) && wpsDppCfg.dppUriSet) ||
+      ((wpsDppCfg.wpsPbc || wpsDppCfg.wpsPinSet || wpsDppCfg.dppUriSet) &&
+       (secCfg.openMode || secCfg.oweMode || secCfg.eapMode != EAP_MODE_NONE))) {
+    wpsDppWipeConfig(&wpsDppCfg);
+    return 2;
   }
   char *connectArgs[7] = {0};
   if ((argc == 4 || argc == 5) && !strcmp(argv[1], "connect")) {
@@ -12774,6 +12812,11 @@ int main(int argc, char **argv) {
   }
   if ((bssidSelected || anySecFlag) && ((!apTestMode && (directInject || monInject || modesCfg.ibss || modesCfg.p2pScan || anqpScanCmd || !calibrate || !ssid)) ||
       (apTestMode && (bssidSelected || secCfg.eapMode != EAP_MODE_NONE)))) return 2;
+  if ((wpsDppCfg.wpsPbc || wpsDppCfg.wpsPinSet || wpsDppCfg.dppUriSet) &&
+      (!authenticate || repeaterCfg.active || !ssid)) {
+    wpsDppWipeConfig(&wpsDppCfg);
+    return 2;
+  }
   bool firmware = (argc == 3 && strcmp(argv[1], "firmware-test") == 0) || scan;
   bool shutdownOnly = argc == 2 && !strcmp(argv[1], "power-off");
   if (!firmware && !shutdownOnly && (argc != 2 || (strcmp(argv[1], "probe") != 0 &&
@@ -12786,7 +12829,9 @@ int main(int argc, char **argv) {
     struct rlimit noCore = {0,0};
     if (setrlimit(RLIMIT_CORE, &noCore)) { perror("disable core dump"); return 1; }
   }
-  bool needPmk = authenticate && !secCfg.openMode && !secCfg.oweMode && secCfg.eapMode == EAP_MODE_NONE;
+  bool onboardingMode = wpsDppCfg.wpsPbc || wpsDppCfg.wpsPinSet || wpsDppCfg.dppUriSet;
+  bool needPmk = authenticate && !secCfg.openMode && !secCfg.oweMode &&
+                 secCfg.eapMode == EAP_MODE_NONE && !onboardingMode;
   if (needPmk) {
     if (!ssid) return 2;
     char passphrase[256];
@@ -12883,6 +12928,11 @@ int main(int argc, char **argv) {
   if (dataMode == 3 && tunnelStart()) { result = LIBUSB_ERROR_ACCESS; goto done; }
   if (openCapture && captureOpen(&monitor, monInject ? monTxConfig.outPath : argv[5], monitorFilter)) {
     result = SESSION_SETUP_FAILED;
+    goto done;
+  }
+  if (onboardingMode) {
+    fputs("WPS/DPP: CLI validated; live over-the-air USB onboarding loop is not yet wired\n", stderr);
+    result = LIBUSB_ERROR_NOT_SUPPORTED;
     goto done;
   }
   result = libusb_init(&context);
@@ -13017,6 +13067,7 @@ done:
   activeApPmk = NULL;
   forced_memzero(&secCfg, sizeof(secCfg));
   forced_memzero(&repeaterCfg, sizeof(repeaterCfg));
+  wpsDppWipeConfig(&wpsDppCfg);
   if (result < 0) fprintf(stderr, "FAIL: %s\n",
                          result == SESSION_LINK_LOST ? "association lost" :
                          result == SESSION_LEASE_LOST ? "DHCP lease lost" :
