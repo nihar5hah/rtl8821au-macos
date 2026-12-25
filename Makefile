@@ -31,14 +31,14 @@ all: build/t2u build/t2u-tunnel build/t2u-share-test
 SWIFTC ?= swiftc
 APP_BUNDLE = build/T2U Wi-Fi.app
 
-app: build/t2u build/t2u-tunnel build/t2u-share-test src/T2UWiFiMenu.swift references/rtw88/firmware/rtw8821a_fw.bin scripts/t2u-extcap.py
+app: build/t2u build/t2u-tunnel build/t2u-share-test src/T2UWiFiMenu.swift references/rtw88/firmware/rtw8821a_fw.bin scripts/t2u-extcap.py scripts/t2u-dashboard.py
 	mkdir -p "$(APP_BUNDLE)/Contents/MacOS" "$(APP_BUNDLE)/Contents/Resources"
 	$(SWIFTC) -sdk "$(SDKROOT)" -target arm64-apple-macos15.0 -O -warnings-as-errors \
 		-framework AppKit -framework IOKit -framework Security \
 		src/T2UWiFiMenu.swift -o "$(APP_BUNDLE)/Contents/MacOS/T2U Wi-Fi"
 	cp -f build/t2u build/t2u-tunnel build/t2u-share-test "$(APP_BUNDLE)/Contents/Resources/"
-	cp -f references/rtw88/firmware/rtw8821a_fw.bin scripts/t2u-extcap.py "$(APP_BUNDLE)/Contents/Resources/"
-	chmod 755 "$(APP_BUNDLE)/Contents/Resources/t2u" "$(APP_BUNDLE)/Contents/Resources/t2u-tunnel" "$(APP_BUNDLE)/Contents/Resources/t2u-share-test" "$(APP_BUNDLE)/Contents/Resources/t2u-extcap.py"
+	cp -f references/rtw88/firmware/rtw8821a_fw.bin scripts/t2u-extcap.py scripts/t2u-dashboard.py "$(APP_BUNDLE)/Contents/Resources/"
+	chmod 755 "$(APP_BUNDLE)/Contents/Resources/t2u" "$(APP_BUNDLE)/Contents/Resources/t2u-tunnel" "$(APP_BUNDLE)/Contents/Resources/t2u-share-test" "$(APP_BUNDLE)/Contents/Resources/t2u-extcap.py" "$(APP_BUNDLE)/Contents/Resources/t2u-dashboard.py"
 	printf '%s\n' \
 		'<?xml version="1.0" encoding="UTF-8"?>' \
 		'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
@@ -118,6 +118,10 @@ check: test build/t2u-sanitized build/t2u-tunnel build/t2u-tunnel-sanitized buil
 	python3 tests/test-monitor-sweep.py
 	python3 tests/test-extcap.py
 	python3 tests/test-command-args.py
+	python3 tests/test-pcap-analyze.py
+	python3 tests/test-pcap-tools.py
+	python3 tests/test-wave3-tools.py
+	python3 tests/test-swift-parse.py
 	./build/t2u-sanitized selftest
 	./build/t2u-tunnel selftest
 	./build/t2u-tunnel-sanitized selftest
