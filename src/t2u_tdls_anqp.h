@@ -70,6 +70,7 @@ struct AnqpOi {
 
 struct AnqpRealm {
   uint8_t encoding;
+  bool truncated;
   char name[128];
   uint8_t eapCount, eapMethods[ANQP_MAX_EAP_METHODS];
 };
@@ -94,6 +95,7 @@ struct AnqpResult {
   unsigned plmnCount;
   struct AnqpPlmn plmns[ANQP_MAX_PLMNS];
   unsigned domainCount;
+  bool domainTruncated[ANQP_MAX_DOMAINS];
   char domains[ANQP_MAX_DOMAINS][128];
 };
 
@@ -107,10 +109,12 @@ static const uint16_t anqpRequestedIds[7] = {
   ANQP_DOMAIN_NAME
 };
 
-static void anqpCopyStr(char *dst, size_t dstCap, const uint8_t *src, size_t srcLen) {
-  size_t n = srcLen < dstCap - 1 ? srcLen : dstCap - 1;
+static bool anqpCopyStr(char *dst, size_t dstCap, const uint8_t *src, size_t srcLen) {
+  bool truncated = srcLen >= dstCap;
+  size_t n = truncated ? dstCap - 1 : srcLen;
   if (n) memcpy(dst, src, n);
   dst[n] = '\0';
+  return truncated;
 }
 
 static int anqpParseInterworkingIe(const uint8_t *p, size_t n, struct AnqpBeaconInfo *out) {
@@ -382,7 +386,7 @@ static int anqpDecodeNaiRealm(const uint8_t *p, size_t n, struct AnqpResult *out
     struct AnqpRealm *r = out->realmCount < ANQP_MAX_REALMS ? &out->realms[out->realmCount++] : NULL;
     if (r) {
       r->encoding = encoding;
-      anqpCopyStr(r->name, sizeof(r->name), p + off, rlen);
+      r->truncated = anqpCopyStr(r->name, sizeof(r->name), p + off, rlen);
       r->eapCount = 0;
     }
     off += rlen;
@@ -456,8 +460,10 @@ static int anqpDecodeDomain(const uint8_t *p, size_t n, struct AnqpResult *out) 
   for (size_t off = 0; off < n;) {
     uint8_t dlen = p[off++];
     if (dlen > n - off) return -1;
-    if (out->domainCount < ANQP_MAX_DOMAINS)
-      anqpCopyStr(out->domains[out->domainCount++], sizeof(out->domains[0]), p + off, dlen);
+    if (out->domainCount < ANQP_MAX_DOMAINS) {
+      unsigned idx = out->domainCount++;
+      out->domainTruncated[idx] = anqpCopyStr(out->domains[idx], sizeof(out->domains[0]), p + off, dlen);
+    }
     off += dlen;
   }
   return 0;
@@ -586,10 +592,12 @@ static struct AnqpPasspointMatch anqpMatchPasspoint(const struct AnqpBeaconInfo 
   m.roamingOiPresent = (r && r->oiCount > 0) || (bi && bi->rcOiCount > 0);
   if (!realm || !*realm || !r) return m;
   for (unsigned i = 0; i < r->domainCount && !m.realmMatch; i++)
-    if (anqpSingleRealmMatches(r->domains[i], strlen(r->domains[i]), realm))
+    if (!r->domainTruncated[i] &&
+        anqpSingleRealmMatches(r->domains[i], strlen(r->domains[i]), realm))
       m.realmMatch = true;
   for (unsigned i = 0; i < r->realmCount && !m.realmMatch; i++)
-    if (anqpRealmListMatches(r->realms[i].name, realm))
+    if (!r->realms[i].truncated &&
+        anqpRealmListMatches(r->realms[i].name, realm))
       m.realmMatch = true;
   m.matched = m.realmMatch;
   return m;
@@ -1060,7 +1068,8 @@ static int tdlsParseChanSwitch(const uint8_t *payload, size_t len, struct TdlsCh
   if (out->action == WLAN_TDLS_CHANNEL_SWITCH_REQUEST) {
     out->targetChannel = payload[off++];
     out->regClass = payload[off++];
-    if (!apChannel(out->targetChannel)) return -1;
+    uint8_t expRegClass = tdlsRegClassForChannel(out->targetChannel);
+    if (!expRegClass || out->regClass != expRegClass) return -1;
   } else if (out->action == WLAN_TDLS_CHANNEL_SWITCH_RESPONSE) {
     out->statusCode = WPA_GET_LE16(payload + off); off += 2;
   } else {
@@ -1524,7 +1533,7 @@ static size_t tdlsDecryptDirect(struct WpaSession *w, struct TdlsPeer *peer,
 }
 
 static void tdlsInitSession(struct WpaSession *w) {
-  if (!tdlsCfg.enabled || !w || w->open || !w->ap) return;
+  if (!tdlsCfg.enabled || !w || w->open || w->wep || w->wpa1 || !w->ap) return;
   tdlsClearPeer(&w->tdls);
   w->tdls.enabled = true;
   w->tdls.initiator = true;
@@ -1912,10 +1921,13 @@ static int tdlsAnqpSelftest(void) {
         cs.secChanOffset != 1 || !cs.hasTiming || cs.switchTimeUs != 1200 ||
         cs.switchTimeoutUs != 4800 || !tdlsLinkIdMatches(cs.linkIdIe, cs.linkIdLen, bssid, own, peerMac))
       return 1;
-    // Parser must also reject DFS target channel on wire and truncated IE.
+    // Parser must also reject DFS target channel, mismatched regClass, and truncated IE.
     csBuf[11] = 52;
     if (!tdlsParseChanSwitch(csBuf, csReqLen, &cs)) return 1;
     csBuf[11] = 149;
+    csBuf[12] = 81;
+    if (!tdlsParseChanSwitch(csBuf, csReqLen, &cs)) return 1;
+    csBuf[12] = 125;
     if (!tdlsParseChanSwitch(csBuf, csReqLen - 1, &cs)) return 1;
     size_t csRespLen = tdlsBuildChanSwitchResp(&csResp, 0, 1500, 5000, csBuf, sizeof(csBuf));
     if (!csRespLen || csBuf[10] != WLAN_TDLS_CHANNEL_SWITCH_RESPONSE ||
@@ -1950,6 +1962,27 @@ static int tdlsAnqpSelftest(void) {
     if (!pm.matched || !pm.realmMatch || pm.roamingOiPresent) return 1;
     pm = anqpMatchPasspoint(NULL, &naiOnly, "missing.org");
     if (pm.matched || pm.realmMatch) return 1;
+    // Oversized (>127B) domain and NAI realm must be skipped from suffix matching.
+    uint8_t longDomBody[1 + 128];
+    longDomBody[0] = 128;
+    memset(longDomBody + 1, 'a', 128);
+    memcpy(longDomBody + 1 + 127 - 13, ".corp.example", 13);
+    longDomBody[128] = 'x';
+    struct AnqpResult ovDom = {0};
+    if (anqpDecodeDomain(longDomBody, sizeof(longDomBody), &ovDom) ||
+        !ovDom.domainTruncated[0] || anqpMatchPasspoint(NULL, &ovDom, "corp.example").matched)
+      return 1;
+    uint8_t longNaiBody[2 + 2 + 1 + 1 + 128 + 1];
+    WPA_PUT_LE16(longNaiBody, 1);
+    WPA_PUT_LE16(longNaiBody + 2, 1 + 1 + 128 + 1);
+    longNaiBody[4] = 0;
+    longNaiBody[5] = 128;
+    memcpy(longNaiBody + 6, longDomBody + 1, 128);
+    longNaiBody[134] = 0;
+    struct AnqpResult ovNai = {0};
+    if (anqpDecodeNaiRealm(longNaiBody, sizeof(longNaiBody), &ovNai) ||
+        !ovNai.realms[0].truncated || anqpMatchPasspoint(NULL, &ovNai, "corp.example").matched)
+      return 1;
   }
 
   // 6. Expanded 802.1X EAP methods registered (GTC, MD5, PWD).

@@ -1321,13 +1321,16 @@ static unsigned meshPendingExpire(struct MeshNode *n, uint64_t nowMs) {
   return expired;
 }
 
+// ponytail: fixed 8-entry rate table evicts the oldest destination on 9+ concurrent
+// targets; upgrade to a larger table or global token bucket if larger meshes are needed.
 static bool meshPreqAllowed(struct MeshNode *n, const uint8_t dst[6], uint64_t nowMs) {
+  if (nowMs == UINT64_MAX) return false;
   struct MeshPreqRate *slot = NULL;
   struct MeshPreqRate *oldest = &n->preqRate[0];
   for (unsigned i = 0; i < MESH_MAX_PENDING_TX; i++) {
     struct MeshPreqRate *r = &n->preqRate[i];
     if (r->inUse && !memcmp(r->dst, dst, 6)) {
-      if (nowMs >= r->lastSentMs && nowMs - r->lastSentMs < MESH_PREQ_RATE_LIMIT_MS)
+      if (nowMs < r->lastSentMs || nowMs - r->lastSentMs < MESH_PREQ_RATE_LIMIT_MS)
         return false;
       slot = r;
       break;
@@ -1679,6 +1682,8 @@ static int meshSelftest(void) {
     MS_CHECK(used == MESH_MAX_PENDING_TX);
     MS_CHECK(meshPendingExpire(&a2, t2 + 100 + MESH_PENDING_TIMEOUT_MS + 10u) == MESH_MAX_PENDING_TX);
     MS_CHECK(!meshPendingPopReady(&a2, macD, t2 + 100 + MESH_PENDING_TIMEOUT_MS + 10u, qOut, &qLen, qRa));
+    MS_CHECK(!meshPreqAllowed(&a2, macD, UINT64_MAX));
+    MS_CHECK(!meshPreqAllowed(&a2, macD, t2));
   }
 #undef MS_CHECK
   puts("PASS: IEEE 802.11s mesh beacons/MPM/HWMP/4-addr data/DFS checks");

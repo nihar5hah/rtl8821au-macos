@@ -1923,9 +1923,29 @@ static int wpsOnboardRadio(libusb_device_handle *usb, const uint8_t efuse[512],
 finish_exchange:
   if (result == 0 && interrupted) result = LIBUSB_ERROR_INTERRUPTED;
   if (result == 0) {
-    if (!enr.hasCred ||
-        wpsDppExtractCred(enr.ssid, enr.ssidLen, enr.key, enr.keyLen,
-                          NULL, false, out) != 0) {
+    bool credWpa2Aes = (enr.cred.auth_type == WPS_AUTH_WPA2PSK &&
+                        enr.cred.encr_type == WPS_ENCR_AES);
+    bool credOpen = (secCfg.openMode &&
+                     enr.cred.auth_type == WPS_AUTH_OPEN &&
+                     enr.cred.encr_type == WPS_ENCR_NONE);
+    if (!enr.hasCred || (!credWpa2Aes && !credOpen)) {
+      result = LIBUSB_ERROR_ACCESS;
+    } else if (credOpen) {
+      if (enr.ssidLen == 0 || enr.ssidLen > SSID_MAX_LEN ||
+          memchr(enr.ssid, 0, enr.ssidLen)) {
+        result = LIBUSB_ERROR_ACCESS;
+      } else {
+        forced_memzero(out, sizeof(*out));
+        memcpy(out->ssid, enr.ssid, enr.ssidLen);
+        out->ssid[enr.ssidLen] = '\0';
+        out->ssidLen = enr.ssidLen;
+        out->isDpp = false;
+        out->channel = ap.channel;
+        memcpy(out->bssid, ap.bssid, ETH_ALEN);
+        out->hasBssid = true;
+      }
+    } else if (wpsDppExtractCred(enr.ssid, enr.ssidLen, enr.key, enr.keyLen,
+                                 NULL, false, out) != 0) {
       result = LIBUSB_ERROR_ACCESS;
     } else {
       out->isDpp = false;
@@ -2114,6 +2134,13 @@ static int dppOnboardRadio(libusb_device_handle *usb, const uint8_t efuse[512],
               wpabuf_clear_free(authConf);
               authConf = NULL;
               if (result < 0) break;
+              if (initAuth->remove_on_tx_status ||
+                  initAuth->auth_resp_status != DPP_STATUS_OK) {
+                dppAuthFreeClean(initAuth);
+                initAuth = NULL;
+                result = LIBUSB_ERROR_ACCESS;
+                break;
+              }
               gasReq = dpp_build_conf_req_helper(initAuth, "t2u-sta", DPP_NETROLE_STA,
                                                  NULL, NULL, NULL, NULL);
               if (!gasReq || wpabuf_len(gasReq) < 3) {

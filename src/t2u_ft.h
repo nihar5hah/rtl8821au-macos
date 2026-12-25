@@ -591,8 +591,8 @@ static inline int ftVerifyReassocResp(const struct FtCache *c,
     out->gtkRsc |= (uint64_t)parse.gtk[3 + i] << (8 * i);
   out->hasGtk = true;
 
-  if (pmfActive && parse.igtk) {
-    if (parse.igtk_len != 2 + 6 + 1 + 16 + 8 || parse.igtk[8] != 16) goto fail;
+  if (pmfActive) {
+    if (!parse.igtk || parse.igtk_len != 2 + 6 + 1 + 16 + 8 || parse.igtk[8] != 16) goto fail;
     uint16_t keyIdx = WPA_GET_LE16(parse.igtk);
     if (keyIdx != 4 && keyIdx != 5) goto fail;
     if (aes_unwrap(c->ptk.kek, c->ptk.kek_len, 2, parse.igtk + 9, out->igtk) != 0) goto fail;
@@ -1347,6 +1347,18 @@ static int ftSelftest(void) {
                              eapRrFtie, eapRrFtieLen, eapRr, eapRsnR1Len,
                              NULL, 0, NULL, 0, NULL, eapRrFtie + 4) == 0);
     FT_TEST_CHECK(ftVerifyReassocResp(&eapCache, ap2, eapRr, eapRrp, true, NULL, 0, &rk) == -1);
+    // Missing IGTK subelement under PMF must be rejected.
+    eapRrp = eapRsnR1Len + FT_MDIE_TLV_LEN;
+    eapRrFtieLen = ftTestBuildFtieIe(eapRr + eapRrp, 3, NULL, ap2Anonce, eapCache.snonce,
+                                     r1kh2, r0khId, r0khIdLen,
+                                     eapGtkSub, sizeof(eapGtkSub), NULL, 0);
+    eapRrp += eapRrFtieLen;
+    FT_TEST_CHECK(wpa_ft_mic(WPA_KEY_MGMT_FT_IEEE8021X, eapCache.ptk.kck, eapCache.ptk.kck_len,
+                             own, ap2, 6, eapRrMdie, FT_MDIE_TLV_LEN,
+                             eapRrFtie, eapRrFtieLen, eapRr, eapRsnR1Len,
+                             NULL, 0, NULL, 0, NULL, eapRrFtie + 4) == 0);
+    FT_TEST_CHECK(ftVerifyReassocResp(&eapCache, ap2, eapRr, eapRrp, true, NULL, 0, &rk) == -1 &&
+                  !rk.hasIgtk);
     ftCacheClear(&eapCache);
     forced_memzero(msk, sizeof(msk));
     forced_memzero(igtkPlain, sizeof(igtkPlain));

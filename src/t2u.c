@@ -12844,7 +12844,12 @@ int main(int argc, char **argv) {
         snprintf(secCfg.eapPhase2, sizeof(secCfg.eapPhase2), "%s", argv[i + 1]);
         anySecFlag = true; i += 2;
       } else if (!strcmp(argv[i], "--pac-file") && i + 1 < argc) {
-        if (!argv[i + 1][0] || strlen(argv[i + 1]) >= sizeof(secCfg.eapPacFile)) return 2;
+        if (secCfg.eapPacFile[0] || !argv[i + 1][0] ||
+            !strcmp(argv[i + 1], "-") || !strncmp(argv[i + 1], "blob://", 7) ||
+            strlen(argv[i + 1]) >= sizeof(secCfg.eapPacFile)) {
+          wpsDppWipeConfig(&wpsDppCfg);
+          return 2;
+        }
         snprintf(secCfg.eapPacFile, sizeof(secCfg.eapPacFile), "%s", argv[i + 1]);
         anySecFlag = true; i += 2;
       } else {
@@ -12854,19 +12859,24 @@ int main(int argc, char **argv) {
     argc = out;
   }
   if (secCfg.wpa1Mode && (secCfg.openMode || secCfg.wepMode || secCfg.wpa3Mode || secCfg.oweMode || ftOptIn ||
-      secCfg.eapMode != EAP_MODE_NONE || secCfg.pmfMode == PMF_REQUIRED ||
+      roamRssiEnabled || secCfg.eapMode != EAP_MODE_NONE || secCfg.pmfMode == PMF_REQUIRED ||
       psDefragCfg.fragThreshold || hwCryptoCfg.enabled)) {
     wpsDppWipeConfig(&wpsDppCfg);
     return 2;
   }
   if (secCfg.wepMode && (secCfg.openMode || secCfg.wpa1Mode || secCfg.wpa3Mode || secCfg.oweMode || ftOptIn ||
+      roamRssiEnabled || repeaterCfg.wds || sidecarKeylogPath[0] ||
       secCfg.eapMode != EAP_MODE_NONE || secCfg.pmfMode == PMF_REQUIRED ||
       psDefragCfg.fragThreshold || hwCryptoCfg.enabled ||
       wpsDppCfg.wpsPbc || wpsDppCfg.wpsPinSet || wpsDppCfg.dppUriSet)) {
     wpsDppWipeConfig(&wpsDppCfg);
     return 2;
   }
-  if (secCfg.eapPacFile[0] && secCfg.eapMode != EAP_MODE_FAST && secCfg.eapMode != EAP_MODE_TEAP) {
+  if (secCfg.eapPacFile[0] && secCfg.eapMode != EAP_MODE_FAST) {
+    wpsDppWipeConfig(&wpsDppCfg);
+    return 2;
+  }
+  if (secCfg.eapMode == EAP_MODE_FAST && !secCfg.eapPacFile[0]) {
     wpsDppWipeConfig(&wpsDppCfg);
     return 2;
   }
@@ -12895,10 +12905,18 @@ int main(int argc, char **argv) {
   }
   if ((wpsDppCfg.wpsPbc && wpsDppCfg.wpsPinSet) ||
       ((wpsDppCfg.wpsPbc || wpsDppCfg.wpsPinSet) && wpsDppCfg.dppUriSet) ||
+      (wpsDppCfg.wpsPinSet && passphraseFd >= 3 && wpsDppCfg.wpsPinFd == passphraseFd) ||
       (apCfg.wpsRegistrar && (wpsDppCfg.wpsPbc || wpsDppCfg.dppUriSet || secCfg.wpa3Mode ||
-                              secCfg.openMode || secCfg.oweMode || secCfg.wpa1Mode ||
+                              apCfg.transitionMode || ftOptIn || secCfg.pmfMode == PMF_REQUIRED ||
+                              apCfg.extraSsid[0] || secCfg.openMode || secCfg.oweMode ||
+                              secCfg.wpa1Mode || secCfg.wepMode ||
                               secCfg.eapMode != EAP_MODE_NONE)) ||
-      ((wpsDppCfg.wpsPbc || wpsDppCfg.wpsPinSet) && (secCfg.wpa3Mode || ftOptIn)) ||
+      (wpsDppCfg.dppUriSet && (secCfg.wpa3Mode || ftOptIn || secCfg.pmfMode == PMF_OFF ||
+                               hwCryptoCfg.enabled || bssidSelected || passphraseFd >= 3)) ||
+      ((wpsDppCfg.wpsPbc || wpsDppCfg.wpsPinSet) &&
+       (secCfg.wpa3Mode || ftOptIn ||
+        (!apCfg.wpsRegistrar && (secCfg.pmfMode == PMF_REQUIRED || hwCryptoCfg.enabled ||
+                                 bssidSelected || passphraseFd >= 3)))) ||
       ((wpsDppCfg.wpsPbc || wpsDppCfg.wpsPinSet || wpsDppCfg.dppUriSet) &&
        (secCfg.openMode || secCfg.oweMode || secCfg.eapMode != EAP_MODE_NONE))) {
     wpsDppWipeConfig(&wpsDppCfg);
@@ -12928,7 +12946,10 @@ int main(int argc, char **argv) {
       !strcmp(cmd, "ht-sgi-test") || !strcmp(cmd, "ht40-test") || !strcmp(cmd, "ht40-auto-test") ||
       !strcmp(cmd, "fw-rate-test") || !strcmp(cmd, "fw40-rate-test") || !strcmp(cmd, "rekey-test") ||
       !strcmp(cmd, "fw-bench") || !strcmp(cmd, "fw40-bench");
-    if (!tdlsOk || secCfg.openMode) return 2;
+    if (!tdlsOk || secCfg.openMode || secCfg.wepMode || secCfg.wpa1Mode) {
+      wpsDppWipeConfig(&wpsDppCfg);
+      return 2;
+    }
   }
   anqpScanCmd = argc == 5 && !strcmp(argv[1], "anqp-scan");
   unsigned anqpChannel = 0;
@@ -13334,11 +13355,13 @@ int main(int argc, char **argv) {
     if (apCfg.oweMode && (apCfg.wpa3Mode || apCfg.transitionMode)) return 2;
     if (apCfg.ftMode && (modesCfg.p2pGo || apCfg.openMode || apCfg.oweMode || secCfg.wpa1Mode)) return 2;
     if (apCfg.wpsRegistrar && (apShareMode || modesCfg.p2pGo || apCfg.openMode || apCfg.oweMode ||
-                               apCfg.wpa3Mode || secCfg.wpa1Mode)) {
+                               apCfg.wpa3Mode || apCfg.transitionMode || apCfg.ftMode ||
+                               secCfg.pmfMode == PMF_REQUIRED || apCfg.extraSsid[0] ||
+                               secCfg.wpa1Mode || secCfg.wepMode)) {
       wpsDppWipeConfig(&wpsDppCfg); return 2;
     }
-    if (apCfg.anqpDomain[0] && modesCfg.p2pGo) return 2;
-    if (apCfg.oweTransitionSsid[0] && !apCfg.openMode && !apCfg.oweMode) return 2;
+    if (apCfg.anqpDomain[0] && modesCfg.p2pGo) { wpsDppWipeConfig(&wpsDppCfg); return 2; }
+    if (apCfg.oweTransitionSsid[0] && !apCfg.openMode) { wpsDppWipeConfig(&wpsDppCfg); return 2; }
     if (apCfg.oweTransitionSsid[0] && ssid && !strcmp(apCfg.oweTransitionSsid, ssid)) return 2;
     if (apCfg.oweTransitionSsid[0] && hwCryptoCfg.enabled) return 2;
     if (apCfg.extraSsid[0] && ssid && !strcmp(apCfg.extraSsid, ssid)) return 2;
@@ -13358,6 +13381,7 @@ int main(int argc, char **argv) {
       if (apCfg.width > 20 && !capturePlanEx(apCfg.csaChannel, apCfg.width, apCfg.secondaryDir, &cc, &cs)) return 2;
     }
   } else if (apCfg.width != 20 || apCfg.transitionMode || apCfg.csaAfter || apCfg.csaChannel || anyAdvApFlag) {
+    wpsDppWipeConfig(&wpsDppCfg);
     return 2;
   }
   if ((tunnel.defaultRoute || tunnel.dnsSpec[0]) && !tunnelMode) return 2;
@@ -13502,6 +13526,12 @@ int main(int argc, char **argv) {
       fputs("sidecar: --monitor-pcap and --keylog must be different files\n", stderr);
       result = SESSION_SETUP_FAILED; goto done;
     }
+  }
+  if (authenticate && secCfg.eapMode == EAP_MODE_FAST &&
+      validateAndPreparePacFile(secCfg.eapPacFile) != 0) {
+    perror("EAP-FAST --pac-file");
+    result = SESSION_SETUP_FAILED;
+    goto done;
   }
   if (sidecarPcapPath[0]) {
     sidecar.fd = sidecarOpenOutput(sidecarPcapPath);
