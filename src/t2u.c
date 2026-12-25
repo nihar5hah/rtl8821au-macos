@@ -46,6 +46,7 @@
 #include "rtl8821a-tables.h"
 #include "t2u_kvr.h"
 #include "t2u_csa.h"
+#include "t2u_ps_defrag.h"
 
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 static volatile sig_atomic_t interrupted;
@@ -1407,6 +1408,7 @@ struct Beacon {
   bool vht, vht80; // VHT rates (needs ht40), at 80 MHz (needs vht). Firmware rate control only.
   bool hasSignal;
   int8_t signalDbm;
+  uint16_t aid;
 };
 
 static bool matchesTarget(const struct Beacon *ap, const char *ssid, unsigned channel,
@@ -2178,6 +2180,9 @@ struct WpaSession {
   bool csaPaused; // True while HW TX queues (0x522=0xff) are held paused for mode=1 quiet, DFS beacon wait, or failed retune.
   bool dfsBeaconWait, dfsBeaconReady; // Listen-before-talk gate after CSA to a DFS channel.
   uint32_t csaOldPaused;
+  struct StaPsState ps;
+  struct BgScanState bgScan;
+  struct RxFragCache rxFrag;
   struct RxBa rxBa[8]; // One per EDCA TID.
   struct RxHeld *rxLoan; // Backs the last record from nextRx until the next call.
   uint8_t baReply[BA_FRAME];
@@ -2290,6 +2295,7 @@ static void wpaState(void *ctx, enum wpa_states state) {
     forced_memzero(w->saQueryReply, sizeof(w->saQueryReply)); w->saQueryReplyLen = 0;
     forced_memzero(w->rxPn, sizeof(w->rxPn)); w->txPn = 0;
     forced_memzero(&w->previousPairwise, sizeof(w->previousPairwise));
+    rxFragFlush(&w->rxFrag);
   }
 }
 static void wpaHandshakeTimeout(void *ctx, void *unused) {
@@ -2344,6 +2350,7 @@ static int wpaKey(void *ctx, int link, enum wpa_alg alg, const uint8_t *address,
     for (unsigned i = 0; i < seqLength; i++) ipn |= (uint64_t)seq[i] << (8 * i);
     w->igtkIpn[igtkSlot] = ipn;
     w->igtkSet[igtkSlot] = true;
+    rxFragFlush(&w->rxFrag);
     w->keyInstalls++;
     return 0;
   }
@@ -2381,6 +2388,7 @@ static int wpaKey(void *ctx, int link, enum wpa_alg alg, const uint8_t *address,
   for (unsigned i = 0; i < 17; i++) w->rxPn[slot][i] = pn;
   if (pairwise) w->txPn = 0;
   w->keySet[slot] = true;
+  rxFragFlush(&w->rxFrag);
   w->camDirtyMask |= (uint8_t)(1u << slot);
   w->keyInstalls++;
   if (pairwise) w->pairwiseInstalls++;
@@ -2533,6 +2541,7 @@ static void stopRxBa(struct WpaSession *w) {
 static void stopWpa(struct WpaSession *w) {
   if (w->sm) wpaCancelTimeout(w);
   stopRxBa(w);
+  rxFragFlush(&w->rxFrag);
   stopEapolSupplicant(w);
   if (w->sm) wpa_sm_deinit(w->sm);
   forced_memzero(w, sizeof(*w));
@@ -2770,51 +2779,110 @@ static int wpaQueue(void *ctx, const uint8_t *dest, uint16_t proto,
 
 static size_t ccmpDecrypt(struct WpaSession *w, const uint8_t *frame, size_t length,
                             uint8_t plain[4096]) {
+  if (!w || !w->ap || !frame || !plain || length < 24) return 0;
+  bool moreFrags = (frame[1] & 0x04) != 0;
+  uint8_t fragNum = frame[22] & 0x0f;
+  bool isFrag = moreFrags || fragNum != 0;
   if (w->open) {
-    if (length < 28 || (frame[1] & 0x47) != 0x02 || memcmp(frame + 10, w->ap->bssid, 6)) return 0;
+    if (length < 28 || (frame[1] & (isFrag ? 0x43 : 0x47)) != 0x02 ||
+        memcmp(frame + 10, w->ap->bssid, 6)) {
+      if (isFrag && (frame[1] & 0x40)) w->rxFrag.securityRejects++;
+      return 0;
+    }
     bool group = is_multicast_ether_addr(frame + 4);
     if (!group && memcmp(frame + 4, w->own, 6)) return 0;
-    size_t header = dataHeaderLength(frame, length);
+    size_t header = isFrag ? dataHeaderLengthFrag(frame, length) : dataHeaderLength(frame, length);
     if (!header || length <= header + 4) return 0;
     size_t payloadLength = length - header - 4;
     if (payloadLength > 4096) return 0;
-    memcpy(plain, frame + header, payloadLength);
-    return payloadLength;
+    if (!isFrag) {
+      uint8_t tid = frame[0] == 0x88 ? (frame[24] & 15) : 16;
+      rxFragClearMatch(&w->rxFrag, frame + 10, frame + 4, tid, WPA_GET_LE16(frame + 22) >> 4);
+      memcpy(plain, frame + header, payloadLength);
+      return payloadLength;
+    }
+    if (group || w->state != WPA_COMPLETED) { w->rxFrag.securityRejects++; return 0; }
+    bool qos = frame[0] == 0x88;
+    bool isAmsdu = qos && (frame[24] & 0x80) != 0;
+    uint8_t tid = qos ? (frame[24] & 15) : 16;
+    return rxFragFeed(&w->rxFrag, frame + 10, frame + 4, tid, WPA_GET_LE16(frame + 22) >> 4,
+                      fragNum, moreFrags, qos, isAmsdu, false, RX_FRAG_SLOT_OPEN, 0,
+                      monotonicMs(), frame + header, payloadLength, plain);
   }
-  if (length < 44 || (frame[1] & 0x47) != 0x42 ||
-      memcmp(frame + 10, w->ap->bssid, 6)) return 0;
+  if (length < 44 || (frame[1] & (isFrag ? 0x43 : 0x47)) != 0x42 ||
+      memcmp(frame + 10, w->ap->bssid, 6)) {
+    if (isFrag && !(frame[1] & 0x40)) w->rxFrag.securityRejects++;
+    return 0;
+  }
   bool group = is_multicast_ether_addr(frame + 4);
   if (!group && memcmp(frame + 4, w->own, 6)) return 0;
-  size_t header = dataHeaderLength(frame, length);
+  size_t header = isFrag ? dataHeaderLengthFrag(frame, length) : dataHeaderLength(frame, length);
   if (!header || length < header + 20) return 0;
+  bool qos = frame[0] == 0x88;
+  bool isAmsdu = qos && (frame[24] & 0x80) != 0;
+  if (isFrag && (group || isAmsdu || w->state != WPA_COMPLETED)) {
+    w->rxFrag.securityRejects++;
+    return 0;
+  }
   const uint8_t *iv = frame + header;
   if (iv[2] || (iv[3] & 0x3f) != 0x20 || (!group && (iv[3] >> 6))) return 0;
-  unsigned slot = group ? iv[3] >> 6 : 4, tid = frame[0] == 0x88 ? frame[24] & 15 : 16;
+  unsigned slot = group ? iv[3] >> 6 : 4, tid = qos ? frame[24] & 15 : 16;
   if (!w->keySet[slot]) return 0;
   uint64_t pn = iv[0] | (uint64_t)iv[1] << 8;
   for (unsigned i = 2; i < 6; i++) pn |= (uint64_t)iv[i + 2] << (8 * i);
   uint8_t aad[24], nonce[13], tag[8];
-  size_t aadLength = ccmpHeader(frame, length, pn, aad, nonce);
+  size_t aadLength = isFrag ? ccmpHeaderFrag(frame, length, pn, aad, nonce) :
+                              ccmpHeader(frame, length, pn, aad, nonce);
   size_t payloadLength = length - header - 20; // CCMP IV + MIC + FCS.
   if (!aadLength || !payloadLength || payloadLength > 4096) return 0;
-  memcpy(tag, frame + length - 12, 8);
+  uint16_t seqNum = WPA_GET_LE16(frame + 22) >> 4;
+  uint64_t now = isFrag ? monotonicMs() : 0;
   if (pn > w->rxPn[slot][tid] &&
-      !ccm(false, w->keys[slot], nonce, aad, aadLength, iv + 8, payloadLength, plain, tag)) {
-    w->rxPn[slot][tid] = pn; // Advance only after authentication succeeds.
-    if (!group) forced_memzero(&w->previousPairwise, sizeof(w->previousPairwise));
-    return payloadLength;
+      (!isFrag || rxFragCanAcceptNext(&w->rxFrag, frame + 10, frame + 4, tid, seqNum,
+                                      fragNum, moreFrags, qos, isAmsdu, true,
+                                      (uint8_t)slot, pn, now))) {
+    uint8_t scratch[4096], *dest = isFrag ? scratch : plain;
+    memcpy(tag, frame + length - 12, 8);
+    if (!ccm(false, w->keys[slot], nonce, aad, aadLength, iv + 8, payloadLength, dest, tag)) {
+      w->rxPn[slot][tid] = pn; // Advance only after authentication succeeds.
+      if (!group) forced_memzero(&w->previousPairwise, sizeof(w->previousPairwise));
+      if (!isFrag) {
+        rxFragClearMatch(&w->rxFrag, frame + 10, frame + 4, tid, seqNum);
+        return payloadLength;
+      }
+      size_t outLen = rxFragFeed(&w->rxFrag, frame + 10, frame + 4, tid, seqNum,
+                                 fragNum, moreFrags, qos, isAmsdu, true,
+                                 (uint8_t)slot, pn, now, dest, payloadLength, plain);
+      forced_memzero(scratch, payloadLength);
+      return outLen;
+    }
   }
   if (!group && previousPairwiseAlive(w, monotonicMs()) &&
-      pn > w->previousPairwise.rxPn[tid]) {
+      pn > w->previousPairwise.rxPn[tid] &&
+      (!isFrag || rxFragCanAcceptNext(&w->rxFrag, frame + 10, frame + 4, tid, seqNum,
+                                      fragNum, moreFrags, qos, isAmsdu, true,
+                                      RX_FRAG_SLOT_PREV_PTK, pn, now))) {
+    uint8_t scratch[4096], *dest = isFrag ? scratch : plain;
     memcpy(tag, frame + length - 12, 8);
     if (!ccm(false, w->previousPairwise.key, nonce, aad, aadLength,
-             iv + 8, payloadLength, plain, tag)) {
+             iv + 8, payloadLength, dest, tag)) {
       w->previousPairwise.rxPn[tid] = pn;
-      return payloadLength;
+      if (!isFrag) {
+        rxFragClearMatch(&w->rxFrag, frame + 10, frame + 4, tid, seqNum);
+        return payloadLength;
+      }
+      size_t outLen = rxFragFeed(&w->rxFrag, frame + 10, frame + 4, tid, seqNum,
+                                 fragNum, moreFrags, qos, isAmsdu, true,
+                                 RX_FRAG_SLOT_PREV_PTK, pn, now, dest, payloadLength, plain);
+      forced_memzero(scratch, payloadLength);
+      return outLen;
     }
   }
   return 0;
 }
+
+#define T2U_PS_DEFRAG_CRYPTO
+#include "t2u_ps_defrag.h"
 
 // Modulo-4096 order. Exactly half the space counts as older, so a sequence that is
 // not older than head is at most 2047 ahead and the window can always reach it.
@@ -2909,7 +2977,7 @@ static bool nextRx(struct WpaSession *w, const uint8_t *buffer, size_t size, siz
 
 // USB read timeout: short while a gap may expire.
 static int rxWaitMs(const struct WpaSession *w) {
-  if (w->csa.pending) return 10;
+  if (w->csa.pending || w->bgScan.active || w->ps.pollPending) return 10;
   for (unsigned i = 0; i < COUNT(w->rxBa); i++) if (w->rxBa[i].held) return 10;
   return 100;
 }
@@ -3079,6 +3147,11 @@ static size_t receiveWpa(struct WpaSession *w, const uint8_t *frame, size_t leng
     w->activeProtection = beacon.htOperation[2] & 3;
     if (w->dfsBeaconWait && (!beacon.channel || beacon.channel == w->ap->channel))
       w->dfsBeaconReady = true;
+    if (w->ps.enabled && w->state == WPA_COMPLETED && w->ap->aid >= 1 && w->ap->aid <= 2007) {
+      struct StaTimInfo tim;
+      if (staTimParseIe(frame + 36, length - 40, w->ap->aid, &tim) == 1)
+        staPsOnTim(&w->ps, &tim, now);
+    }
     w->lastLinkMs = now; w->linkBeacons++;
     return 0; // Availability only; this profile does not authenticate beacons.
   }
@@ -3172,16 +3245,19 @@ static size_t receiveWpa(struct WpaSession *w, const uint8_t *frame, size_t leng
   size_t dataLength = 0;
   enum frame_encryption encrypted = FRAME_NOT_ENCRYPTED;
   if (!eapolLength) {
-    dataLength = w->rxHwDecrypted ? ccmpHwDecrypt(w, frame, length, false, plain) :
+    dataLength = w->rxHwDecrypted ? ccmpHwDecryptDefrag(w, frame, length, false, plain) :
                  ccmpDecrypt(w, frame, length, plain);
-    if (dataLength) w->lastLinkMs = now;
+    if (dataLength) {
+      w->lastLinkMs = now;
+      staPsOnDataRx(&w->ps, (frame[1] & 0x20) != 0, is_multicast_ether_addr(frame + 4), now);
+    }
     if (dataLength && frame[0] == 0x88 && (frame[24] & 0x80)) {
       if (w->state == WPA_COMPLETED) return dataLength; // splitMsdu validates before delivery.
       goto consumed;
     }
     if (!w->open && dataLength >= 8 && !memcmp(plain, "\xaa\xaa\x03\0\0\0\x88\x8e", 8)) {
-      if (dataLength < 12 || memcmp(frame + 4, w->own, 6) ||
-          memcmp(frame + 16, w->ap->bssid, 6)) goto consumed;
+      if ((frame[1] & 4) || (frame[22] & 15) || dataLength < 12 ||
+          memcmp(frame + 4, w->own, 6) || memcmp(frame + 16, w->ap->bssid, 6)) goto consumed;
       eapol = plain + 8; eapolLength = dataLength - 8;
       encrypted = FRAME_ENCRYPTED;
     }
@@ -7877,7 +7953,7 @@ static int selftest(void) {
     (void)decodeBeacon(record, length, &beacon);
   }
   puts("PASS: conditional radio tables, RX descriptor bounds and beacon IE bounds");
-  return phyDmSelftest() || hwAccelSelftest() || ipv6Selftest() || modesSelftest() || monitorSelftest() || monTxSelftest() || securitySelftest() || ccmpSelftest() || throughputSelftest() || nd6Selftest() || dhcpSelftest() || leaseSelftest() || ipSelftest() || benchSelftest() || blockAckSelftest() || txBlockAckSelftest() || wpaSelftest() || kvrSelftest() || kvrPmfSelftest() || sidecarSelftest();
+  return phyDmSelftest() || hwAccelSelftest() || ipv6Selftest() || modesSelftest() || monitorSelftest() || monTxSelftest() || securitySelftest() || ccmpSelftest() || psDefragSelftest() || throughputSelftest() || nd6Selftest() || dhcpSelftest() || leaseSelftest() || ipSelftest() || benchSelftest() || blockAckSelftest() || txBlockAckSelftest() || wpaSelftest() || kvrSelftest() || kvrPmfSelftest() || sidecarSelftest();
 }
 
 static bool removed; // Set by rxFailure; cleared by any register success or a reopen.
@@ -8844,6 +8920,7 @@ static int exchangeManagement(libusb_device_handle *usb, struct Beacon *ap,
             fputc('\n', stderr);
             return LIBUSB_ERROR_NOT_SUPPORTED;
           }
+          if (association) ap->aid = value;
           if (!responseSeen) printf("PASS: matching AP %s response%s%u\n", association ? "association" : "authentication",
                                     association ? "; AID=" : "; status=", value);
           responseSeen = true;
@@ -8862,12 +8939,21 @@ static int exchangeManagement(libusb_device_handle *usb, struct Beacon *ap,
 
 #include "t2u_security.h"
 
+static int staPsEnsureAwake(libusb_device_handle *usb, struct WpaSession *w, uint64_t now);
+static int serviceStaPs(libusb_device_handle *usb, struct WpaSession *w, uint64_t now);
+static void bgScanObserveBeacon(struct BgScanState *bg, const struct RxRecord *rx);
+static int serviceBgScan(libusb_device_handle *usb, const uint8_t efuse[512],
+                         struct WpaSession *w, uint64_t now);
+static int sendTxFragments(libusb_device_handle *usb, struct WpaSession *w,
+                           const uint8_t dest[6], const uint8_t *payload, size_t length,
+                           int tid, size_t maxPayload, unsigned count, bool reportTx);
+
 static int flushEapol(libusb_device_handle *usb, struct WpaSession *w) {
   uint64_t now = monotonicMs();
   uint8_t request[BA_FRAME];
   if (!wpaLinkAlive(w, now)) return LIBUSB_ERROR_ACCESS;
   TRY(syncWpaCam(usb, w));
-  if (staCsaQuiet(&w->csa) || w->dfsBeaconWait) return 0; // Hold TX during CSA mode=1 quiet or DFS post-CSA beacon wait.
+  if (staCsaQuiet(&w->csa) || w->dfsBeaconWait || w->bgScan.active) return 0; // Hold TX during CSA mode=1 quiet, DFS post-CSA beacon wait, or off-channel bg-scan.
   if (w->saQueryReplyLen) {
     size_t n = w->saQueryReplyLen;
     w->saQueryReplyLen = 0;
@@ -8906,9 +8992,22 @@ static int flushEapol(libusb_device_handle *usb, struct WpaSession *w) {
 
 static int sendProtected(libusb_device_handle *usb, struct WpaSession *w,
                           const uint8_t dest[6], const uint8_t *payload, size_t length) {
-  if (!wpaLinkAlive(w, monotonicMs())) return LIBUSB_ERROR_ACCESS;
+  uint64_t now = monotonicMs();
+  if (!wpaLinkAlive(w, now)) return LIBUSB_ERROR_ACCESS;
+  TRY(staPsEnsureAwake(usb, w, now));
+  int tid = w->ap->qosEnabled ? 0 : -1;
+  size_t maxPay = 0;
+  unsigned fragCount = ccmpPrepareFragPlan(w, dest, payload, length, tid,
+                                           psDefragCfg.fragThreshold, &maxPay);
+  if (!fragCount) return LIBUSB_ERROR_ACCESS;
+  if (fragCount > 1u) {
+    int res = sendTxFragments(usb, w, dest, payload, length, tid, maxPay, fragCount, true);
+    if (res == 0 && w->ap->htEnabled && w->ap->htFirmware && !w->txBa.at)
+      w->txBa.at = monotonicMs() + BA_ASK_MS;
+    return res;
+  }
   uint8_t buffer[4096];
-  size_t total = ccmpEncrypt(w, dest, payload, length, w->ap->qosEnabled ? 0 : -1, buffer);
+  size_t total = ccmpEncrypt(w, dest, payload, length, tid, buffer);
   if (!total) return LIBUSB_ERROR_ACCESS;
   if (w->ap->txReports) {
     unsigned serial = ++w->txReportCount;
@@ -8960,6 +9059,7 @@ static int txBatchAppend(libusb_device_handle *usb, struct TxAggBatch *b,
 static int txPendingFlush(libusb_device_handle *usb, struct WpaSession *w,
                           struct TxPending *p, struct TxAggBatch *b) {
   if (!p->count) return 0;
+  TRY(staPsEnsureAwake(usb, w, monotonicMs()));
   uint8_t txPkt[4096];
   // One MSDU drops its 14-byte A-MSDU subframe header and goes out as a plain QoS MPDU.
   size_t txLen = p->count > 1 ? ccmpEncryptAmsdu(w, p, txPkt) :
@@ -8976,12 +9076,32 @@ static int txPendingFlush(libusb_device_handle *usb, struct WpaSession *w,
 static int txQueuePayload(libusb_device_handle *usb, struct WpaSession *w,
                           struct TxPending *p, struct TxAggBatch *b,
                           const uint8_t dest[6], const uint8_t *payload, size_t length) {
-  if (amsduAppend(p, w, dest, payload, length)) return 0;
+  if (!psDefragCfg.fragThreshold && amsduAppend(p, w, dest, payload, length)) return 0;
   int result = txPendingFlush(usb, w, p, b);
   if (result < 0) return result;
-  if (amsduAppend(p, w, dest, payload, length)) return 0;
+  if (!psDefragCfg.fragThreshold && amsduAppend(p, w, dest, payload, length)) return 0;
+  TRY(staPsEnsureAwake(usb, w, monotonicMs()));
+  int tid = w->ap->qosEnabled ? 0 : -1;
+  if (psDefragCfg.fragThreshold) {
+    size_t maxPay = 0;
+    unsigned fragCount = ccmpPrepareFragPlan(w, dest, payload, length, tid,
+                                             psDefragCfg.fragThreshold, &maxPay);
+    if (!fragCount) return LIBUSB_ERROR_OTHER;
+    if (fragCount > 1u) {
+      if (b->count) {
+        size_t aggLen = txAggFinalize(b);
+        result = txAsyncSubmit(usb, 0x08, b->buf, aggLen);
+        if (result < 0) return result;
+        txAggReset(b);
+      }
+      result = sendTxFragments(usb, w, dest, payload, length, tid, maxPay, fragCount, false);
+      if (result == 0 && w->ap->htEnabled && w->ap->htFirmware && !w->txBa.at)
+        w->txBa.at = monotonicMs() + BA_ASK_MS;
+      return result;
+    }
+  }
   uint8_t txPkt[4096];
-  size_t txLen = ccmpEncrypt(w, dest, payload, length, w->ap->qosEnabled ? 0 : -1, txPkt);
+  size_t txLen = ccmpEncrypt(w, dest, payload, length, tid, txPkt);
   if (!txLen) { forced_memzero(txPkt, sizeof(txPkt)); return LIBUSB_ERROR_OTHER; }
   result = txBatchAppend(usb, b, txPkt, txLen);
   if (result == 0 && sidecar.fd >= 0 && (w->open || !w->hwCryptoActive) && txLen > 40)
@@ -9045,10 +9165,13 @@ static int ipTest(libusb_device_handle *usb, struct WpaSession *w, struct LeaseS
     result = checkLease(s, leaseTime);
     if (result < 0) break;
     if (wpaTick(w)) { result = LIBUSB_ERROR_ACCESS; break; }
-    if ((result = serviceStaCsa(usb, efuse, w, now)) < 0) break;
+    if ((result = serviceBgScan(usb, efuse, w, now)) < 0) break;
+    if (!w->bgScan.active && (result = serviceStaCsa(usb, efuse, w, now)) < 0) break;
     result = flushEapol(usb, w);
     if (result < 0) break;
-    bool dataReady = w->state == WPA_COMPLETED && !staCsaQuiet(&w->csa) && !w->dfsBeaconWait;
+    if ((result = serviceStaPs(usb, w, now)) < 0) break;
+    bool dataReady = w->state == WPA_COMPLETED && !staCsaQuiet(&w->csa) &&
+                     !w->dfsBeaconWait && !w->bgScan.active;
     if (phase == 0 && sent == 3 && elapsed >= 3000 && now >= nextSendAt) {
       phase = 1; sent = 0; elapsed = 0; start = now; nextSendAt = 0;
     }
@@ -9286,8 +9409,13 @@ rxWait:
     for (size_t offset = 0; nextRx(w, buffer, (size_t)received, &offset, monotonicMs(), &rx);) {
       observeTxReport(w, &rx);
       observeFirmwareRate(w, &rx);
-      sidecarTapRx(&sidecar, &rx, w->hwCryptoActive, w->ap->channel);
+      sidecarTapRx(&sidecar, &rx, w->hwCryptoActive,
+                   w->bgScan.active ? w->bgScan.scanChannel : w->ap->channel);
       if (rx.bad || rx.c2h) continue;
+      if (w->bgScan.active) {
+        bgScanObserveBeacon(&w->bgScan, &rx);
+        continue;
+      }
       size_t decodedLength = receiveManaged(w, &rx, decoded);
       if ((result = serviceStaCsa(usb, efuse, w, monotonicMs())) < 0) goto done;
       result = flushFirmwareRssi(usb, w);
@@ -9549,10 +9677,13 @@ static int dataTest(libusb_device_handle *usb, struct WpaSession *w, unsigned da
     if (interrupted || elapsed >= 20000) break;
     if (wpaTick(w)) { result = w->failure ? w->failure : LIBUSB_ERROR_ACCESS; goto done; }
     uint64_t loopNowMs = monotonicMs();
-    if ((result = serviceStaCsa(usb, efuse, w, loopNowMs)) < 0) goto done;
+    if ((result = serviceBgScan(usb, efuse, w, loopNowMs)) < 0) goto done;
+    if (!w->bgScan.active && (result = serviceStaCsa(usb, efuse, w, loopNowMs)) < 0) goto done;
     result = flushEapol(usb, w);
     if (result < 0) goto done;
+    if ((result = serviceStaPs(usb, w, loopNowMs)) < 0) goto done;
     if (w->state == WPA_COMPLETED && !staCsaQuiet(&w->csa) && !w->dfsBeaconWait &&
+        !w->bgScan.active &&
         (!sent || (sent == 1 && elapsed >= 4000) || (sent == 2 && elapsed >= 12000))) {
       if (type == 3 && !sent) requestedAt = monotonicMs();
       size_t length = dhcpPacket(packet, w->own, xid, type, &lease);
@@ -9568,8 +9699,13 @@ static int dataTest(libusb_device_handle *usb, struct WpaSession *w, unsigned da
     for (size_t offset = 0; nextRx(w, buffer, (size_t)received, &offset, monotonicMs(), &rx);) {
       observeTxReport(w, &rx);
       observeFirmwareRate(w, &rx);
-      sidecarTapRx(&sidecar, &rx, w->hwCryptoActive, w->ap->channel);
+      sidecarTapRx(&sidecar, &rx, w->hwCryptoActive,
+                   w->bgScan.active ? w->bgScan.scanChannel : w->ap->channel);
       if (rx.bad || rx.c2h) continue;
+      if (w->bgScan.active) {
+        bgScanObserveBeacon(&w->bgScan, &rx);
+        continue;
+      }
       size_t decodedLength = receiveManaged(w, &rx, decoded);
       if ((result = serviceStaCsa(usb, efuse, w, monotonicMs())) < 0) goto done;
       result = flushFirmwareRssi(usb, w);
@@ -9651,6 +9787,11 @@ static int wpaTest(libusb_device_handle *usb, const struct Beacon *ap,
   if (startWpa(&w, ap, own, pmk, monotonicMs())) {
     result = w.failure ? w.failure : LIBUSB_ERROR_OTHER;
     goto done;
+  }
+  {
+    uint64_t initMs = monotonicMs();
+    staPsInit(&w.ps, psDefragCfg.powerSave, psDefragCfg.uapsd, initMs);
+    bgScanInit(&w.bgScan, psDefragCfg.bgScanSec, initMs);
   }
   w.firmwareBox = firmwareBox;
   result = managedReceiveFilter(usb, dataMode == 3 && !tunnel.remote, ap->vht);
@@ -9737,7 +9878,9 @@ static int wpaTest(libusb_device_handle *usb, const struct Beacon *ap,
   fprintf(stderr, "WPA%s did not complete: received=%u sent=%u state=%d\n",
           rekeyBaseline ? " pairwise rekey" : "", w.received, w.sends, w.state);
 done:
-  if (w.pmfActive && w.keySet[4] && !w.csaPaused) {
+  if (w.ps.sleeping && w.state == WPA_COMPLETED && !w.csaPaused && !w.bgScan.active)
+    (void)staPsEnsureAwake(usb, &w, monotonicMs());
+  if (w.pmfActive && w.keySet[4] && !w.csaPaused && !w.bgScan.active) {
     uint8_t deauthRaw[26] = {0xc0}, encDeauth[4096];
     memcpy(deauthRaw + 4, ap->bssid, 6);
     memcpy(deauthRaw + 10, own, 6);
@@ -10326,6 +10469,9 @@ static int serviceStaCsa(libusb_device_handle *usb, const uint8_t efuse[512],
   else printf("CSA switched channel=%u width=%u\n", target, width);
   return 0;
 }
+
+#define T2U_PS_DEFRAG_RADIO
+#include "t2u_ps_defrag.h"
 
 static int prepareWide(libusb_device_handle *usb, const uint8_t efuse[512], const struct Beacon *ap) {
   unsigned center, subchannel, threshold;
@@ -11360,6 +11506,7 @@ static void printUsage(FILE *stream, const char *program) {
   fputs("fw40-connect FILE SSID 36..48|149..161 [TEST_IP] uses the same maintained loop with firmware-HT40\n", stream);
   fputs("connect FILE SSID [CHANNEL] picks the access point and the fastest mode (VHT80 to legacy), prints the choice, falls back if setup fails, and then maintains the connection like fw-connect with destination 'all'\n", stream);
   fputs("connect also accepts --dfs-client to join a DFS-channel (52-64, 100-144) AP already radiating beacons (client no-IR); default stays non-DFS. CSA follows the AP channel switch in-station.\n", stream);
+  fputs("Station options: --power-save (TIM/Null-PM/PS-Poll), --uapsd (QoS Null triggers), --bg-scan SEC (1..3600 passive off-channel 60ms dwell, emits bg_beacon NDJSON), --frag-threshold N (256..2346 even TX fragmentation)\n", stream);
   fputs("auto-bench takes the fw-bench arguments, with CHANNEL 'auto' for every transmit channel, and measures the mode that connect picks\n", stream);
   fputs("fw-bench FILE SSID CHANNEL PEER_IP|gateway [SECONDS] measures RTT, upload and download through the fw-tunnel-test data loop, without utun or administrator rights; run tests/bench-peer.py on the peer (SECONDS per direction 1..10, default 10)\n", stream);
   fputs("fw40-bench takes the fw-bench arguments and measures firmware-HT40 on channels 36-48 and 149-161\n", stream);
@@ -11431,6 +11578,20 @@ int main(int argc, char **argv) {
         i += 2;
       } else if (!endFlags && !strcmp(argv[i], "--dfs-client")) {
         dfsClientOptIn = true; i++;
+      } else if (!endFlags && !strcmp(argv[i], "--power-save")) {
+        psDefragCfg.powerSave = true; i++;
+      } else if (!endFlags && !strcmp(argv[i], "--uapsd")) {
+        psDefragCfg.uapsd = true; psDefragCfg.powerSave = true; i++;
+      } else if (!endFlags && !strcmp(argv[i], "--bg-scan")) {
+        if (i + 1 >= argc || argv[i + 1][0] < '0' || argv[i + 1][0] > '9') return 2;
+        char *end; unsigned long s = strtoul(argv[i + 1], &end, 10);
+        if (*end || s > 3600ul || !staPsValidBgScanSec((unsigned)s)) return 2;
+        psDefragCfg.bgScanSec = (unsigned)s; i += 2;
+      } else if (!endFlags && !strcmp(argv[i], "--frag-threshold")) {
+        if (i + 1 >= argc || argv[i + 1][0] < '0' || argv[i + 1][0] > '9') return 2;
+        char *end; unsigned long n = strtoul(argv[i + 1], &end, 10);
+        if (*end || n > 2346ul || !staPsValidFragThreshold((unsigned)n)) return 2;
+        psDefragCfg.fragThreshold = (unsigned)n; i += 2;
       } else {
         argv[out++] = argv[i++];
       }
@@ -11526,12 +11687,22 @@ int main(int argc, char **argv) {
   } else if ((argc == 6 || argc == 7) && !strcmp(argv[1], "auto-bench")) {
     argv[1] = "fw40-bench"; autoTest = true;
   }
-  // --dfs-client is station-only (connect / fw-connect / fw40-connect / fw-tunnel-test).
-  if (dfsClientOptIn) {
+  // --dfs-client / PS / bg-scan / frag-threshold are station-only.
+  if (dfsClientOptIn || psDefragCfg.powerSave || psDefragCfg.uapsd ||
+      psDefragCfg.bgScanSec || psDefragCfg.fragThreshold) {
     const char *cmd = argv[1];
     bool staCmd = !strcmp(cmd, "connect") || !strcmp(cmd, "fw-connect") || !strcmp(cmd, "fw40-connect") ||
       !strcmp(cmd, "fw-tunnel-test") || !strcmp(cmd, "ip-test") || !strcmp(cmd, "tunnel-test");
-    if (!staCmd) return 2;
+    if (dfsClientOptIn && !staCmd) return 2;
+    if (!staCmd) {
+      staCmd = !strcmp(cmd, "fw-tunnel-reconnect-test") || !strcmp(cmd, "tunnel-reconnect-test") ||
+               !strcmp(cmd, "data-test") || !strcmp(cmd, "renew-test") || !strcmp(cmd, "reconnect-test") ||
+               !strcmp(cmd, "qos-test") || !strcmp(cmd, "qos-report-test") || !strcmp(cmd, "ht-test") ||
+               !strcmp(cmd, "ht-auto-test") || !strcmp(cmd, "ht-sgi-test") || !strcmp(cmd, "ht40-test") ||
+               !strcmp(cmd, "ht40-auto-test") || !strcmp(cmd, "fw-rate-test") || !strcmp(cmd, "fw40-rate-test") ||
+               !strcmp(cmd, "rekey-test");
+      if (!staCmd) return 2;
+    }
   }
   if (argc >= 5 && !strcmp(argv[1], "inject") && !strcmp(argv[argc - 1], "--ack")) {
     injection.ack = true;
