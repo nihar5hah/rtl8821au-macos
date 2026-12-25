@@ -888,6 +888,86 @@ class CommandArgs(unittest.TestCase):
             self.assertIn(b"WARNING: legacy WPA1-TKIP mode enabled by explicit --wpa1 opt-in", res.stdout)
             self.assertNotIn(b"interface_claimed", res.stdout)
 
+    def test_wep_and_expanded_eap_arguments(self):
+        root = Path(__file__).resolve().parents[1]
+        for binary in ("t2u", "t2u-sanitized"):
+            boot = subprocess.run([root / "build" / binary, "dpp-bootstrap", "36"],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3)
+            self.assertEqual(boot.returncode, 0, (binary, boot.stderr))
+            dpp_uri = next((ln.strip() for ln in boot.stdout.splitlines() if ln.strip().startswith("DPP:")), "")
+            self.assertTrue(dpp_uri.startswith("DPP:") and dpp_uri.endswith(";;"), (binary, boot.stdout))
+
+            for args in (
+                ["wpa-test", "unused", "OldNet", "6", "--wep", "--open"],
+                ["wpa-test", "unused", "OldNet", "6", "--wep", "--wpa1"],
+                ["wpa-test", "unused", "OldNet", "6", "--wep", "--wpa3"],
+                ["wpa-test", "unused", "OldNet", "6", "--wep", "--owe"],
+                ["wpa-test", "unused", "OldNet", "6", "--wep", "--ft"],
+                ["wpa-test", "unused", "OldNet", "6", "--wep", "--eap", "peap", "--identity", "alice"],
+                ["wpa-test", "unused", "OldNet", "6", "--wep", "--pmf", "required"],
+                ["wpa-test", "unused", "OldNet", "6", "--wep", "--hw-crypto"],
+                ["wpa-test", "unused", "OldNet", "6", "--wep", "--frag-threshold", "512"],
+                ["wpa-test", "unused", "OldNet", "6", "--wep", "--wps-pbc"],
+                ["wpa-test", "unused", "OldNet", "6", "--wep", "--wps-pin-fd", "3"],
+                ["wpa-test", "unused", "OldNet", "6", "--wep", "--dpp-uri", dpp_uri],
+                ["ap-test", "unused", "OldAp", "6", "--wep"],
+                ["ap-local", "unused", "OldAp", "6", "--wep"],
+                ["ap-share-test", "unused", "OldAp", "6", "3", "--wep"],
+                ["repeater", "unused", "UpNet", "LocalNet", "6", "--wep"],
+                ["ibss", "unused", "AdHoc", "6", "--wep"],
+                ["mesh", "unused", "MyMesh", "6", "--wep"],
+                ["p2p-go", "unused", "OldGo", "6", "--wep"],
+                ["wpa-test", "unused", "Corp", "36", "--eap", "fast"],
+                ["wpa-test", "unused", "Corp", "36", "--eap", "teap"],
+                ["wpa-test", "unused", "Corp", "36", "--eap", "peap", "--identity", "alice", "--pac-file", "/tmp/x.pac"],
+                ["wpa-test", "unused", "Corp", "36", "--eap", "fast", "--identity", "alice", "--pac-file"],
+                ["wpa-test", "unused", "Corp", "36", "--eap", "fast", "--identity", "alice", "--pac-file", ""],
+            ):
+                res = subprocess.run([root / "build" / binary, *args],
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=3)
+                self.assertEqual(res.returncode, 2, (binary, args, res.stdout, res.stderr))
+                self.assertNotIn(b"interface_claimed", res.stdout)
+
+            # Explicit --wep prints loud warning and stops at hidden prompt without a TTY.
+            res = subprocess.run([root / "build" / binary, "wpa-test", "unused", "OldNet", "6", "--wep"],
+                stdin=subprocess.DEVNULL, capture_output=True, start_new_session=True, timeout=3)
+            self.assertEqual(res.returncode, 1, (binary, res.stdout, res.stderr))
+            self.assertIn(b"WARNING: legacy WEP mode enabled by explicit --wep opt-in (cryptographically broken)", res.stdout)
+            self.assertNotIn(b"interface_claimed", res.stdout)
+
+            # --wep rejects invalid keys via --passphrase-fd pipe before any USB access.
+            for key in (b"bad!\n", b"012345678z\n", b"0123456789ab\n"):
+                rfd, wfd = os.pipe()
+                try:
+                    os.write(wfd, key)
+                    os.close(wfd)
+                    wfd = -1
+                    res = subprocess.run(
+                        [root / "build" / binary, "--passphrase-fd", str(rfd),
+                         "wpa-test", "unused", "OldNet", "6", "--wep"],
+                        stdin=subprocess.DEVNULL, pass_fds=(rfd,), capture_output=True, timeout=3)
+                    self.assertEqual(res.returncode, 1, (binary, key, res.stderr))
+                    self.assertIn(b"WEP key must be", res.stderr)
+                    self.assertNotIn(b"interface_claimed", res.stdout)
+                finally:
+                    if wfd >= 0:
+                        os.close(wfd)
+                    os.close(rfd)
+
+            # Expanded 802.1X CLI options stop cleanly at the hidden password prompt (exit 1).
+            for args in (
+                ["wpa-test", "unused", "Corp", "36", "--eap", "fast", "--identity", "alice"],
+                ["wpa-test", "unused", "Corp", "36", "--eap", "fast", "--identity", "alice",
+                 "--pac-file", "/tmp/test.pac", "--phase2", "auth=MSCHAPV2"],
+                ["wpa-test", "unused", "Corp", "36", "--eap", "teap", "--identity", "alice"],
+                ["wpa-test", "unused", "Corp", "36", "--eap", "teap", "--identity", "alice",
+                 "--pac-file", "/tmp/test.pac", "--phase2", "auth=MSCHAPV2"],
+            ):
+                res = subprocess.run([root / "build" / binary, *args],
+                    stdin=subprocess.DEVNULL, capture_output=True, start_new_session=True, timeout=3)
+                self.assertEqual(res.returncode, 1, (binary, args, res.stderr))
+                self.assertNotIn(b"interface_claimed", res.stdout)
+
     def test_wps_and_dpp_arguments(self):
         root = Path(__file__).resolve().parents[1]
         for binary in ("t2u", "t2u-sanitized"):

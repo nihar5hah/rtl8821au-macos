@@ -370,6 +370,10 @@ static bool selectApSecurity(const struct Beacon *ap, int *outAkm, unsigned *out
     if (outAkm) *outAkm = WPA_KEY_MGMT_PSK;
     return true;
   }
+  if (secCfg.wepMode) {
+    if (secCfg.pmfMode == PMF_REQUIRED) return false;
+    return wepSelectAp(ap);
+  }
   if (!ap->privacy || !ap->rsnLength || ap->rsnLength > sizeof(ap->rsn)) return false;
   struct wpa_ie_data sec;
   if (wpa_parse_wpa_ie_rsn(ap->rsn, ap->rsnLength, &sec)) return false;
@@ -834,6 +838,8 @@ static void ensureEapProvidersRegistered(void) {
     (void)eap_peer_tls_register();
     (void)eap_peer_peap_register();
     (void)eap_peer_ttls_register();
+    (void)eap_peer_fast_register();
+    (void)eap_peer_teap_register();
     (void)eap_peer_mschapv2_register();
     (void)eap_peer_gtc_register();
     (void)eap_peer_md5_register();
@@ -900,6 +906,8 @@ static int startEapolSupplicant(struct WpaSession *w) {
   if (secCfg.eapMode == EAP_MODE_PEAP) w->eapMethods[0].method = EAP_TYPE_PEAP;
   else if (secCfg.eapMode == EAP_MODE_TTLS) w->eapMethods[0].method = EAP_TYPE_TTLS;
   else if (secCfg.eapMode == EAP_MODE_PWD) w->eapMethods[0].method = EAP_TYPE_PWD;
+  else if (secCfg.eapMode == EAP_MODE_FAST) w->eapMethods[0].method = EAP_TYPE_FAST;
+  else if (secCfg.eapMode == EAP_MODE_TEAP) w->eapMethods[0].method = EAP_TYPE_TEAP;
   else w->eapMethods[0].method = EAP_TYPE_TLS;
   w->eapMethods[1].vendor = EAP_VENDOR_IETF;
   w->eapMethods[1].method = EAP_TYPE_NONE;
@@ -917,6 +925,18 @@ static int startEapolSupplicant(struct WpaSession *w) {
     w->eapPeerCfg.password = (uint8_t *)secCfg.eapPassword;
     w->eapPeerCfg.password_len = strlen(secCfg.eapPassword);
     w->eapPeerCfg.phase2 = (char *)(secCfg.eapPhase2[0] ? secCfg.eapPhase2 : "auth=MSCHAPV2");
+    if (secCfg.eapMode == EAP_MODE_FAST) {
+      if (!secCfg.eapPacFile[0]) {
+        fputs("EAP-FAST requires --pac-file PATH\n", stderr);
+        eapol_sm_deinit(w->eapol);
+        w->eapol = NULL;
+        return -1;
+      }
+      w->eapPeerCfg.pac_file = secCfg.eapPacFile;
+      w->eapPeerCfg.phase1 = "fast_provisioning=1";
+    } else if (secCfg.eapMode == EAP_MODE_TEAP && secCfg.eapPacFile[0]) {
+      w->eapPeerCfg.pac_file = secCfg.eapPacFile;
+    }
   } else {
     w->eapPeerCfg.cert.client_cert = secCfg.eapClientCert[0] ? secCfg.eapClientCert : NULL;
     w->eapPeerCfg.cert.private_key = secCfg.eapPrivateKey[0] ? secCfg.eapPrivateKey : NULL;
@@ -1125,6 +1145,58 @@ static int securitySelftest(void) {
     stopWpa(&eapW);
   }
   if (!eapOk) { eloop_destroy(); secCfg = savedCfg; return 1; }
+
+  // 4b. Expanded 802.1X methods: EAP-FAST (with PAC file) and EAP-TEAP init via eapol_sm.
+  for (unsigned m = 0; m < 2; m++) {
+    enum EapMode mode = m == 0 ? EAP_MODE_FAST : EAP_MODE_TEAP;
+    uint8_t eapType = m == 0 ? EAP_TYPE_FAST : EAP_TYPE_TEAP;
+    char pacPath[] = "/tmp/t2u-selftest-pac-XXXXXX";
+    int pacFd = -1;
+    if (mode == EAP_MODE_FAST) {
+      pacFd = mkstemp(pacPath);
+      if (pacFd < 0) { eloop_destroy(); secCfg = savedCfg; return 1; }
+      close(pacFd);
+    }
+    secCfg = (struct SecurityConfig){.eapMode = mode, .eapNoCaVerify = true};
+    snprintf(secCfg.eapIdentity, sizeof(secCfg.eapIdentity), "bob@corp.test");
+    snprintf(secCfg.eapPassword, sizeof(secCfg.eapPassword), "secret456");
+    snprintf(secCfg.eapPhase2, sizeof(secCfg.eapPhase2), "auth=MSCHAPV2");
+    if (mode == EAP_MODE_FAST) snprintf(secCfg.eapPacFile, sizeof(secCfg.eapPacFile), "%s", pacPath);
+    struct WpaSession xW = {0};
+    bool ok = false;
+    if (supportedTarget(&eapAp) && !startWpa(&xW, &eapAp, own, NULL, 1000) && xW.eapol &&
+        eap_peer_get_eap_method(EAP_VENDOR_IETF, eapType) != NULL) {
+      const uint8_t reqId[] = {2, 0, 0, 5, 1, 7, 0, 5, 1};
+      eapol_sm_rx_eapol(xW.eapol, bssid, reqId, sizeof(reqId), FRAME_NOT_ENCRYPTED);
+      eapol_sm_step(xW.eapol);
+      if (xW.pendingLength >= 76 + 5 + 13) {
+        const uint8_t *ep = xW.pending + 40 + 24 + 8;
+        if (ep[1] == 0 && ep[4] == 2 && ep[5] == 7 && ep[8] == 1 &&
+            !memcmp(ep + 9, "bob@corp.test", 13)) {
+          // Clear queued Response/Identity, then feed EAP-Request Start (version 1, flag 0x20).
+          forced_memzero(xW.pending, sizeof(xW.pending));
+          xW.pendingLength = 0;
+          const uint8_t reqStart[] = {2, 0, 0, 6, 1, 8, 0, 6, eapType, 0x21};
+          eapol_sm_rx_eapol(xW.eapol, bssid, reqStart, sizeof(reqStart), FRAME_NOT_ENCRYPTED);
+          eapol_sm_step(xW.eapol);
+          if (xW.pendingLength > 76 + 6) {
+            const uint8_t *sp = xW.pending + 40 + 24 + 8;
+            if (sp[1] == 0 && sp[4] == 2 && sp[5] == 8 && sp[8] == eapType)
+              ok = true;
+          }
+        }
+      }
+      stopWpa(&xW);
+    }
+    if (pacFd >= 0) unlink(pacPath);
+    if (!ok) {
+      fprintf(stderr, "securitySelftest: %s init/start failed\n",
+              mode == EAP_MODE_FAST ? "EAP-FAST" : "EAP-TEAP");
+      eloop_destroy();
+      secCfg = savedCfg;
+      return 1;
+    }
+  }
 
   // 5. PMKSA cache: hit/miss/expiry/eviction-at-16/zeroization + RSN IE PMKID list + 802.1X skip.
   pmksaCacheClear();
@@ -1368,7 +1440,7 @@ static int securitySelftest(void) {
   eloop_destroy();
   secCfg = savedCfg;
   if (!oweOk) return 1;
-  puts("PASS: Open STA, PMF, WPA3-SAE (H&P/H2E + TD), PMKSA cache, OWE (RFC 8110) and 802.1X EAPOL");
+  puts("PASS: Open STA, PMF, WPA3-SAE (H&P/H2E + TD), PMKSA cache, OWE (RFC 8110) and 802.1X EAPOL (PEAP/TTLS/TLS/FAST/TEAP)");
   return 0;
 }
 

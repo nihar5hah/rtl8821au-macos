@@ -91,14 +91,16 @@ static struct {
   bool direct, ack;
 } injection;
 enum PmfMode { PMF_OPTIONAL = 0, PMF_REQUIRED = 1, PMF_OFF = 2 };
-enum EapMode { EAP_MODE_NONE = 0, EAP_MODE_PEAP = 1, EAP_MODE_TTLS = 2, EAP_MODE_TLS = 3, EAP_MODE_PWD = 4 };
+enum EapMode { EAP_MODE_NONE = 0, EAP_MODE_PEAP = 1, EAP_MODE_TTLS = 2, EAP_MODE_TLS = 3, EAP_MODE_PWD = 4, EAP_MODE_FAST = 5, EAP_MODE_TEAP = 6 };
 static struct SecurityConfig {
-  bool openMode, wpa3Mode, oweMode, wpa1Mode, hasPassphrase, eapNoCaVerify, pmfExplicit;
+  bool openMode, wpa3Mode, oweMode, wpa1Mode, wepMode, hasPassphrase, eapNoCaVerify, pmfExplicit;
   enum PmfMode pmfMode;
   enum EapMode eapMode;
+  uint8_t wepKey[13], wepKeyIndex;
+  size_t wepKeyLen;
   char passphrase[256];
   char eapIdentity[128], eapAnonIdentity[128], eapPassword[128], eapPhase2[64];
-  char eapCaCert[256], eapClientCert[256], eapPrivateKey[256];
+  char eapCaCert[256], eapClientCert[256], eapPrivateKey[256], eapPacFile[256];
 } secCfg;
 static uint8_t pendingSaePmkid[16];
 static bool hasPendingSaePmkid;
@@ -1407,7 +1409,7 @@ struct Beacon {
   uint8_t rsnxeLength;
   uint32_t vhtCapabilities;
   uint8_t htAmpdu, htMcs[16], htOperation[22], vhtOperation[5], wmmAc[4][4], wmmQosInfo;
-  bool privacy, open, saeH2e, hasCachedPmkid, hasHt, hasHtOperation, hasVht, hasVhtOperation, hasWmm, qosEnabled, htEnabled;
+  bool privacy, open, wep, saeH2e, hasCachedPmkid, hasHt, hasHtOperation, hasVht, hasVhtOperation, hasWmm, qosEnabled, htEnabled;
   bool hasMdie;
   uint8_t mdid[MOBILITY_DOMAIN_ID_LEN], ftCapab;
   uint8_t cachedPmkid[16];
@@ -1796,6 +1798,8 @@ static int ratePower(const struct Beacon *ap, unsigned rate, int index) {
 static bool selectApSecurity(const struct Beacon *ap, int *outAkm, unsigned *outMfp, bool *outH2e);
 static bool tkipSelectWpa1(const struct Beacon *ap, int *outPairwise, int *outGroup);
 static size_t buildAssocWpa1Ie(int pairwise, int group, uint8_t out[64]);
+static bool wepSelectAp(const struct Beacon *ap);
+static int wepParseKey(const char *input, uint8_t outKey[13], size_t *outLen);
 static uint8_t tdLookup(const uint8_t *ssid, uint8_t ssidLen);
 static size_t buildAssocRsnIe(const struct Beacon *ap, uint8_t out[64],
                               uint8_t rsnxeOut[8], size_t *rsnxeLen);
@@ -1807,7 +1811,7 @@ static bool selectTargetSecurity(const struct Beacon *ap, int *outAkm, unsigned 
   if (outMfp) *outMfp = 0;
   if (outH2e) *outH2e = false;
   if (!ap) return false;
-  if (ap->hasMdie && !secCfg.openMode && !secCfg.oweMode && !secCfg.wpa1Mode && ap->privacy &&
+  if (ap->hasMdie && !secCfg.openMode && !secCfg.oweMode && !secCfg.wpa1Mode && !secCfg.wepMode && ap->privacy &&
       ap->rsnLength && ap->rsnLength <= sizeof(ap->rsn) &&
       (ap->capability & 1) && !(ap->bssid[0] & 1) &&
       memcmp(ap->bssid, "\0\0\0\0\0\0", 6) && ap->rateCount &&
@@ -2062,7 +2066,7 @@ static size_t managementFrame(uint8_t buffer[512], const struct Beacon *ap,
       memcpy(frame + length, ap->rates + first, ap->rateCount - first);
       length += ap->rateCount - first;
     }
-    if (!ap->open && !secCfg.openMode) {
+    if (!ap->open && !secCfg.openMode && !ap->wep && !secCfg.wepMode) {
       if (secCfg.wpa1Mode) {
         int pw = 0, gr = 0;
         uint8_t wpaIe[64];
@@ -2282,9 +2286,13 @@ struct WpaSession {
   struct eap_method_type eapMethods[4];
   enum wpa_states state;
   const struct Beacon *ap;
-  bool open, wpa1, pmfActive, igtkSet[2], hwCryptoActive, rxHwDecrypted;
+  bool open, wpa1, wep, pmfActive, igtkSet[2], hwCryptoActive, rxHwDecrypted;
+  bool tkipMicFailValid, tkipCountermeasuresActive;
   int pairwiseCipher, groupCipher, keyCipher[5];
-  uint8_t camDirtyMask;
+  uint8_t camDirtyMask, wepKey[13], wepKeyIndex;
+  size_t wepKeyLen;
+  uint32_t wepIv;
+  uint64_t tkipMicFailMs, tkipCountermeasuresUntilMs;
   uint8_t own[6], pending[4096], keys[5][16], tkipTxMic[5][8], tkipRxMic[5][8], igtk[2][16];
   size_t pendingLength;
   bool keySet[5];
@@ -2449,6 +2457,10 @@ static void wpaState(void *ctx, enum wpa_states state) {
     memset(w->keySet, 0, sizeof(w->keySet));
     forced_memzero(w->tkipTxMic, sizeof(w->tkipTxMic));
     forced_memzero(w->tkipRxMic, sizeof(w->tkipRxMic));
+    forced_memzero(w->wepKey, sizeof(w->wepKey));
+    w->wepKeyLen = 0; w->wepKeyIndex = 0; w->wepIv = 0;
+    w->tkipMicFailValid = false; w->tkipMicFailMs = 0;
+    w->tkipCountermeasuresActive = false;
     memset(w->keyCipher, 0, sizeof(w->keyCipher));
     forced_memzero(w->igtk, sizeof(w->igtk));
     memset(w->igtkSet, 0, sizeof(w->igtkSet));
@@ -2656,6 +2668,23 @@ static int startWpa(struct WpaSession *w, const struct Beacon *ap, const uint8_t
     w->state = WPA_COMPLETED;
     return 0;
   }
+  if (ap->wep || secCfg.wepMode) {
+    if (!wepSelectAp(ap) || (secCfg.wepKeyLen != 5u && secCfg.wepKeyLen != 13u)) return -1;
+    w->wep = true;
+    memcpy(w->wepKey, secCfg.wepKey, secCfg.wepKeyLen);
+    w->wepKeyLen = secCfg.wepKeyLen;
+    w->wepKeyIndex = secCfg.wepKeyIndex;
+    uint8_t ivSeed[3] = {0};
+    if (os_get_random(ivSeed, sizeof(ivSeed)) == 0)
+      w->wepIv = (uint32_t)ivSeed[0] | ((uint32_t)ivSeed[1] << 8) | ((uint32_t)ivSeed[2] << 16);
+    forced_memzero(ivSeed, sizeof(ivSeed));
+    w->state = WPA_COMPLETED;
+    return 0;
+  }
+  if (secCfg.wpa1Mode && tkipCountermeasuresBlocked(now)) {
+    w->failure = LIBUSB_ERROR_ACCESS;
+    return -1;
+  }
   int akm = ap->selectedKeyMgmt;
   unsigned mfp = ap->selectedMfp;
   bool h2e = ap->saeH2e;
@@ -2848,6 +2877,8 @@ static bool amsduAppend(struct TxPending *p, const struct WpaSession *w,
 static size_t ccmpEncryptFrame(struct WpaSession *w, const uint8_t dest[6],
                                const uint8_t *payload, size_t length, int tid, bool amsdu,
                                uint8_t buffer[4096]) {
+  if (w->wep)
+    return amsdu ? 0 : wepEncryptFrame(w, dest, payload, length, tid, buffer);
   if (!w->open && (w->keyCipher[4] == WPA_CIPHER_TKIP || w->pairwiseCipher == WPA_CIPHER_TKIP))
     return amsdu ? 0 : tkipEncrypt(w, dest, payload, length, tid, buffer);
   if (tid < -1 || tid > 7 || (amsdu && tid < 0)) return 0; // No HCCA traffic streams.
@@ -3000,6 +3031,8 @@ static size_t ccmpDecrypt(struct WpaSession *w, const uint8_t *frame, size_t len
   bool moreFrags = (frame[1] & 0x04) != 0;
   uint8_t fragNum = frame[22] & 0x0f;
   bool isFrag = moreFrags || fragNum != 0;
+  if (w->wep)
+    return isFrag ? 0 : wepDecryptFrame(w, frame, length, plain);
   if (w->open) {
     if (length < 28 || (frame[1] & (isFrag ? 0x43 : 0x47)) != 0x02 ||
         memcmp(frame + 10, w->ap->bssid, 6)) {
@@ -3632,7 +3665,7 @@ static size_t receiveWpa(struct WpaSession *w, const uint8_t *frame, size_t leng
     directTdls = true;
     w->lastLinkMs = now;
   } else {
-    eapolLength = w->open ? 0 : eapolPayload(frame, length, w->own, w->ap->bssid, &eapol);
+    eapolLength = (w->open || w->wep) ? 0 : eapolPayload(frame, length, w->own, w->ap->bssid, &eapol);
     if (!eapolLength) {
       dataLength = w->rxHwDecrypted ? ccmpHwDecryptDefrag(w, frame, length, false, plain) :
                    ccmpDecrypt(w, frame, length, plain);
@@ -3644,7 +3677,7 @@ static size_t receiveWpa(struct WpaSession *w, const uint8_t *frame, size_t leng
         if (w->state == WPA_COMPLETED) return dataLength; // splitMsdu validates before delivery.
         goto consumed;
       }
-      if (!w->open && dataLength >= 8 && !memcmp(plain, "\xaa\xaa\x03\0\0\0\x88\x8e", 8)) {
+      if (!w->open && !w->wep && dataLength >= 8 && !memcmp(plain, "\xaa\xaa\x03\0\0\0\x88\x8e", 8)) {
         if ((frame[1] & 4) || (frame[22] & 15) || dataLength < 12 ||
             memcmp(frame + 4, w->own, 6) || memcmp(frame + 16, w->ap->bssid, 6)) goto consumed;
         eapol = plain + 8; eapolLength = dataLength - 8;
@@ -3674,7 +3707,7 @@ static size_t receiveManaged(struct WpaSession *w, const struct RxRecord *rx, ui
   if (!rx->bad && !rx->c2h && rx->length >= 10)
     phyStatsObserveRx(&w->phyStats, rx->frame[0], rx->rate, rx->bandwidth);
   unsigned beacons = w->linkBeacons;
-  w->rxHwDecrypted = w->hwCryptoActive && !w->wpa1 && rx->hwDecrypted && rx->encType == 4 && !rx->icvError;
+  w->rxHwDecrypted = w->hwCryptoActive && !w->wpa1 && !w->wep && rx->hwDecrypted && rx->encType == 4 && !rx->icvError;
   size_t length = receiveWpa(w, rx->frame, rx->length, plain);
   w->rxHwDecrypted = false;
   observePeerSignal(w, rx, length || w->linkBeacons != beacons, monotonicMs());
@@ -9477,6 +9510,22 @@ static int flushEapol(libusb_device_handle *usb, struct WpaSession *w) {
     w->pendingLength = 0;
     if (result < 0) return result;
   }
+  if (w->tkipCountermeasuresActive) {
+    uint8_t deauth[80] = {0};
+    uint8_t *f = deauth + 40;
+    f[0] = 0xc0;
+    memcpy(f + 4, w->ap->bssid, 6);
+    memcpy(f + 10, w->own, 6);
+    memcpy(f + 16, w->ap->bssid, 6);
+    WPA_PUT_LE16(f + 24, 14); // IEEE 802.11 reason 14: Michael MIC failure.
+    txDescriptor(deauth, 26, w->ap->channel, 18);
+    (void)transmitFrame(usb, 0x09, deauth, 66);
+    w->tkipCountermeasuresActive = false;
+    w->failure = SESSION_LINK_LOST;
+    if (w->sm) wpa_sm_notify_disassoc(w->sm);
+    wpaState(w, WPA_DISCONNECTED);
+    return SESSION_LINK_LOST;
+  }
   if (w->state == WPA_COMPLETED && !w->open && w->tdls.pendingTxLen) {
     int result = 0;
     if (w->tdls.pendingTxDirect) {
@@ -10365,8 +10414,9 @@ static int wpaTest(libusb_device_handle *usb, const struct Beacon *ap,
   if (result < 0) goto done;
   result = writeReg(usb, 0x522, 1, 0x6b); // Management and BE (EAPOL) only.
   if (result < 0) goto done;
-  if (w.open) {
-    puts("PASS: open network associated; running data path without WPA");
+  if (w.open || w.wep) {
+    puts(w.wep ? "PASS: legacy WEP associated (SW-only RC4); running data path without WPA"
+               : "PASS: open network associated; running data path without WPA");
     result = dataMode ? dataTest(usb, &w, dataMode, efuse) : 0;
     goto done;
   }
@@ -10513,13 +10563,20 @@ static int joinTest(libusb_device_handle *usb, const uint8_t efuse[512], const s
   ap->htShortGi = htSgiTest;
   if (!supportedTarget(ap)) return LIBUSB_ERROR_NOT_SUPPORTED;
   ap->open = secCfg.openMode;
-  if (!ap->open && !selectTargetSecurity(ap, &ap->selectedKeyMgmt, &ap->selectedMfp, &ap->saeH2e))
+  ap->wep = secCfg.wepMode;
+  if (!ap->open && !ap->wep && !selectTargetSecurity(ap, &ap->selectedKeyMgmt, &ap->selectedMfp, &ap->saeH2e))
     return LIBUSB_ERROR_NOT_SUPPORTED;
   if (secCfg.wpa1Mode) {
+    if (tkipCountermeasuresBlocked(monotonicMs())) {
+      fputs("TKIP countermeasures lockout active; refusing re-association for 60s\n", stderr);
+      return LIBUSB_ERROR_ACCESS;
+    }
     int pw = 0, gr = 0;
     if (!tkipSelectWpa1(ap, &pw, &gr) || (pw == WPA_CIPHER_TKIP && htTest))
       return LIBUSB_ERROR_NOT_SUPPORTED;
   }
+  if (secCfg.wepMode && (!wepSelectAp(ap) || htTest))
+    return LIBUSB_ERROR_NOT_SUPPORTED;
   if (ap->ht40 && !htTest) return LIBUSB_ERROR_NOT_SUPPORTED;
   unsigned htPowerCh = ap->channel;
   if (ap->ht40 && band24(ap->channel)) {
@@ -10669,7 +10726,7 @@ static int joinTest(libusb_device_handle *usb, const uint8_t efuse[512], const s
        memcmp(activeFtCache.ssid, ap->ssid, ap->ssidLength) != 0 ||
        activeFtCache.akm != ap->selectedKeyMgmt))
     ftCacheClear(&activeFtCache);
-  if (!ap->open && pmksaCacheLookup(ap->bssid, ap->ssid, ap->ssidLength,
+  if (!ap->open && !ap->wep && pmksaCacheLookup(ap->bssid, ap->ssid, ap->ssidLength,
                                     ap->selectedKeyMgmt, cachedPmk, cachedPmkid, monotonicMs())) {
     if (ap->selectedKeyMgmt == WPA_KEY_MGMT_PSK || ap->selectedKeyMgmt == WPA_KEY_MGMT_PSK_SHA256) {
       if (pmk && !memcmp(pmk, cachedPmk, 32)) {
@@ -10690,7 +10747,7 @@ static int joinTest(libusb_device_handle *usb, const uint8_t efuse[512], const s
     forced_memzero(cachedPmk, sizeof(cachedPmk));
   }
   int result = 0;
-  if (!ap->open &&
+  if (!ap->open && !ap->wep &&
       (ap->selectedKeyMgmt == WPA_KEY_MGMT_SAE || ap->selectedKeyMgmt == WPA_KEY_MGMT_FT_SAE) &&
       !usedCachedPmksa) {
     if (!secCfg.hasPassphrase) return LIBUSB_ERROR_INVALID_PARAM;
@@ -10700,7 +10757,7 @@ static int joinTest(libusb_device_handle *usb, const uint8_t efuse[512], const s
       pmk = saePmk;
     }
   } else {
-    if (!ap->open && ap->selectedKeyMgmt == WPA_KEY_MGMT_OWE && owePrepareAssocReq())
+    if (!ap->open && !ap->wep && ap->selectedKeyMgmt == WPA_KEY_MGMT_OWE && owePrepareAssocReq())
       return LIBUSB_ERROR_OTHER;
     result = exchangeManagement(usb, ap, own, false);
   }
@@ -10708,7 +10765,7 @@ static int joinTest(libusb_device_handle *usb, const uint8_t efuse[512], const s
     result = exchangeManagement(usb, ap, own, true);
     const uint8_t *ftKey = (ap->selectedKeyMgmt == WPA_KEY_MGMT_FT_SAE)
                              ? (pmk == saePmk ? saePmk : NULL) : pmk;
-    if (result == 0 && !ap->open && ap->hasMdie &&
+    if (result == 0 && !ap->open && !ap->wep && ap->hasMdie &&
         ftAkmSupported(ap->selectedKeyMgmt) && ftKey && lastAssocRespIesLen) {
       if (ftCacheDeriveInitial(&activeFtCache, ftKey, 32, ap->ssid, ap->ssidLength,
                                own, ap->bssid, ap->selectedKeyMgmt,
@@ -10788,7 +10845,7 @@ static int joinTest(libusb_device_handle *usb, const uint8_t efuse[512], const s
         if (result == 0) result = sendFirmwareCommand(usb, &firmwareBox, command);
       }
     }
-    if (result == 0 && (pmk || ap->open || secCfg.eapMode != EAP_MODE_NONE))
+    if (result == 0 && (pmk || ap->open || ap->wep || secCfg.eapMode != EAP_MODE_NONE))
       result = wpaTest(usb, ap, own, pmk, dataMode, &firmwareBox, efuse);
     if (result != 0 && usedCachedPmksa)
       pmksaCacheRemove(ap->bssid, ap->ssid, ap->ssidLength, ap->selectedKeyMgmt,
@@ -12163,7 +12220,7 @@ static void printUsage(FILE *stream, const char *program) {
   fputs("PHY tuning flags: --tx-power-cap DBM (0..30, cap-down only), --rts-threshold N (0..2347), --cts-to-self, --retry-limit SHORT:LONG (1..63 each), --short-preamble, --tx-ldpc (gated on AP RX-LDPC), --obss-intolerant\n", stream);
   fputs("Sidecar flags (STA session commands only): --monitor-pcap PATH (DLT 127 Radiotap pcap of STA RX + EAPOL/SW TX, O_CREAT|O_TRUNC|O_NOFOLLOW 0600; never '-') and --keylog PATH (0600 Wireshark 80211_keys UAT file with own-session PMK)\n", stream);
   fputs("AP flags (ap-local/ap-test/ap-share-test/p2p-go): --ap-width 20|40|40+|40-|80 (5G VHT80=433Mbps), --acs (or channel 'auto'), --open, --owe, --owe-transition HIDDEN_SSID, --extra-ssid NAME, --sta-rate-limit KBPS, --wds, --wpa3, --wpa2-wpa3, --pmf optional|required|off, --csa SECONDS:CHANNEL (announce IE 37 and switch), --dhcp-range START-END, --dhcp-lease SEC, --dhcp-dns IP, --hw-crypto, --mac\n", stream);
-  fputs("Association commands accept --bssid MAC, --open (open Wi-Fi), --wpa1 (explicit legacy WPA1-TKIP opt-in, SW crypto only), --wpa3 (SAE), --owe (RFC 8110 Enhanced Open), --ft (802.11r Fast BSS Transition), --roam-rssi DBM (active 11k/11v roaming below threshold, -95..-20), --pmf optional|required|off, --hw-crypto (HW AES CAM), and 802.1X: --eap peap|ttls|tls|pwd --identity USER [--anon-identity ID] [--ca-cert PATH|--no-ca-verify] [--client-cert PATH --private-key PATH] [--phase2 STR]\n", stream);
+  fputs("Association commands accept --bssid MAC, --open (open Wi-Fi), --wep (explicit legacy WEP-40/104 opt-in, SW crypto only, broken), --wpa1 (explicit legacy WPA1-TKIP opt-in, SW crypto only), --wpa3 (SAE), --owe (RFC 8110 Enhanced Open), --ft (802.11r Fast BSS Transition), --roam-rssi DBM (active 11k/11v roaming below threshold, -95..-20), --pmf optional|required|off, --hw-crypto (HW AES CAM), and 802.1X: --eap peap|ttls|tls|pwd|fast|teap --identity USER [--anon-identity ID] [--ca-cert PATH|--no-ca-verify] [--client-cert PATH --private-key PATH] [--pac-file PATH] [--phase2 STR]\n", stream);
   fputs("Tunnel/connect commands also accept --default-route (split /1 IPv4+IPv6 default route) and --dns auto|IP1[,IP2] (session-scoped macOS DNS)\n", stream);
   fputs("ibss FILE SSID CHANNEL [SECONDS]: start an IEEE 802.11 IBSS (Ad-Hoc) network (192.168.78.1 ARP/ICMP responder)\n", stream);
   fputs("mesh FILE MESH_ID CHANNEL [SECONDS] [--mesh-ip IP]: start an IEEE 802.11s Mesh node (non-DFS only, MPM/HWMP/4-addr data, 192.168.80.x ARP/ICMP)\n", stream);
@@ -12400,6 +12457,8 @@ int main(int argc, char **argv) {
         secCfg.openMode = true; anySecFlag = true; i++;
       } else if (!strcmp(argv[i], "--wpa1")) {
         secCfg.wpa1Mode = true; anySecFlag = true; i++;
+      } else if (!strcmp(argv[i], "--wep")) {
+        secCfg.wepMode = true; anySecFlag = true; i++;
       } else if (!strcmp(argv[i], "--wpa3")) {
         secCfg.wpa3Mode = true; anySecFlag = true; i++;
       } else if (!strcmp(argv[i], "--owe")) {
@@ -12426,6 +12485,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i + 1], "ttls")) secCfg.eapMode = EAP_MODE_TTLS;
         else if (!strcmp(argv[i + 1], "tls")) secCfg.eapMode = EAP_MODE_TLS;
         else if (!strcmp(argv[i + 1], "pwd")) secCfg.eapMode = EAP_MODE_PWD;
+        else if (!strcmp(argv[i + 1], "fast")) secCfg.eapMode = EAP_MODE_FAST;
+        else if (!strcmp(argv[i + 1], "teap")) secCfg.eapMode = EAP_MODE_TEAP;
         else return 2;
         anySecFlag = true; i += 2;
       } else if (!strcmp(argv[i], "--identity") && i + 1 < argc) {
@@ -12452,15 +12513,30 @@ int main(int argc, char **argv) {
         if (strlen(argv[i + 1]) >= sizeof(secCfg.eapPhase2)) return 2;
         snprintf(secCfg.eapPhase2, sizeof(secCfg.eapPhase2), "%s", argv[i + 1]);
         anySecFlag = true; i += 2;
+      } else if (!strcmp(argv[i], "--pac-file") && i + 1 < argc) {
+        if (!argv[i + 1][0] || strlen(argv[i + 1]) >= sizeof(secCfg.eapPacFile)) return 2;
+        snprintf(secCfg.eapPacFile, sizeof(secCfg.eapPacFile), "%s", argv[i + 1]);
+        anySecFlag = true; i += 2;
       } else {
         argv[out++] = argv[i++];
       }
     }
     argc = out;
   }
-  if (secCfg.wpa1Mode && (secCfg.openMode || secCfg.wpa3Mode || secCfg.oweMode || ftOptIn ||
+  if (secCfg.wpa1Mode && (secCfg.openMode || secCfg.wepMode || secCfg.wpa3Mode || secCfg.oweMode || ftOptIn ||
       secCfg.eapMode != EAP_MODE_NONE || secCfg.pmfMode == PMF_REQUIRED ||
       psDefragCfg.fragThreshold || hwCryptoCfg.enabled)) {
+    wpsDppWipeConfig(&wpsDppCfg);
+    return 2;
+  }
+  if (secCfg.wepMode && (secCfg.openMode || secCfg.wpa1Mode || secCfg.wpa3Mode || secCfg.oweMode || ftOptIn ||
+      secCfg.eapMode != EAP_MODE_NONE || secCfg.pmfMode == PMF_REQUIRED ||
+      psDefragCfg.fragThreshold || hwCryptoCfg.enabled ||
+      wpsDppCfg.wpsPbc || wpsDppCfg.wpsPinSet || wpsDppCfg.dppUriSet)) {
+    wpsDppWipeConfig(&wpsDppCfg);
+    return 2;
+  }
+  if (secCfg.eapPacFile[0] && secCfg.eapMode != EAP_MODE_FAST && secCfg.eapMode != EAP_MODE_TEAP) {
     wpsDppWipeConfig(&wpsDppCfg);
     return 2;
   }
@@ -12973,6 +13049,10 @@ int main(int argc, char **argv) {
     return 2;
   }
   if (secCfg.wpa1Mode && !ssid) { wpsDppWipeConfig(&wpsDppCfg); return 2; }
+  if (secCfg.wepMode && (apTestMode || isRepeater || modesCfg.ibss || modesCfg.p2pGo || meshCfg.active || onboardingMode || !ssid)) {
+    wpsDppWipeConfig(&wpsDppCfg);
+    return 2;
+  }
   if (wpsDppCfg.wpsPinSet) {
     char pinBuf[32];
     int pinRc = readPassphraseFromFd(wpsDppCfg.wpsPinFd, pinBuf, sizeof(pinBuf));
@@ -12987,9 +13067,28 @@ int main(int argc, char **argv) {
   }
   if (secCfg.wpa1Mode && authenticate)
     puts("WARNING: legacy WPA1-TKIP mode enabled by explicit --wpa1 opt-in");
-  bool needPmk = authenticate && !secCfg.openMode && !secCfg.oweMode &&
+  if (secCfg.wepMode && authenticate)
+    puts("WARNING: legacy WEP mode enabled by explicit --wep opt-in (cryptographically broken)");
+  bool needPmk = authenticate && !secCfg.openMode && !secCfg.wepMode && !secCfg.oweMode &&
                  secCfg.eapMode == EAP_MODE_NONE && !onboardingMode;
-  if (needPmk) {
+  if (authenticate && secCfg.wepMode) {
+    char keyBuf[256];
+    char *read = NULL;
+    if (passphraseFd >= 3) {
+      if (readPassphraseFromFd(passphraseFd, keyBuf, sizeof(keyBuf)) == 0) read = keyBuf;
+    } else {
+      read = readpassphrase("WEP-40/WEP-104 key (5/13 ASCII or 10/26 hex, hidden, not saved): ",
+                            keyBuf, sizeof(keyBuf), RPP_REQUIRE_TTY);
+    }
+    int parsed = read && !interrupted ? wepParseKey(keyBuf, secCfg.wepKey, &secCfg.wepKeyLen) : -1;
+    forced_memzero(keyBuf, sizeof(keyBuf));
+    if (parsed) {
+      if (read && !interrupted)
+        fputs("WEP key must be 5 or 13 ASCII characters, or 10 or 26 hex digits\n", stderr);
+      forced_memzero(&secCfg, sizeof(secCfg));
+      return 1;
+    }
+  } else if (needPmk) {
     if (!ssid) return 2;
     char passphrase[256];
     char *read = NULL;
