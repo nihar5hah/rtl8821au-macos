@@ -19,6 +19,35 @@ import zlib
 MAX_INCL_LEN = 4 * 1024 * 1024
 EAPOL_LLC = b"\xaa\xaa\x03\x00\x00\x00\x88\x8e"
 
+# Small built-in OUI table for common vendors seen in probe requests.
+OUI_VENDORS = {
+    "00:03:93": "Apple", "00:0A:27": "Apple", "00:17:F2": "Apple", "00:1B:63": "Apple",
+    "00:1E:C2": "Apple", "00:25:00": "Apple", "3C:22:FB": "Apple", "A4:5E:60": "Apple",
+    "AC:BC:32": "Apple", "F0:18:98": "Apple",
+    "00:00:F0": "Samsung", "00:12:FB": "Samsung", "00:1D:25": "Samsung", "34:23:BA": "Samsung",
+    "5C:0A:5B": "Samsung", "E8:50:8B": "Samsung",
+    "00:1B:21": "Intel", "00:21:6A": "Intel", "3C:F8:62": "Intel", "7C:7A:91": "Intel",
+    "9C:B6:D0": "Intel",
+    "24:0A:C4": "Espressif", "30:AE:A4": "Espressif", "3C:71:BF": "Espressif",
+    "84:F3:EB": "Espressif", "A4:CF:12": "Espressif",
+    "3C:5A:B4": "Google", "54:60:09": "Google", "F4:F5:D8": "Google",
+    "44:65:0D": "Amazon", "68:37:E9": "Amazon", "74:C2:46": "Amazon",
+    "00:00:0C": "Cisco", "00:1A:A1": "Cisco", "00:25:45": "Cisco",
+    "00:27:19": "TP-Link", "50:C7:BF": "TP-Link", "A4:2B:B0": "TP-Link",
+    "00:14:6C": "Netgear", "00:1F:33": "Netgear", "20:4E:7F": "Netgear",
+    "B8:27:EB": "Raspberry Pi", "DC:A6:32": "Raspberry Pi", "E4:5F:01": "Raspberry Pi",
+    "2C:CF:67": "Raspberry Pi",
+    "00:E0:FC": "Huawei", "28:6C:07": "Xiaomi", "64:B4:73": "Xiaomi", "78:11:DC": "Xiaomi",
+    "00:E0:4C": "Realtek", "00:0C:E7": "MediaTek",
+    "00:15:6D": "Ubiquiti", "04:18:D6": "Ubiquiti", "24:A4:3C": "Ubiquiti",
+    "78:8A:20": "Ubiquiti", "F0:9F:C2": "Ubiquiti",
+    "00:13:92": "Ruckus", "00:0B:86": "Aruba", "24:DE:C6": "Aruba", "6C:F3:7F": "Aruba",
+    "00:10:18": "Broadcom", "00:1B:FC": "ASUS", "2C:FD:A1": "ASUS",
+    "00:1B:11": "D-Link", "14:D6:4D": "D-Link",
+    "00:0D:3A": "Microsoft", "00:12:5A": "Microsoft", "28:18:78": "Microsoft", "7C:1E:52": "Microsoft",
+    "00:13:A9": "Sony", "00:1D:BA": "Sony", "00:1C:62": "LG", "00:1E:75": "LG",
+}
+
 PCAP_MAGICS = {
     b"\xd4\xc3\xb2\xa1": ("<", False),
     b"\xa1\xb2\xc3\xd4": (">", False),
@@ -67,6 +96,19 @@ K_REQUEST = 0x0800
 
 def mac_str(b):
     return ":".join(f"{x:02x}" for x in b)
+
+
+def vendor_for_mac(mac):
+    """Classify a lowercase MAC with the small OUI table; None when unknown."""
+    if not mac or len(mac) < 8:
+        return None
+    try:
+        first = int(mac[0:2], 16)
+    except ValueError:
+        return None
+    if first & 0x02:
+        return "Locally administered"
+    return OUI_VENDORS.get(mac[:8].upper())
 
 
 def is_unicast(mac):
@@ -462,6 +504,7 @@ class Analyzer:
             rssi_avg = round(c["rssi_sum"] / c["rssi_n"], 2) if c["rssi_n"] else None
             clients_out.append({
                 "mac": c["mac"],
+                "vendor": vendor_for_mac(c["mac"]),
                 "probes": c["probes"],
                 "data_frames": c["data_frames"],
                 "frames": c["frames"],
@@ -688,12 +731,28 @@ def run_self_test():
     return True
 
 
+def write_devices_json(path, clients):
+    fields = ["mac", "vendor", "probes", "data_frames", "frames", "ssids", "ssid_count",
+              "first_ts", "last_ts", "rssi_min", "rssi_avg", "rssi_max"]
+    out = [{k: c.get(k) for k in fields} for c in clients]
+    fd = os.open(path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW, 0o644)
+    try:
+        f = os.fdopen(fd, "w", encoding="utf-8")
+    except Exception:
+        os.close(fd)
+        raise
+    with f:
+        json.dump(out, f, indent=2)
+        f.write("\n")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("pcap", nargs="?", help="input PCAP path, or - for stdin")
     p.add_argument("--json", action="store_true", help="print JSON summary to stdout")
     p.add_argument("--ndjson", action="store_true", help="emit anomaly JSON objects then summary object")
     p.add_argument("--csv-devices", metavar="PATH", help="write client inventory CSV to PATH")
+    p.add_argument("--devices-json", metavar="PATH", help="write client inventory JSON list to PATH")
     p.add_argument("--deauth-threshold", type=int, default=10, help="burst count threshold (>=1, default 10)")
     p.add_argument("--window", type=float, default=10.0, help="sliding window seconds (>0, default 10.0)")
     p.add_argument("--ssid-diversity", type=int, default=3, help="max SSIDs per BSSID before churn (>=1, default 3)")
@@ -736,6 +795,13 @@ def main(argv=None):
             write_csv_devices(args.csv_devices, summary["clients"])
         except OSError as exc:
             print(f"error: cannot write CSV: {exc}", file=sys.stderr)
+            return 2
+
+    if args.devices_json:
+        try:
+            write_devices_json(args.devices_json, summary["clients"])
+        except OSError as exc:
+            print(f"error: cannot write devices JSON: {exc}", file=sys.stderr)
             return 2
 
     if args.ndjson:
