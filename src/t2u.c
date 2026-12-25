@@ -7454,6 +7454,7 @@ done:
 static int securitySelftest(void);
 static int tkipSelftest(void);
 static int monTxSelftest(void);
+static int responderSelftest(void);
 static int selftest(void) {
   if (csaSelftest() || phyTuneSelftest()) return 1;
   // Verify DFS 40/80 capture geometry and DFS TX power policy.
@@ -8445,7 +8446,7 @@ static int selftest(void) {
     (void)decodeBeacon(record, length, &beacon);
   }
   puts("PASS: conditional radio tables, RX descriptor bounds and beacon IE bounds");
-  return phyDmSelftest() || hwAccelSelftest() || ipv6Selftest() || modesSelftest() || monitorSelftest() || monTxSelftest() || securitySelftest() || tkipSelftest() || ccmpSelftest() || psDefragSelftest() || throughputSelftest() || nd6Selftest() || dhcpSelftest() || leaseSelftest() || ipSelftest() || benchSelftest() || blockAckSelftest() || txBlockAckSelftest() || wpaSelftest() || kvrSelftest() || kvrPmfSelftest() || ftSelftest() || sidecarSelftest() || tdlsAnqpSelftest() || repeaterSelftest() || meshSelftest() || wpsDppSelftest();
+  return phyDmSelftest() || hwAccelSelftest() || ipv6Selftest() || modesSelftest() || monitorSelftest() || monTxSelftest() || securitySelftest() || tkipSelftest() || ccmpSelftest() || psDefragSelftest() || throughputSelftest() || nd6Selftest() || dhcpSelftest() || leaseSelftest() || ipSelftest() || benchSelftest() || blockAckSelftest() || txBlockAckSelftest() || wpaSelftest() || kvrSelftest() || kvrPmfSelftest() || ftSelftest() || sidecarSelftest() || tdlsAnqpSelftest() || repeaterSelftest() || meshSelftest() || wpsDppSelftest() || responderSelftest();
 }
 
 static bool removed; // Set by rxFailure; cleared by any register success or a reopen.
@@ -11900,6 +11901,8 @@ static size_t apProbeReply(const struct Beacon *ap, const struct ApCsaState *csa
 #define T2U_AP_RADIO
 #include "t2u_ap.h"
 
+#include "t2u_responder.h"
+
 #define T2U_MODES_RADIO
 #include "t2u_modes.h"
 #undef T2U_AP_RADIO
@@ -11979,6 +11982,7 @@ static int radioTest(libusb_device_handle *usb, const uint8_t efuse[512], const 
   if (repeaterCfg.active)
     return repeaterRadioTest(usb, efuse, ssid, repeaterCfg.localSsid, calibrationChannel,
                              pmk, repeaterCfg.apOpen ? NULL : activeApPmk);
+  if (karmaCfg.active) return karmaRadioTest(usb, efuse, &karmaCfg);
   if (monTxConfig.active) return monitorInjectRadio(usb, efuse, monitor, &monTxConfig);
   if (monitor) return monitorRadio(usb, efuse, monitor);
   if (injection.direct) return injectRadio(usb, efuse, calibrationChannel);
@@ -12518,6 +12522,10 @@ static void printUsage(FILE *stream, const char *program) {
   fputs("survey FILE CHANNELS SECONDS [WIDTH] [--rssi-offset N]: passive read-only FA/CCA/RSSI/IGI channel survey (NDJSON with --json); TX queues paused, no TX\n", stream);
   fputs("monitor-inject FILE CHANNELS OUT.pcap|'none' ['FILTER'] [--tx PCAP|'-'] [--width 20|40|40+|40-|80] [--hop MS] [--seconds S] [--rate R] [--ack]: simultaneous RX+TX with live hopping and Radiotap-in PCAP\n", stream);
   fputs("monitor output '-' streams PCAP to a pipe; keep stderr separate from the capture stream\n", stream);
+  fputs("karma FILE CHANNEL [SECONDS]: Probe Request responder (Karma/MANA-style); SECONDS 0=until Ctrl-C; replies with Probe Responses and optional beacons (NDJSON with --json)\n", stream);
+  fputs("karma flags: --ssid NAME (override; required to answer wildcard probes), --bssid MAC, --privacy, --beacon [--beacon-interval MS], --max-ssids N (default 32), --rate-limit MS per client+SSID (default 1000), --rate R, --width 20\n", stream);
+  fputs("lookalike-ap FILE PCAP [SSID] [CHANNEL]: clone the first Beacon/Probe Response (PCAP DLT 127 radiotap or DLT 105 raw 802.11) and run ap-local with the cloned BSSID/SSID/channel/security\n", stream);
+  fputs("Lookalike/AP clone flags: --ap-bssid MAC (unicast, non-zero, not the adapter MAC), --clone-pcap FILE | --clone-hex HEX, --clone-ssid, --clone-bssid, --clone-security, --clone-channel CHANNEL; positional SSID/CHANNEL override cloned values\n", stream);
   fputs("power-off verifies the adapter and runs radio/firmware shutdown without starting a session\n", stream);
   fputs("ap-test FILE NEW_SSID CHANNEL prompts for a private AP password; 120s single-station WPA/local DHCP test, one local reply, no gateway/DNS/internet\n", stream);
   fputs("ap-local FILE NEW_SSID CHANNEL keeps the single-station local AP running until Ctrl-C or session failure; fresh join after explicit disconnect; no gateway/DNS/internet, silent-loss/rekey recovery or sleeping-client buffering\n", stream);
@@ -12537,7 +12545,7 @@ static void printUsage(FILE *stream, const char *program) {
   fputs("Onboarding flags: --wps-pbc (WPS push-button), --wps-pin-fd N (read authorized 8-digit WPS PIN from fd >= 3), --dpp-uri URI (Wi-Fi Easy Connect DPP QR URI)\n", stream);
   fputs("PHY tuning flags: --tx-power-cap DBM (0..30, cap-down only), --rts-threshold N (0..2347), --cts-to-self, --retry-limit SHORT:LONG (1..63 each), --short-preamble, --tx-ldpc (gated on AP RX-LDPC), --obss-intolerant\n", stream);
   fputs("Sidecar flags (STA session commands only): --monitor-pcap PATH (DLT 127 Radiotap pcap of STA RX + EAPOL/SW TX, O_CREAT|O_TRUNC|O_NOFOLLOW 0600; never '-') and --keylog PATH (0600 Wireshark 80211_keys UAT file with own-session PMK)\n", stream);
-  fputs("AP flags (ap-local/ap-test/ap-share-test/p2p-go): --ap-width 20|40|40+|40-|80 (5G VHT80=433Mbps), --acs (or channel 'auto'), --open, --owe, --owe-transition HIDDEN_SSID, --extra-ssid NAME, --ft (802.11r AP), --wps-registrar [--wps-pin-fd N] (ap-local/ap-test), --anqp-domain DOMAIN (802.11u ANQP), --sta-rate-limit KBPS, --wds, --wpa3, --wpa2-wpa3, --pmf optional|required|off, --csa SECONDS:CHANNEL (announce IE 37 and switch), --dhcp-range START-END, --dhcp-lease SEC, --dhcp-dns IP, --hw-crypto, --mac\n", stream);
+  fputs("AP flags (ap-local/ap-test/ap-share-test/p2p-go): --ap-width 20|40|40+|40-|80 (5G VHT80=433Mbps), --acs (or channel 'auto'), --open, --owe, --owe-transition HIDDEN_SSID, --extra-ssid NAME, --ft (802.11r AP), --wps-registrar [--wps-pin-fd N] (ap-local/ap-test), --anqp-domain DOMAIN (802.11u ANQP), --sta-rate-limit KBPS, --wds, --wpa3, --wpa2-wpa3, --pmf optional|required|off, --csa SECONDS:CHANNEL (announce IE 37 and switch), --dhcp-range START-END, --dhcp-lease SEC, --dhcp-dns IP, --ap-bssid MAC, --clone-pcap FILE|--clone-hex HEX [--clone-ssid|--clone-bssid|--clone-security|--clone-channel CHANNEL], --hw-crypto, --mac\n", stream);
   fputs("Association commands accept --bssid MAC, --open (open Wi-Fi), --wep (explicit legacy WEP-40/104 opt-in, SW crypto only, broken), --wpa1 (explicit legacy WPA1-TKIP opt-in, SW crypto only), --wpa3 (SAE), --owe (RFC 8110 Enhanced Open), --ft (802.11r Fast BSS Transition), --roam-rssi DBM (active 11k/11v roaming below threshold, -95..-20), --pmf optional|required|off, --hw-crypto (HW AES CAM), and 802.1X: --eap peap|ttls|tls|pwd|fast|teap --identity USER [--anon-identity ID] [--ca-cert PATH|--no-ca-verify] [--client-cert PATH --private-key PATH] [--pac-file PATH] [--phase2 STR]\n", stream);
   fputs("Tunnel/connect commands also accept --default-route (split /1 IPv4+IPv6 default route) and --dns auto|IP1[,IP2] (session-scoped macOS DNS)\n", stream);
   fputs("ibss FILE SSID CHANNEL [SECONDS]: start an IEEE 802.11 IBSS (Ad-Hoc) network (192.168.78.1 ARP/ICMP responder)\n", stream);
@@ -12593,6 +12601,11 @@ int main(int argc, char **argv) {
     return 0;
   }
   int endFlagsAt = INT_MAX;
+  bool cloneSelExplicit = false, cloneSelSsid = false, cloneSelBssid = false, cloneSelSecurity = false;
+  unsigned cloneChannelOverride = 0;
+  bool cloneChannelOverrideSet = false;
+  char *normArgv[8];
+  char normSsidBuf[33], normChanBuf[16];
   // Parse global flags anywhere on the command line until "--" (--json, --mac, --passphrase-fd, --ap-width, --wpa2-wpa3, --csa).
   if (argc >= 2 && strcmp(argv[1], "monitor-channels") != 0) {
     int out = 1;
@@ -12615,6 +12628,88 @@ int main(int argc, char **argv) {
         if (i + 1 >= argc || !argv[i + 1][0] || !strcmp(argv[i + 1], "-") ||
             strlen(argv[i + 1]) >= sizeof(sidecarPcapPath) || dst[0]) return 2;
         snprintf(dst, sizeof(sidecarPcapPath), "%s", argv[i + 1]); i += 2;
+      } else if (!endFlags && !strcmp(argv[i], "--ap-bssid")) {
+        if (i + 1 >= argc || !(responderIsApCommand(argv[1]) || !strcmp(argv[1], "lookalike-ap")) ||
+            apCfg.apBssidSet || !responderParseBssidArg(argv[i + 1], apCfg.apBssid)) return 2;
+        apCfg.apBssidSet = true; i += 2;
+      } else if (!endFlags && (!strcmp(argv[i], "--clone-pcap") || !strcmp(argv[i], "--clone-hex"))) {
+        if (i + 1 >= argc || !responderIsApCommand(argv[1]) || apCfg.cloneActive) return 2;
+        struct ResponderCloneInfo ci;
+        if (!strcmp(argv[i], "--clone-pcap")) {
+          char err[192];
+          if (responderLoadClonePcap(argv[i + 1], &ci, err, sizeof(err))) {
+            fprintf(stderr, "%s\n", err); return 2;
+          }
+        } else {
+          uint8_t raw[8192];
+          size_t rawLen = 0;
+          if (!responderParseHex(argv[i + 1], raw, sizeof(raw), &rawLen) ||
+              responderParseCloneBytes(raw, rawLen, &ci) != 1) {
+            fputs("clone: --clone-hex must be a Beacon/Probe Response MPDU or PCAP in hex\n", stderr);
+            return 2;
+          }
+        }
+        responderApplyCloneInfo(&apCfg, &ci, true, true, true);
+        i += 2;
+      } else if (!endFlags && (!strcmp(argv[i], "--clone-ssid") || !strcmp(argv[i], "--clone-bssid") ||
+                               !strcmp(argv[i], "--clone-security"))) {
+        if (!(responderIsApCommand(argv[1]) || !strcmp(argv[1], "lookalike-ap"))) return 2;
+        cloneSelExplicit = true;
+        if (!strcmp(argv[i], "--clone-ssid")) cloneSelSsid = true;
+        else if (!strcmp(argv[i], "--clone-bssid")) cloneSelBssid = true;
+        else cloneSelSecurity = true;
+        i++;
+      } else if (!endFlags && !strcmp(argv[i], "--clone-channel")) {
+        if (i + 1 >= argc || !(responderIsApCommand(argv[1]) || !strcmp(argv[1], "lookalike-ap")) ||
+            cloneChannelOverrideSet || argv[i + 1][0] < '0' || argv[i + 1][0] > '9') return 2;
+        char *end; unsigned long ch = strtoul(argv[i + 1], &end, 10);
+        if (*end || !apChannel((unsigned)ch)) return 2;
+        cloneChannelOverride = (unsigned)ch; cloneChannelOverrideSet = true; i += 2;
+      } else if (!endFlags && !strcmp(argv[i], "--ssid")) {
+        if (strcmp(argv[1], "karma") != 0 || i + 1 >= argc || karmaCfg.hasSsidOverride ||
+            !argv[i + 1][0] || strlen(argv[i + 1]) > 32) return 2;
+        karmaCfg.hasSsidOverride = true;
+        karmaCfg.ssidOverrideLen = (uint8_t)strlen(argv[i + 1]);
+        memcpy(karmaCfg.ssidOverride, argv[i + 1], karmaCfg.ssidOverrideLen);
+        i += 2;
+      } else if (!endFlags && !strcmp(argv[i], "--bssid") && !strcmp(argv[1], "karma")) {
+        if (i + 1 >= argc || karmaCfg.bssidSet ||
+            !responderParseBssidArg(argv[i + 1], karmaCfg.bssid)) return 2;
+        karmaCfg.bssidSet = true; i += 2;
+      } else if (!endFlags && !strcmp(argv[i], "--privacy")) {
+        if (strcmp(argv[1], "karma") != 0) return 2;
+        karmaCfg.privacy = true; i++;
+      } else if (!endFlags && !strcmp(argv[i], "--beacon")) {
+        if (strcmp(argv[1], "karma") != 0) return 2;
+        karmaCfg.beacon = true; i++;
+      } else if (!endFlags && !strcmp(argv[i], "--beacon-interval")) {
+        if (strcmp(argv[1], "karma") != 0 || i + 1 >= argc ||
+            argv[i + 1][0] < '0' || argv[i + 1][0] > '9') return 2;
+        char *end; unsigned long ms = strtoul(argv[i + 1], &end, 10);
+        if (*end || ms < 10 || ms > 60000) return 2;
+        karmaCfg.beacon = true; karmaCfg.beaconIntervalMs = (unsigned)ms; i += 2;
+      } else if (!endFlags && !strcmp(argv[i], "--max-ssids")) {
+        if (strcmp(argv[1], "karma") != 0 || i + 1 >= argc ||
+            argv[i + 1][0] < '0' || argv[i + 1][0] > '9') return 2;
+        char *end; unsigned long n = strtoul(argv[i + 1], &end, 10);
+        if (*end || n < 1 || n > KARMA_MAX_SSIDS) return 2;
+        karmaCfg.maxSsids = (unsigned)n; i += 2;
+      } else if (!endFlags && !strcmp(argv[i], "--rate-limit")) {
+        if (strcmp(argv[1], "karma") != 0 || i + 1 >= argc ||
+            argv[i + 1][0] < '0' || argv[i + 1][0] > '9') return 2;
+        char *end; unsigned long ms = strtoul(argv[i + 1], &end, 10);
+        if (*end || ms > 3600000ul) return 2;
+        karmaCfg.rateLimitMs = (unsigned long)ms; i += 2;
+      } else if (!endFlags && !strcmp(argv[i], "--width") && !strcmp(argv[1], "karma")) {
+        if (i + 1 >= argc) return 2;
+        unsigned w = 0; int dir = 0;
+        if (!parseWidthSpec(argv[i + 1], &w, &dir) || w != 20 || dir != 0) return 2;
+        karmaCfg.width = 20; i += 2;
+      } else if (!endFlags && !strcmp(argv[i], "--rate") && !strcmp(argv[1], "karma")) {
+        if (i + 1 >= argc || argv[i + 1][0] < '0' || argv[i + 1][0] > '9') return 2;
+        char *end; unsigned long r = strtoul(argv[i + 1], &end, 10);
+        if (*end || r > 53) return 2;
+        karmaCfg.rate = (unsigned)r; karmaCfg.rateSet = true; i += 2;
       } else if (!endFlags && !strcmp(argv[i], "--ap-width")) {
         if (i + 1 >= argc || !parseWidthSpec(argv[i + 1], &apCfg.width, &apCfg.secondaryDir)) return 2;
         i += 2;
@@ -12770,11 +12865,13 @@ int main(int argc, char **argv) {
     return rc;
   }
   bool anySecFlag = false;
-  if (argc >= 5 && strcmp(argv[1], "monitor") != 0 && strcmp(argv[1], "survey") != 0 &&
+  bool cloneApCmd = apCfg.cloneActive && responderIsApCommand(argv[1]);
+  if ((argc >= 5 || (cloneApCmd && argc >= 3)) && strcmp(argv[1], "monitor") != 0 &&
+      strcmp(argv[1], "survey") != 0 &&
       strcmp(argv[1], "monitor-inject") != 0 && strcmp(argv[1], "inject") != 0 &&
       strcmp(argv[1], "anqp-scan") != 0) {
-    int out = 4;
-    for (int i = 4; i < argc; ) {
+    int out = cloneApCmd ? 3 : 4;
+    for (int i = out; i < argc; ) {
       if (i >= endFlagsAt) {
         argv[out++] = argv[i++];
       } else if (!strcmp(argv[i], "--bssid")) {
@@ -12857,6 +12954,92 @@ int main(int argc, char **argv) {
       }
     }
     argc = out;
+  }
+  // Normalize lookalike-ap and clone-enabled AP commands into the regular
+  // ap-local/ap-test/ap-share-test/p2p-go positional form. Clone flags may
+  // omit SSID/CHANNEL; explicit positional values override cloned ones.
+  if (cloneSelExplicit) {
+    apCfg.cloneUseSsid = cloneSelSsid;
+    apCfg.cloneUseBssid = cloneSelBssid;
+    apCfg.cloneUseSecurity = cloneSelSecurity;
+  }
+  if ((cloneSelExplicit || cloneChannelOverrideSet) && !apCfg.cloneActive &&
+      !(argc >= 2 && !strcmp(argv[1], "lookalike-ap"))) return 2;
+  if (argc >= 2 && !strcmp(argv[1], "lookalike-ap")) {
+    if (argc < 4 || argc > 6) return 2;
+    struct ResponderCloneInfo ci;
+    char err[192];
+    if (responderLoadClonePcap(argv[3], &ci, err, sizeof(err))) {
+      fprintf(stderr, "%s\n", err); return 2;
+    }
+    responderApplyCloneInfo(&apCfg, &ci, true, true, true);
+    if (cloneSelExplicit) {
+      apCfg.cloneUseSsid = cloneSelSsid;
+      apCfg.cloneUseBssid = cloneSelBssid;
+      apCfg.cloneUseSecurity = cloneSelSecurity;
+    }
+    const char *ssidArg = argc >= 5 ? argv[4] : NULL;
+    if (!ssidArg && apCfg.cloneUseSsid && apCfg.cloneSsidLen) {
+      memcpy(normSsidBuf, apCfg.cloneSsid, apCfg.cloneSsidLen);
+      normSsidBuf[apCfg.cloneSsidLen] = 0;
+      ssidArg = normSsidBuf;
+    }
+    if (!ssidArg || !*ssidArg || strlen(ssidArg) > 32) {
+      fputs("lookalike-ap: clone source has no usable SSID; pass SSID\n", stderr); return 2;
+    }
+    unsigned channel = 0;
+    if (argc >= 6) {
+      char *end; unsigned long value = strtoul(argv[5], &end, 10);
+      if (argv[5][0] < '0' || argv[5][0] > '9' || *end || !apChannel((unsigned)value)) return 2;
+      channel = (unsigned)value;
+    } else if (cloneChannelOverrideSet) channel = cloneChannelOverride;
+    else channel = apCfg.cloneChannel;
+    if (!apChannel(channel)) {
+      fputs("lookalike-ap: clone source has no valid channel; pass CHANNEL\n", stderr); return 2;
+    }
+    snprintf(normChanBuf, sizeof(normChanBuf), "%u", channel);
+    normArgv[0] = argv[0]; normArgv[1] = (char *)"ap-local"; normArgv[2] = argv[2];
+    normArgv[3] = (char *)ssidArg; normArgv[4] = normChanBuf;
+    argv = normArgv; argc = 5;
+  } else if (argc >= 2 && responderIsApCommand(argv[1]) && apCfg.cloneActive) {
+    const char *cmd = argv[1];
+    bool share = !strcmp(cmd, "ap-share-test");
+    if (argc < (share ? 4 : 3) || argc > 6) return 2;
+    const char *ssidArg = NULL, *chanArg = NULL, *extraArg = NULL;
+    if (share) {
+      if (argc == 6) { ssidArg = argv[3]; chanArg = argv[4]; extraArg = argv[5]; }
+      else if (argc == 5) { ssidArg = argv[3]; extraArg = argv[4]; }
+      else extraArg = argv[3];
+    } else {
+      if (argc >= 4) ssidArg = argv[3];
+      if (argc >= 5) chanArg = argv[4];
+      if (argc == 6) extraArg = argv[5];
+    }
+    if (!ssidArg && apCfg.cloneUseSsid && apCfg.cloneSsidLen) {
+      memcpy(normSsidBuf, apCfg.cloneSsid, apCfg.cloneSsidLen);
+      normSsidBuf[apCfg.cloneSsidLen] = 0;
+      ssidArg = normSsidBuf;
+    }
+    if (!ssidArg || !*ssidArg || strlen(ssidArg) > 32) {
+      fputs("clone: no SSID supplied by clone source; pass SSID\n", stderr); return 2;
+    }
+    unsigned channel = 0;
+    if (chanArg) {
+      char *end; unsigned long value = strtoul(chanArg, &end, 10);
+      if (chanArg[0] < '0' || chanArg[0] > '9' || *end || !apChannel((unsigned)value)) return 2;
+      channel = (unsigned)value;
+    } else if (cloneChannelOverrideSet) channel = cloneChannelOverride;
+    else channel = apCfg.cloneChannel;
+    if (!apChannel(channel)) {
+      fputs("clone: no valid channel supplied by clone source; pass CHANNEL\n", stderr); return 2;
+    }
+    snprintf(normChanBuf, sizeof(normChanBuf), "%u", channel);
+    normArgv[0] = argv[0]; normArgv[1] = argv[1]; normArgv[2] = argv[2];
+    normArgv[3] = (char *)ssidArg; normArgv[4] = normChanBuf;
+    normArgv[5] = (char *)extraArg;
+    argv = normArgv; argc = extraArg ? 6 : 5;
+  } else if ((cloneSelExplicit || cloneChannelOverrideSet) && !apCfg.cloneActive) {
+    return 2;
   }
   if (secCfg.wpa1Mode && (secCfg.openMode || secCfg.wepMode || secCfg.wpa3Mode || secCfg.oweMode || ftOptIn ||
       roamRssiEnabled || secCfg.eapMode != EAP_MODE_NONE || secCfg.pmfMode == PMF_REQUIRED ||
@@ -13296,12 +13479,31 @@ int main(int argc, char **argv) {
     modesCfg.seconds = (unsigned)s;
   }
   apTestMode = apShareMode || apLocalMode || modesCfg.p2pGo || (argc == 5 && !strcmp(argv[1], "ap-test"));
+  bool karmaCmd = argc >= 2 && !strcmp(argv[1], "karma");
+  if (karmaCmd) {
+    if (argc < 4 || argc > 5) return 2;
+    char *end; unsigned long ch = strtoul(argv[3], &end, 10);
+    if (argv[3][0] < '0' || argv[3][0] > '9' || *end || !apChannel((unsigned)ch)) return 2;
+    unsigned long secs = 0;
+    if (argc == 5) {
+      secs = strtoul(argv[4], &end, 10);
+      if (argv[4][0] < '0' || argv[4][0] > '9' || *end || secs > 86400) return 2;
+    }
+    if (!karmaCfg.bssidSet) karmaDefaultBssid((unsigned)ch, karmaCfg.bssid);
+    unsigned rate = karmaCfg.rateSet ? karmaCfg.rate : (band24((unsigned)ch) ? 0u : 4u);
+    if (!validInjectionRate((unsigned)ch, 20, rate)) return 2;
+    karmaCfg.active = true;
+    karmaCfg.channel = (unsigned)ch;
+    karmaCfg.seconds = (unsigned)secs;
+  }
   bool authenticate = apTestMode || repeaterCfg.active || dataMode || (argc == 5 && strcmp(argv[1], "wpa-test") == 0);
   txReportTest = argc == 5 && strcmp(argv[1], "tx-report-test") == 0;
   bool associate = injecting || authenticate || txReportTest || modesCfg.ibss || meshCfg.active || (argc == 5 && strcmp(argv[1], "join-test") == 0);
   bool calibrate = associate || (argc == 5 && strcmp(argv[1], "calibrate") == 0);
   unsigned calibrationChannel = 0;
-  if (directInject) {
+  if (karmaCmd) {
+    calibrationChannel = karmaCfg.channel;
+  } else if (directInject) {
     calibrationChannel = (unsigned)strtoul(argv[3], NULL, 10);
   } else if (apTestMode && !strcmp(argv[4], "auto")) {
     apCfg.acsMode = true;
@@ -13333,8 +13535,8 @@ int main(int argc, char **argv) {
     if (ht40Test && (!capturePlan(calibrationChannel, 40, &center, &side) ||
                      (vhtTest && band24(calibrationChannel)))) return 2;
   }
-  bool scan = monitoring || surveying || monInject || directInject || modesCfg.p2pScan || anqpScanCmd || calibrate || ((argc == 3 || argc == 4) && strcmp(argv[1], "scan") == 0);
-  const char *ssid = !monitoring && !surveying && !monInject && !directInject && !modesCfg.p2pScan && !anqpScanCmd && scan && argc >= 4 ? argv[3] : NULL;
+  bool scan = monitoring || surveying || monInject || directInject || modesCfg.p2pScan || anqpScanCmd || calibrate || karmaCmd || ((argc == 3 || argc == 4) && strcmp(argv[1], "scan") == 0);
+  const char *ssid = !monitoring && !surveying && !monInject && !directInject && !modesCfg.p2pScan && !anqpScanCmd && !karmaCmd && scan && argc >= 4 ? argv[3] : NULL;
   if (ssid && (!strlen(ssid) || strlen(ssid) > 32)) return 2;
   if (modesCfg.p2pGo && (!ssid || strlen(ssid) > 22)) return 2; // DIRECT-XX- (10B) + <=22B <= 32B.
   if (monitoring && jsonOutput && !strcmp(argv[5], "-")) return 2; // Keep PCAP pipe binary-clean.
@@ -13343,6 +13545,22 @@ int main(int argc, char **argv) {
                       apCfg.wpsRegistrar || apCfg.anqpDomain[0] ||
                       apCfg.dhcpStart || apCfg.dhcpEnd || apCfg.dhcpLeaseSec || apCfg.dhcpDns;
   bool anyDhcpFlag = apCfg.dhcpStart || apCfg.dhcpEnd || apCfg.dhcpLeaseSec || apCfg.dhcpDns;
+  if (apTestMode && apCfg.cloneActive && apCfg.cloneUseSecurity) {
+    bool userSecurity = secCfg.openMode || secCfg.wpa3Mode || secCfg.oweMode ||
+                        apCfg.transitionMode || secCfg.wpa1Mode || secCfg.wepMode ||
+                        secCfg.eapMode != EAP_MODE_NONE;
+    if (userSecurity) {
+      apCfg.cloneUseSecurity = false; // Explicit security flags override cloned RSN/capability IEs.
+    } else {
+      switch (responderCloneSecurityFromRsn(apCfg.cloneRsn, apCfg.cloneRsnLen)) {
+      case RESPONDER_SEC_OPEN: secCfg.openMode = true; break;
+      case RESPONDER_SEC_WPA3_SAE: secCfg.wpa3Mode = true; break;
+      case RESPONDER_SEC_WPA2_WPA3: apCfg.transitionMode = true; break;
+      case RESPONDER_SEC_OWE: secCfg.oweMode = true; break;
+      default: break; // WPA2-PSK (passphrase still comes from --passphrase-fd or the prompt).
+      }
+    }
+  }
   if (apTestMode) {
     apCfg.openMode = secCfg.openMode;
     apCfg.wpa3Mode = secCfg.wpa3Mode;
@@ -13384,6 +13602,25 @@ int main(int argc, char **argv) {
     wpsDppWipeConfig(&wpsDppCfg);
     return 2;
   }
+  if (apTestMode && apCfg.cloneActive) {
+    uint8_t summaryBssid[6] = {0};
+    if (apCfg.apBssidSet) memcpy(summaryBssid, apCfg.apBssid, 6);
+    else if (apCfg.cloneUseBssid) memcpy(summaryBssid, apCfg.cloneBssid, 6);
+    const char *securityName;
+    if (apCfg.cloneUseSecurity)
+      securityName = responderCloneSecurityName(responderCloneSecurityFromRsn(apCfg.cloneRsn, apCfg.cloneRsnLen));
+    else if (apCfg.openMode) securityName = "Open";
+    else if (apCfg.oweMode) securityName = "OWE";
+    else if (apCfg.wpa3Mode) securityName = "WPA3-SAE";
+    else if (apCfg.transitionMode) securityName = "WPA2/WPA3";
+    else securityName = "WPA2-PSK";
+    char summary[256];
+    if (responderFormatSummary(summary, sizeof(summary), summaryBssid,
+                               (const uint8_t *)(ssid ? ssid : ""),
+                               ssid ? (uint8_t)strlen(ssid) : 0,
+                               calibrationChannel, securityName) > 0)
+      printf("%s\n", summary);
+  }
   if ((tunnel.defaultRoute || tunnel.dnsSpec[0]) && !tunnelMode) return 2;
   if (sidecarPcapPath[0] || sidecarKeylogPath[0]) {
     const char *c = argv[1];
@@ -13411,7 +13648,7 @@ int main(int argc, char **argv) {
     return 2;
   }
   uint8_t pmk[32] = {0}, apPmk[32] = {0};
-  if (authenticate || monitoring || surveying || monInject || injecting || directInject) {
+  if (authenticate || monitoring || surveying || monInject || injecting || directInject || karmaCmd) {
     struct rlimit noCore = {0,0};
     if (setrlimit(RLIMIT_CORE, &noCore)) { perror("disable core dump"); wpsDppWipeConfig(&wpsDppCfg); return 1; }
   }

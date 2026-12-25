@@ -1204,5 +1204,173 @@ class CommandArgs(unittest.TestCase):
                 os.close(rfd)
 
 
+    def test_karma_and_lookalike_arguments(self):
+        root = Path(__file__).resolve().parents[1]
+
+        def make_beacon(ssid, bssid, channel, capability, rsn=b""):
+            frame = bytearray(36)
+            frame[0] = 0x80
+            frame[4:10] = b"\xff" * 6
+            frame[10:16] = bssid
+            frame[16:22] = bssid
+            frame[22:24] = struct.pack("<H", 0x1230)
+            frame[32:34] = struct.pack("<H", 100)
+            frame[34:36] = struct.pack("<H", capability)
+            frame += bytes([0, len(ssid)]) + ssid
+            frame += bytes([1, 8]) + bytes([0x82, 0x84, 0x8b, 0x96, 12, 24, 48, 108])
+            frame += bytes([3, 1, channel]) + rsn
+            return bytes(frame)
+
+        def make_pcap(frame, radiotap=False):
+            packet = (b"\x00\x00\x08\x00\x00\x00\x00\x00" + frame) if radiotap else frame
+            header = struct.pack("<IHHIIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535,
+                                 127 if radiotap else 105)
+            record = struct.pack("<IIII", 0, 0, len(packet), len(packet))
+            return header + record + packet
+
+        rsn_psk = bytes([48, 20, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 4,
+                         1, 0, 0, 15, 172, 2, 0, 0])
+        open_beacon = make_beacon(b"OpenNet", bytes([0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]), 6, 0x0401)
+        wpa2_beacon = make_beacon(b"CloneNet", bytes([0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]),
+                                  6, 0x0411, rsn_psk)
+        with tempfile.TemporaryDirectory() as directory:
+            open_pcap = Path(directory) / "open.pcap"
+            open_pcap.write_bytes(make_pcap(open_beacon))
+            wpa2_pcap = Path(directory) / "wpa2.pcap"
+            wpa2_pcap.write_bytes(make_pcap(wpa2_beacon))
+            rt_pcap = Path(directory) / "rt-open.pcap"
+            rt_pcap.write_bytes(make_pcap(open_beacon, radiotap=True))
+            bad_pcap = Path(directory) / "bad.pcap"
+            bad_pcap.write_bytes(b"not a pcap at all")
+            open_hex = open_beacon.hex()
+            for binary in ("t2u", "t2u-sanitized"):
+                exe = str(root / "build" / binary)
+                help_result = subprocess.run([exe, "--help"], stdin=subprocess.DEVNULL,
+                    capture_output=True, timeout=3)
+                self.assertEqual(help_result.returncode, 0)
+                self.assertIn(b"karma FILE CHANNEL [SECONDS]", help_result.stdout)
+                self.assertIn(b"lookalike-ap FILE PCAP [SSID] [CHANNEL]", help_result.stdout)
+                self.assertIn(b"--ap-bssid", help_result.stdout)
+                self.assertIn(b"--clone-pcap", help_result.stdout)
+
+                bad_cases = (
+                    ["karma"],
+                    ["karma", "unused"],
+                    ["karma", "unused", "0"],
+                    ["karma", "unused", "14"],
+                    ["karma", "unused", "52"],
+                    ["karma", "unused", "6", "-1"],
+                    ["karma", "unused", "6", "86401"],
+                    ["karma", "unused", "6", "1x"],
+                    ["karma", "unused", "6", "0", "--ssid"],
+                    ["karma", "unused", "6", "0", "--ssid", ""],
+                    ["karma", "unused", "6", "0", "--ssid", "x" * 33],
+                    ["karma", "unused", "6", "0", "--ssid", "A", "--ssid", "B"],
+                    ["karma", "unused", "6", "0", "--bssid", "01:11:22:33:44:55"],
+                    ["karma", "unused", "6", "0", "--bssid", "00:00:00:00:00:00"],
+                    ["karma", "unused", "6", "0", "--bssid", "bad"],
+                    ["karma", "unused", "6", "0", "--width", "40"],
+                    ["karma", "unused", "6", "0", "--rate", "54"],
+                    ["karma", "unused", "6", "0", "--rate", "-1"],
+                    ["karma", "unused", "6", "0", "--max-ssids", "0"],
+                    ["karma", "unused", "6", "0", "--max-ssids", "257"],
+                    ["karma", "unused", "6", "0", "--beacon-interval", "5"],
+                    ["karma", "unused", "6", "0", "--rate-limit", "-1"],
+                    ["karma", "unused", "6", "0", "--rate-limit", "3600001"],
+                    ["ap-local", "unused", "Net", "36", "--privacy"],
+                    ["wpa-test", "unused", "Net", "36", "--ssid", "Home"],
+                    ["ap-local", "unused", "Net", "36", "--ap-bssid", "01:11:22:33:44:55"],
+                    ["ap-local", "unused", "Net", "36", "--ap-bssid", "00:00:00:00:00:00"],
+                    ["ap-local", "unused", "Net", "36", "--ap-bssid", "02:11:22:33:44"],
+                    ["ap-local", "unused", "Net", "36", "--ap-bssid"],
+                    ["wpa-test", "unused", "Net", "36", "--ap-bssid", "02:11:22:33:44:55"],
+                    ["wpa-test", "unused", "Net", "36", "--clone-pcap", str(open_pcap)],
+                    ["wpa-test", "unused", "Net", "36", "--clone-hex", open_hex],
+                    ["ap-local", "unused", "--clone-pcap", str(Path(directory) / "missing.pcap")],
+                    ["ap-local", "unused", "--clone-pcap", str(bad_pcap)],
+                    ["ap-local", "unused", "--clone-hex", "80000000"],
+                    ["ap-local", "unused", "--clone-hex", "zz"],
+                    ["ap-local", "unused", "--clone-ssid"],
+                    ["ap-local", "unused", "--clone-bssid", "--clone-pcap", str(open_pcap)],
+                    ["ap-local", "unused", "--clone-channel", "6"],
+                    ["ap-local", "unused", "--clone-channel", "99", "--clone-pcap", str(open_pcap)],
+                    ["lookalike-ap"],
+                    ["lookalike-ap", "unused"],
+                    ["lookalike-ap", "unused", str(Path(directory) / "missing.pcap")],
+                    ["lookalike-ap", "unused", str(bad_pcap)],
+                    ["lookalike-ap", "unused", str(open_pcap), "Net", "36", "extra"],
+                    ["lookalike-ap", "unused", str(open_pcap), "Net", "52"],
+                )
+                for args in bad_cases:
+                    with self.subTest(binary=binary, args=args):
+                        res = subprocess.run([exe, *args], stdin=subprocess.DEVNULL,
+                            capture_output=True, timeout=5)
+                        self.assertEqual(res.returncode, 2, (binary, args, res.stdout, res.stderr))
+                        self.assertNotIn(b"interface_claimed", res.stdout)
+
+                valid_cases = (
+                    ["karma", "unused", "6"],
+                    ["karma", "unused", "6", "0"],
+                    ["karma", "unused", "6", "30", "--json"],
+                    ["karma", "unused", "36", "0", "--ssid", "Home",
+                     "--bssid", "02:11:22:33:44:55", "--privacy", "--beacon",
+                     "--beacon-interval", "500", "--max-ssids", "8",
+                     "--rate-limit", "250", "--width", "20", "--rate", "4", "--json"],
+                    ["ap-local", "unused", "Net", "36", "--open",
+                     "--ap-bssid", "02:11:22:33:44:55"],
+                    ["ap-local", "unused", "--clone-pcap", str(open_pcap)],
+                    ["ap-local", "unused", "Net", "--clone-pcap", str(open_pcap)],
+                    ["ap-local", "unused", "Net", "36", "--clone-pcap", str(open_pcap)],
+                    ["ap-local", "unused", "--clone-pcap", str(open_pcap), "--open"],
+                    ["ap-local", "unused", "--clone-pcap", str(open_pcap), "--clone-channel", "11"],
+                    ["ap-local", "unused", "--clone-pcap", str(open_pcap),
+                     "--clone-ssid", "--clone-bssid", "--clone-security"],
+                    ["ap-local", "unused", "--clone-hex", open_hex],
+                    ["ap-test", "unused", "--clone-pcap", str(open_pcap)],
+                    ["lookalike-ap", "unused", str(open_pcap)],
+                    ["lookalike-ap", "unused", str(rt_pcap)],
+                    ["lookalike-ap", "unused", str(open_pcap), "MySSID", "36"],
+                    ["lookalike-ap", "unused", str(open_pcap), "--open"],
+                )
+                for args in valid_cases:
+                    with self.subTest(binary=binary, args=args):
+                        res = subprocess.run([exe, *args], stdin=subprocess.DEVNULL,
+                            capture_output=True, timeout=5)
+                        self.assertEqual(res.returncode, 1, (binary, args, res.stdout, res.stderr))
+                        self.assertNotIn(b"interface_claimed", res.stdout)
+                        self.assertIn(b"LIBUSB_ERROR_NO_DEVICE", res.stderr)
+                        if args[0] == "lookalike-ap" or "--clone-pcap" in args or "--clone-hex" in args:
+                            self.assertIn(b"lookalike: bssid=", res.stdout)
+
+                res = subprocess.run([exe, "lookalike-ap", "unused", str(open_pcap)],
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+                self.assertIn(b"lookalike: bssid=02:aa:bb:cc:dd:ee", res.stdout)
+                self.assertIn(b'ssid="OpenNet"', res.stdout)
+                self.assertIn(b"channel=6", res.stdout)
+                self.assertIn(b"security=Open", res.stdout)
+                res = subprocess.run([exe, "lookalike-ap", "unused", str(open_pcap),
+                    "Override", "36"], stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+                self.assertIn(b'ssid="Override"', res.stdout)
+                self.assertIn(b"channel=36", res.stdout)
+
+                # WPA2 clone requires the passphrase through the existing fd flow.
+                rfd, wfd = os.pipe()
+                try:
+                    os.write(wfd, b"testpassword\n")
+                    os.close(wfd)
+                    wfd = -1
+                    res = subprocess.run([exe, "lookalike-ap", "unused", str(wpa2_pcap),
+                        "--passphrase-fd", str(rfd)], stdin=subprocess.DEVNULL, pass_fds=(rfd,),
+                        capture_output=True, timeout=5)
+                    self.assertEqual(res.returncode, 1, (binary, res.stdout, res.stderr))
+                    self.assertIn(b"security=WPA2-PSK", res.stdout)
+                    self.assertIn(b"LIBUSB_ERROR_NO_DEVICE", res.stderr)
+                    self.assertNotIn(b"testpassword", res.stdout + res.stderr)
+                finally:
+                    if wfd >= 0:
+                        os.close(wfd)
+                    os.close(rfd)
+
+
 if __name__ == "__main__":
     unittest.main()
