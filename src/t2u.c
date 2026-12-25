@@ -12213,8 +12213,8 @@ static void printUsage(FILE *stream, const char *program) {
   fputs("ht40-test FILE SSID 36..48|149..161 [MCS] requests fixed-MCS long-GI HT40 (default MCS0); experimental\n", stream);
   fputs("ht40-auto-test FILE SSID 36..48|149..161 [MCS] uses ACK-guided HT40 rate selection (default initial MCS0)\n", stream);
   fputs("fw40-rate-test FILE SSID 36..48|149..161 requests firmware-controlled HT40 MCS0..7 with RSSI feedback\n", stream);
-  fputs("Global flags: --json (NDJSON telemetry), --mac random|XX:XX:XX:XX:XX:XX (custom MAC), --passphrase-fd N (pipe/socketpair secret input), --hw-crypto (HW AES CAM), --anqp (query ANQP during scan), --tdls-peer MAC (802.11z TDLS direct peer)\n", stream);
-  fputs("anqp-scan FILE CHANNEL BSSID: query 802.11u/Passpoint ANQP GAS elements from an advertising AP\n", stream);
+  fputs("Global flags: --json (NDJSON telemetry), --mac random|XX:XX:XX:XX:XX:XX (custom MAC), --passphrase-fd N (pipe/socketpair secret input), --hw-crypto (HW AES CAM), --anqp (query ANQP during scan), --passpoint-realm REALM (match ANQP realm/domain), --tdls-peer MAC (802.11z TDLS direct peer)\n", stream);
+  fputs("anqp-scan FILE CHANNEL BSSID [--passpoint-realm REALM]: query 802.11u/Passpoint ANQP GAS elements from an advertising AP\n", stream);
   fputs("dpp-bootstrap [CHANNEL]: generate an ephemeral P-256 Wi-Fi Easy Connect (DPP) QR bootstrap URI\n", stream);
   fputs("Onboarding flags: --wps-pbc (WPS push-button), --wps-pin-fd N (read authorized 8-digit WPS PIN from fd >= 3), --dpp-uri URI (Wi-Fi Easy Connect DPP QR URI)\n", stream);
   fputs("PHY tuning flags: --tx-power-cap DBM (0..30, cap-down only), --rts-threshold N (0..2347), --cts-to-self, --retry-limit SHORT:LONG (1..63 each), --short-preamble, --tx-ldpc (gated on AP RX-LDPC), --obss-intolerant\n", stream);
@@ -12378,6 +12378,10 @@ int main(int argc, char **argv) {
         roamRssiEnabled = true; roamRssiThreshold = (int)dbm; i += 2;
       } else if (!endFlags && !strcmp(argv[i], "--anqp")) {
         anqpScanOptIn = true; i++;
+      } else if (!endFlags && !strcmp(argv[i], "--passpoint-realm")) {
+        if (i + 1 >= argc || passpointRealm[0] || !anqpValidRealmArg(argv[i + 1])) return 2;
+        snprintf(passpointRealm, sizeof(passpointRealm), "%s", argv[i + 1]);
+        i += 2;
       } else if (!endFlags && !strcmp(argv[i], "--tdls-peer")) {
         if (i + 1 >= argc) return 2;
         const char *address = argv[i + 1];
@@ -12580,6 +12584,9 @@ int main(int argc, char **argv) {
     argv[1] = "fw40-bench"; autoTest = true;
   }
   if (anqpScanOptIn && strcmp(argv[1], "scan") != 0 && strcmp(argv[1], "anqp-scan") != 0)
+    return 2;
+  if (passpointRealm[0] &&
+      !((!strcmp(argv[1], "scan") && anqpScanOptIn) || !strcmp(argv[1], "anqp-scan")))
     return 2;
   if (tdlsCfg.enabled) {
     const char *cmd = argv[1];
