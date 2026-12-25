@@ -1193,6 +1193,22 @@ static void testApMaxFeatures(void) {
 
 static uint8_t ftApTestIgtk[16];
 static bool ftApTestIgtkSet;
+static uint8_t ftApTestTxBuf[2048];
+static size_t ftApTestTxLen;
+static enum wpa_states ftApTestState = WPA_ASSOCIATED;
+
+static int ftApTestEtherSend(void *ctx, const uint8_t *dest, uint16_t proto,
+                             const uint8_t *buf, size_t len) {
+  (void)ctx; (void)dest;
+  if (proto != ETH_P_EAPOL || !buf || len > sizeof(ftApTestTxBuf)) return -1;
+  memcpy(ftApTestTxBuf, buf, len);
+  ftApTestTxLen = len;
+  return 0;
+}
+
+static void ftApTestSetState(void *ctx, enum wpa_states s) { (void)ctx; ftApTestState = s; }
+static enum wpa_states ftApTestGetState(void *ctx) { (void)ctx; return ftApTestState; }
+
 static int ftApTestSetKey(void *ctx, int linkId, enum wpa_alg alg, const uint8_t *addr,
                           int idx, int setTx, const uint8_t *seq, size_t seqLen,
                           const uint8_t *key, size_t keyLen, enum key_flag flag) {
@@ -1496,6 +1512,23 @@ static void testApAdvancedFeatures(void) {
     size_t elen = apEncrypt(&ts, ts.oweTransBssid, peer2, msg, sizeof(msg), etx);
     assert(elen && (etx[41] & 0x40) && !memcmp(etx + 50, ts.oweTransBssid, 6));
     assert(ccmpDecrypt(&trClient, etx + 40, elen - 40 + 4, drx) == sizeof(msg) && !memcmp(drx, msg, sizeof(msg)));
+    // BSS isolation & plaintext downgrade regression checks (#78 #2, #8).
+    assert(apBssIsOpen(&ts, 0) && !apBssIsOpen(&ts, 1));
+    assert(apBssAuthCount(&ts, 0) == 1 && apBssAuthCount(&ts, 1) == 1);
+    assert(!apCanBridgeSta(openSta, oweSta) && !apCanBridgeSta(oweSta, openSta));
+    assert(apCanBridgeSta(openSta, openSta) == false);
+    {
+      struct wpa_state_machine *savedSm = oweSta->sm;
+      uint8_t savedPtk[16]; memcpy(savedPtk, oweSta->ptk, 16);
+      assert(associateApStaEx(&ts, peer2, 0, NULL, 0, NULL, 0, NULL, NULL) ==
+             WLAN_STATUS_ASSOC_REJECTED_TEMPORARILY);
+      assert(oweSta->sm == savedSm && oweSta->bssIndex == 1 && oweSta->pmfActive &&
+             oweSta->authorized && !memcmp(oweSta->ptk, savedPtk, 16));
+      assert(associateApStaEx(&ts, peer, 1, oe.rsn_ie - 2, oe.rsn_ie_len + 2,
+                              oe.rsnxe ? oe.rsnxe - 2 : NULL,
+                              oe.rsnxe ? oe.rsnxe_len + 2 : 0, &oe, NULL) == 12);
+      assert(openSta->bssIndex == 0 && openSta->open && openSta->authorized);
+    }
     forced_memzero(trPmk, sizeof(trPmk));
     stopWpa(&trClient);
     stopApSession(&ts);
@@ -1860,7 +1893,7 @@ static void testApAdvancedFeatures(void) {
     assert(fsta && fsta->ftInitial && fsta->ftAkm == WPA_KEY_MGMT_FT_PSK);
     uint8_t initAr[512];
     size_t initArLen = apManagementReplyEx(initAr, &fs.ap, NULL, peer, true, 0, fsta->aid, NULL);
-    initArLen = apAppendInitialFtIes(initAr, initArLen, &fs);
+    initArLen = apAppendInitialFtIes(initAr, initArLen, &fs, fsta);
     assert(initArLen > 70);
     struct FtCache staFt = {0};
     assert(ftCacheDeriveInitial(&staFt, pmk, 32, fs.ap.ssid, fs.ap.ssidLength,
@@ -1868,14 +1901,16 @@ static void testApAdvancedFeatures(void) {
                                 initAr + 70, initArLen - 70) == 0 && staFt.valid);
     assert(!memcmp(staFt.pmkR0, fs.ftTable[0].pmkR0, 32) &&
            !memcmp(staFt.pmkR1, fs.ftTable[0].pmkR1, 32));
-    // Drive full Over-the-Air FT Auth (alg=2) -> Reassoc (0x20->0x30) with real wpa_sm!
+    // Prove real STA wpa_sm <-> AP wpa_auth initial FT-PSK M1-M4 handshake matches keys!
     struct FtTestCtx tctx = {0}; memcpy(tctx.bssid, bssid, 6);
+    ftApTestState = WPA_ASSOCIATED;
+    ftApTestTxLen = 0;
     struct wpa_sm_ctx *smCtx = calloc(1, sizeof(*smCtx)); assert(smCtx);
     *smCtx = (struct wpa_sm_ctx){
-      .ctx = &tctx, .set_state = ftTestSetState, .get_state = ftTestGetState,
+      .ctx = &tctx, .set_state = ftApTestSetState, .get_state = ftApTestGetState,
       .deauthenticate = ftTestDeauth, .reconnect = ftTestReconnect,
       .set_key = ftApTestSetKey, .get_network_ctx = ftTestNetCtx,
-      .get_bssid = ftTestGetBssid, .ether_send = ftTestEtherSend,
+      .get_bssid = ftTestGetBssid, .ether_send = ftApTestEtherSend,
       .get_beacon_ie = ftTestGetBeaconIe, .cancel_auth_timeout = ftTestCancelTimeout,
       .alloc_eapol = ftTestAllocEapol, .mlme_setprotection = ftTestMlmeProt,
       .update_ft_ies = ftTestUpdateIes, .mark_authenticated = ftTestMarkAuth
@@ -1895,22 +1930,66 @@ static void testApAdvancedFeatures(void) {
     wpa_sm_set_config(sm, &rcfg);
     wpa_sm_set_own_addr(sm, peer);
     wpa_sm_set_pmk(sm, pmk, 32, NULL, NULL);
-    assert(!wpa_sm_set_ap_rsn_ie(sm, initRsn, initRsnLen));
+    assert(!wpa_sm_set_ap_rsn_ie(sm, fs.ap.rsn, fs.ap.rsnLength));
     assert(!wpa_sm_set_assoc_wpa_ie(sm, initRsn, initRsnLen));
     assert(!wpa_sm_set_ft_params(sm, initAr + 70, initArLen - 70));
     wpa_sm_notify_assoc(sm, bssid);
-    uint8_t fm1[99] = {2, 3, 0, 95, EAPOL_KEY_TYPE_RSN};
-    WPA_PUT_BE16(fm1 + 5, WPA_KEY_INFO_KEY_TYPE | WPA_KEY_INFO_ACK | WPA_KEY_INFO_TYPE_AES_128_CMAC);
-    WPA_PUT_BE16(fm1 + 7, 16); WPA_PUT_BE64(fm1 + 9, 1); memset(fm1 + 17, 0x33, 32);
-    (void)wpa_sm_rx_eapol(sm, bssid, fm1, sizeof(fm1), FRAME_NOT_ENCRYPTED);
+    for (unsigned step = 0; step < 8; step++) {
+      if (fsta->queuedLength) {
+        uint8_t msg[2048];
+        size_t mlen = fsta->queuedLength;
+        memcpy(msg, fsta->queued, mlen);
+        fsta->queuedLength = 0; fsta->queuedEncrypted = false;
+        assert(wpa_sm_rx_eapol(sm, bssid, msg, mlen, FRAME_NOT_ENCRYPTED) == 1);
+      }
+      if (ftApTestTxLen) {
+        uint8_t msg[2048];
+        size_t mlen = ftApTestTxLen;
+        memcpy(msg, ftApTestTxBuf, mlen);
+        ftApTestTxLen = 0;
+        wpa_receive(fs.auth, fsta->sm, msg, mlen);
+      }
+      if (ftApTestState == WPA_COMPLETED && fsta->authorized && fsta->pairwise == 2) break;
+    }
+    assert(ftApTestState == WPA_COMPLETED && fsta->authorized && fsta->pairwise == 2);
+    assert(tctx.ptkSet && !memcmp(fsta->ptk, tctx.ptk, 16));
+    assert(tctx.gtkSet && !memcmp(fs.gtk, tctx.gtk, 16));
+    assert(ftApTestIgtkSet && !memcmp(fs.igtk[fs.igtkActive], ftApTestIgtk, 16));
+    puts("PASS: AP CONFIG_IEEE80211R_AP initial FT-PSK M1-M4 handshake (wpa_sm <-> wpa_auth, matching PTK/GTK/IGTK)");
+
+    // Drive full Over-the-Air FT Auth (alg=2) -> Reassoc (0x20->0x30) with real wpa_sm!
     uint8_t targetMdie[5]; ftAppendMdie(targetMdie, sizeof(targetMdie), fs.ftMdid, 0);
     assert(!wpa_ft_prepare_auth_request(sm, targetMdie) && tctx.ftIesLen > 0);
     uint8_t ftAuthReq[1024], ftAuthResp[512];
     size_t farLen = ftBuildAuthReqMpdu(ftAuthReq, sizeof(ftAuthReq), peer, bssid, tctx.ftIes, tctx.ftIesLen);
     assert(apManagementRequestEx(&fs.ap, &fopts, ftAuthReq, farLen, &ie, NULL) == 5);
+    // Reject bad pairwise/group/BIP ciphers in FT Auth Request (#78 #5).
+    {
+      uint8_t badCipherReq[1024], badResp[512];
+      // Group cipher TKIP (00:0f:ac:02) instead of CCMP (04).
+      memcpy(badCipherReq, ftAuthReq, farLen);
+      badCipherReq[30 + 7] = 0x02;
+      assert(apHandleFtAuth(&fs, badCipherReq, farLen, badResp) >= 70 &&
+             WPA_GET_LE16(badResp + 40 + 28) == WLAN_STATUS_INVALID_GROUP_CIPHER);
+      // Pairwise cipher TKIP instead of CCMP.
+      memcpy(badCipherReq, ftAuthReq, farLen);
+      badCipherReq[30 + 13] = 0x02;
+      assert(apHandleFtAuth(&fs, badCipherReq, farLen, badResp) >= 70 &&
+             WPA_GET_LE16(badResp + 40 + 28) == WLAN_STATUS_INVALID_PAIRWISE_CIPHER);
+      // Group mgmt cipher BIP-GMAC-128 (0b) instead of BIP-CMAC-128 (06).
+      memcpy(badCipherReq, ftAuthReq, farLen);
+      uint8_t rsnEnd = (uint8_t)(badCipherReq[31] + 2);
+      badCipherReq[30 + rsnEnd - 1] = 0x0b;
+      assert(apHandleFtAuth(&fs, badCipherReq, farLen, badResp) >= 70 &&
+             WPA_GET_LE16(badResp + 40 + 28) == WLAN_STATUS_CIPHER_OUT_OF_POLICY);
+    }
     size_t respLen = apHandleFtAuth(&fs, ftAuthReq, farLen, ftAuthResp);
     assert(respLen > 70 && WPA_GET_LE16(ftAuthResp + 40 + 24) == WLAN_AUTH_FT &&
            WPA_GET_LE16(ftAuthResp + 40 + 26) == 2 && WPA_GET_LE16(ftAuthResp + 40 + 28) == 0);
+    // Save KEK before apHandleFtReassoc() wipes transient FT state!
+    uint8_t savedKek[32]; size_t savedKekLen = fs.ftTable[0].ptk.kek_len;
+    assert(savedKekLen > 0 && savedKekLen <= sizeof(savedKek));
+    memcpy(savedKek, fs.ftTable[0].ptk.kek, savedKekLen);
     assert(!wpa_ft_process_response(sm, ftAuthResp + 70, respLen - 70, 0, bssid, NULL, 0));
     assert(wpa_ft_is_completed(sm) == 1 && tctx.ptkSet);
     // Build ReassocReq (0x20) with MIC-authenticated FT IEs.
@@ -1924,6 +2003,17 @@ static void testApAdvancedFeatures(void) {
     badReReq[frqLen - 1] ^= 0x80;
     size_t badRrLen = apHandleFtReassoc(&fs, badReReq, frqLen, &ie, ftReResp);
     assert(badRrLen >= 70 && WPA_GET_LE16(ftReResp + 40 + 26) == WLAN_STATUS_INVALID_FTE);
+    // Missing GTK / missing IGTK under PMF must fail FT Reassoc instead of omitting subelements!
+    {
+      unsigned savedInst = fs.installed; fs.installed = 0;
+      size_t noGtkLen = apHandleFtReassoc(&fs, ftReReq, frqLen, &ie, ftReResp);
+      assert(noGtkLen >= 70 && WPA_GET_LE16(ftReResp + 40 + 26) == WLAN_STATUS_UNSPECIFIED_FAILURE);
+      fs.installed = savedInst;
+      bool savedIgtkAct = fs.igtkActiveSet; fs.igtkActiveSet = false;
+      size_t noIgtkLen = apHandleFtReassoc(&fs, ftReReq, frqLen, &ie, ftReResp);
+      assert(noIgtkLen >= 70 && WPA_GET_LE16(ftReResp + 40 + 26) == WLAN_STATUS_UNSPECIFIED_FAILURE);
+      fs.igtkActiveSet = savedIgtkAct;
+    }
     // Valid FT Reassoc installs PTK, wraps GTK & IGTK, and passes wpa_ft_validate_reassoc_resp!
     tctx.gtkSet = false;
     ftApTestIgtkSet = false;
@@ -1932,6 +2022,11 @@ static void testApAdvancedFeatures(void) {
     assert(frrLen > 73 && ftReResp[40] == 0x30 && WPA_GET_LE16(ftReResp + 40 + 26) == 0);
     assert(ftReResp[70] == WLAN_EID_SUPP_RATES && ftReResp[71] == 1 && ftReResp[72] == 0x8c);
     assert(fsta->authorized && fsta->pairwise == 2 && fsta->pmfActive && !memcmp(fsta->ptk, tctx.ptk, 16));
+    // Verify transient FT secrets (ptk, anonce, snonce, ptkValid, authPending) are wiped!
+    assert(!fs.ftTable[0].authPending && !fs.ftTable[0].ptkValid);
+    assert(wpsDppBufAllZero((const uint8_t *)&fs.ftTable[0].ptk, sizeof(fs.ftTable[0].ptk)));
+    assert(wpsDppBufAllZero(fs.ftTable[0].anonce, sizeof(fs.ftTable[0].anonce)));
+    assert(wpsDppBufAllZero(fs.ftTable[0].snonce, sizeof(fs.ftTable[0].snonce)));
     assert(!wpa_ft_validate_reassoc_resp(sm, ftReResp + 73, frrLen - 73, bssid));
     assert(tctx.gtkSet && !memcmp(tctx.gtk, fs.gtk, 16));
     assert(ftApTestIgtkSet && !memcmp(ftApTestIgtk, fs.igtk[fs.igtkActive], 16));
@@ -1947,7 +2042,7 @@ static void testApAdvancedFeatures(void) {
           if (se[0] == FTIE_SUBELEM_IGTK) {
             assert(se[1] == 33 && WPA_GET_LE16(se + 2) == 4u + fs.igtkActive && se[10] == 16);
             uint8_t decIgtk[16];
-            assert(aes_unwrap(fs.ftTable[0].ptk.kek, fs.ftTable[0].ptk.kek_len, 2, se + 11, decIgtk) == 0);
+            assert(aes_unwrap(savedKek, savedKekLen, 2, se + 11, decIgtk) == 0);
             assert(!memcmp(decIgtk, fs.igtk[fs.igtkActive], 16));
             forced_memzero(decIgtk, sizeof(decIgtk));
             sawIgtk = true;
@@ -1956,17 +2051,22 @@ static void testApAdvancedFeatures(void) {
       }
       assert(sawIgtk);
     }
-    // Replay of same FT Reassoc must fail (authPending cleared!).
+    forced_memzero(savedKek, sizeof(savedKek));
+    // Replay of same FT Reassoc must fail (authPending & ptkValid cleared!).
     size_t replayLen = apHandleFtReassoc(&fs, ftReReq, frqLen, &ie, ftReResp);
     assert(replayLen >= 70 && WPA_GET_LE16(ftReResp + 40 + 26) == WLAN_STATUS_INVALID_FTE);
+    // apResetSta() clears matching ftTable entry!
+    assert(fs.ftTable[0].valid);
+    apResetSta(&fs, fsta);
+    assert(!fs.ftTable[0].valid && wpsDppBufAllZero(fs.ftTable[0].pmkR0, sizeof(fs.ftTable[0].pmkR0)));
     wpa_sm_deinit(sm);
     ftCacheClear(&staFt);
     stopApSession(&fs);
     uint8_t zFt[sizeof(fs.ftTable)] = {0};
     assert(!memcmp(fs.ftTable, zFt, sizeof(fs.ftTable)));
-    // WPA3-SAE + --ft advertises FT-SAE.
+    // WPA3-SAE + --ft advertises FT-SAE, emits RSNXE consistently, and requires MFPC even under PMF_OPTIONAL (#79 #6/#7).
     apCfg = (struct ApConfig){.width = 20, .wpa3Mode = true, .ftMode = true};
-    secCfg = (struct SecurityConfig){.wpa3Mode = true, .hasPassphrase = true};
+    secCfg = (struct SecurityConfig){.wpa3Mode = true, .pmfMode = PMF_OPTIONAL, .hasPassphrase = true};
     snprintf(secCfg.passphrase, sizeof(secCfg.passphrase), "%s", "ft-sae-passphrase");
     assert(!startApSession(&fs, &ftAp, pmk));
     {
@@ -1975,9 +2075,59 @@ static void testApAdvancedFeatures(void) {
              (size_t)fs.ap.rsn[1] + 2 <= fs.ap.rsnLength);
       assert(!wpa_parse_wpa_ie_rsn(fs.ap.rsn, (size_t)fs.ap.rsn[1] + 2, &rd));
       assert((rd.key_mgmt & WPA_KEY_MGMT_SAE) && (rd.key_mgmt & WPA_KEY_MGMT_FT_SAE));
+      // FT-SAE with MFPC=0 rejected even when secCfg.pmfMode == PMF_OPTIONAL.
+      uint8_t noMfpRsn[64], noMfpIes[192], noMfpResp[512];
+      size_t nmLen = ftBuildRsnIe(WPA_KEY_MGMT_FT_SAE, 0, fs.ftMdid, false, noMfpRsn, NULL, NULL);
+      size_t nmi = nmLen;
+      memcpy(noMfpIes, noMfpRsn, nmLen);
+      nmi += ftAppendMdie(noMfpIes + nmi, sizeof(noMfpIes) - nmi, fs.ftMdid, 0);
+      uint8_t zNonce[32] = {0};
+      nmi += apBuildFtIe(noMfpIes + nmi, sizeof(noMfpIes) - nmi, 0, false, NULL, zNonce, zNonce,
+                         bssid, fs.ftR0khId, fs.ftR0khIdLen, NULL, 0, NULL, 0);
+      uint8_t badSaeAuth[512];
+      size_t bsaLen = ftBuildAuthReqMpdu(badSaeAuth, sizeof(badSaeAuth), peer, bssid, noMfpIes, nmi);
+      assert(apHandleFtAuth(&fs, badSaeAuth, bsaLen, noMfpResp) >= 70 &&
+             WPA_GET_LE16(noMfpResp + 40 + 28) == WLAN_STATUS_ROBUST_MGMT_FRAME_POLICY_VIOLATION);
     }
     stopApSession(&fs);
-    puts("PASS: AP 802.11r FT (MDIE, FT-PSK/FT-SAE, PMK-R0/R1 store, FT Auth/Reassoc MIC, GTK+IGTK wrap/unwrap, replay/tamper rejection, wipe)");
+    // WPA2/WPA3 transition + --ft: FT Auth Resp emits RSNXE matching Beacon/ProbeResp (#79 #6).
+    apCfg = (struct ApConfig){.width = 20, .transitionMode = true, .ftMode = true};
+    secCfg = (struct SecurityConfig){.hasPassphrase = true};
+    snprintf(secCfg.passphrase, sizeof(secCfg.passphrase), "%s", "ft-trans-passphrase");
+    assert(!startApSession(&fs, &ftAp, pmk));
+    {
+      static const uint8_t tz3[3] = {0};
+      uint8_t tRsn[64], tIes[128];
+      size_t tRsnLen = ftBuildRsnIe(WPA_KEY_MGMT_FT_PSK, 1, NULL, false, tRsn, NULL, NULL);
+      memcpy(tIes, tRsn, tRsnLen);
+      size_t tIesLen = tRsnLen + ftAppendMdie(tIes + tRsnLen, sizeof(tIes) - tRsnLen, fs.ftMdid, 0);
+      struct ieee802_11_elems tie;
+      assert(ieee802_11_parse_elems(tIes, tIesLen, &tie, 0) != ParseFailed);
+      struct ApSta *tsta = NULL;
+      assert(!associateApStaEx(&fs, peer, 0, tRsn, tRsnLen, NULL, 0, &tie, &tsta));
+      uint8_t trAuthIes[192], zNonce[32] = {0}, trAuth[512], trAuthResp[512];
+      uint8_t tRsnPmk[64];
+      size_t trLen = ftBuildRsnIe(WPA_KEY_MGMT_FT_PSK, 1, fs.ftTable[0].pmkR0Name, false, tRsnPmk, NULL, NULL);
+      memcpy(trAuthIes, tRsnPmk, trLen);
+      trLen += ftAppendMdie(trAuthIes + trLen, sizeof(trAuthIes) - trLen, fs.ftMdid, 0);
+      trLen += apBuildFtIe(trAuthIes + trLen, sizeof(trAuthIes) - trLen, 0, false, NULL, zNonce, zNonce,
+                           NULL, fs.ftR0khId, fs.ftR0khIdLen, NULL, 0, NULL, 0);
+      size_t taLen = ftBuildAuthReqMpdu(trAuth, sizeof(trAuth), peer, bssid, trAuthIes, trLen);
+      size_t tarLen = apHandleFtAuth(&fs, trAuth, taLen, trAuthResp);
+      assert(tarLen > 70 && WPA_GET_LE16(trAuthResp + 40 + 28) == 0);
+      struct ieee802_11_elems tarElems;
+      assert(ieee802_11_parse_elems(trAuthResp + 70, tarLen - 70, &tarElems, 0) != ParseFailed);
+      assert(tarElems.rsnxe && tarElems.rsnxe_len == 1 && tarElems.rsnxe[0] == 0x20);
+      // Re-verify Beacon also emits matching RSNXE {244, 1, 0x20}.
+      struct ApBeaconOpts topts; apBeaconOptsFromSession(&fs, false, &topts);
+      uint8_t tbcn[512];
+      size_t tbl = apBeaconTimExOpts(tbcn, &fs.ap, 0, tz3, NULL, NULL, &topts);
+      struct ieee802_11_elems tbElems;
+      assert(tbl > 36 && ieee802_11_parse_elems(tbcn + 36, tbl - 36, &tbElems, 0) != ParseFailed);
+      assert(tbElems.rsnxe && tbElems.rsnxe_len == 1 && tbElems.rsnxe[0] == 0x20);
+    }
+    stopApSession(&fs);
+    puts("PASS: AP 802.11r FT (MDIE, FT-PSK/FT-SAE, cipher/MFPC checks, RSNXE parity, GTK+IGTK wrap/fail-closed, wipe)");
 
     // 6b. AP WPS Registrar (PBC + authorized 8-digit PIN) end-to-end M1-M8 + secret wipe!
     for (unsigned usePin = 0; usePin < 2; usePin++) {
@@ -1994,13 +2144,15 @@ static void testApAdvancedFeatures(void) {
       memcpy(wpsAp.bssid, bssid, 6);
       struct ApSession ws = {0};
       assert(!startApSession(&ws, &wpsAp, pmk));
+      // Global wpsDppCfg must be wiped immediately after copying PIN (#78 #1).
+      assert(!wpsDppCfg.wpsPinSet && wpsDppBufAllZero((const uint8_t *)wpsDppCfg.wpsPin, sizeof(wpsDppCfg.wpsPin)));
       struct ApBeaconOpts wopts; apBeaconOptsFromSession(&ws, false, &wopts);
       uint8_t wbcn[512]; static const uint8_t z3[3] = {0};
       size_t wbl = apBeaconTimExOpts(wbcn, &ws.ap, 0, z3, NULL, NULL, &wopts);
       struct WpsBeaconInfo winfo;
       assert(wbl > 36 && wpsParseBeaconIe(wbcn + 36, wbl - 36, &winfo) == 0 && winfo.present &&
              winfo.selectedRegistrar && (usePin ? winfo.pinActive : winfo.pbcActive));
-      // Build unencrypted WSC AssocReq (WPS IE, NO RSN IE) -> accepted! Plain non-WSC -> rejected!
+      // Build unencrypted WSC AssocReq (WPS IE, NO RSN IE) -> accepted on BSS 0, rejected on BSS 1!
       uint8_t wscAssoc[128] = {0x00, 0x00};
       memcpy(wscAssoc + 4, bssid, 6); memcpy(wscAssoc + 10, peer, 6); memcpy(wscAssoc + 16, bssid, 6);
       WPA_PUT_LE16(wscAssoc + 24, 0x0001); WPA_PUT_LE16(wscAssoc + 26, 10);
@@ -2013,6 +2165,8 @@ static void testApAdvancedFeatures(void) {
       memcpy(wscAssoc + ap_, wpsReqIe, sizeof(wpsReqIe)); ap_ += sizeof(wpsReqIe);
       assert(apManagementRequestEx(&ws.ap, &wopts, wscAssoc, ap_, &we, NULL) == 2);
       struct ApSta *wsta = NULL;
+      // BSS 1 must never accept WPS association (#79 #5).
+      assert(associateApStaEx(&ws, peer, 1, NULL, 0, NULL, 0, &we, &wsta) == LIBUSB_ERROR_INVALID_PARAM);
       assert(!associateApStaEx(&ws, peer, 0, NULL, 0, NULL, 0, &we, &wsta));
       assert(wsta && wsta->wpsActive && !wsta->authorized && !wsta->pairwise);
       // Drive full EAPOL-Start -> Identity -> WSC_Start -> M1..M8 -> WSC_Done!
@@ -2025,15 +2179,22 @@ static void testApAdvancedFeatures(void) {
       memcpy(wRx + 24, snapEapol, 8); memcpy(wRx + 32, eapolStart, 4);
       size_t rLen = apWpsHandleEapol(&ws, wsta, wRx, 36 + 4, wTx);
       assert(rLen > 72 && ws.wpsPeerActive);
-      // Feed EAP-Request/Identity -> respond WFA-SimpleConfig-Enrollee-1-0.
+      // Feed EAP-Request/Identity (eapId=1); mismatched eapId must be dropped!
       struct EapWscFrame wf;
-      assert(!wpsUnwrapEapolWsc(wTx + 72, rLen - 72, &wf) && wf.isIdentity);
+      assert(!wpsUnwrapEapolWsc(wTx + 72, rLen - 72, &wf) && wf.isIdentity && wf.eapId == 1);
       uint8_t idResp[64]; size_t idLen = 0;
+      assert(!wpsWrapEapolWscIdentity(WSC_EAP_CODE_RESPONSE, (uint8_t)(wf.eapId + 1),
+                                      WSC_ID_ENROLLEE, WSC_ID_ENROLLEE_LEN,
+                                      idResp, sizeof(idResp), &idLen));
+      memcpy(wRx + 32, idResp, idLen);
+      assert(apWpsHandleEapol(&ws, wsta, wRx, 32 + idLen + 4, wTx) == 0);
       assert(!wpsWrapEapolWscIdentity(WSC_EAP_CODE_RESPONSE, wf.eapId, WSC_ID_ENROLLEE, WSC_ID_ENROLLEE_LEN,
                                       idResp, sizeof(idResp), &idLen));
       memcpy(wRx + 32, idResp, idLen);
       rLen = apWpsHandleEapol(&ws, wsta, wRx, 32 + idLen + 4, wTx);
       assert(rLen > 72);
+      // WSC_Start must advance EAP ID (2, no duplicate 1)!
+      assert(!wpsUnwrapEapolWsc(wTx + 72, rLen - 72, &wf) && wf.opCode == WSC_Start && wf.eapId == 2);
       for (unsigned step = 0; step < 20 && !enr.hasCred; step++) {
         assert(!wpsProcessFrame(&enr, wTx + 72, rLen - 72));
         if (enr.done && !ws.wpsPeerActive) break;
@@ -2049,15 +2210,90 @@ static void testApAdvancedFeatures(void) {
         uint8_t doneE[2048]; size_t doneLen = 0;
         if (wpsNextFrame(&enr, doneE, sizeof(doneE), &doneLen) == 1) {
           memcpy(wRx + 32, doneE, doneLen);
-          (void)apWpsHandleEapol(&ws, wsta, wRx, 32 + doneLen + 4, wTx);
+          size_t failLen = apWpsHandleEapol(&ws, wsta, wRx, 32 + doneLen + 4, wTx);
+          // WSC_Done must emit EAP-Failure (code 4) and clear selectedRegistrar (#79 #4)!
+          assert(failLen == 80 && wTx[72] == 2 && wTx[73] == 0 && wTx[76] == 4);
         }
       }
-      assert(!ws.wpsPeerActive && ws.wpsCompleted && wpsDppBufAllZero(ws.wpsPin, sizeof(ws.wpsPin)));
+      assert(!ws.wpsPeerActive && ws.wpsCompleted && ws.wpsLocked && ws.wpsBeaconDirty &&
+             wpsDppBufAllZero((const uint8_t *)ws.wpsPin, sizeof(ws.wpsPin)));
+      apBeaconOptsFromSession(&ws, false, &wopts);
+      wbl = apBeaconTimExOpts(wbcn, &ws.ap, 0, z3, NULL, NULL, &wopts);
+      assert(wbl > 36 && wpsParseBeaconIe(wbcn + 36, wbl - 36, &winfo) == 0 &&
+             winfo.present && !winfo.selectedRegistrar);
       wpsPeerDeinit(&enr);
       stopApSession(&ws);
       wpsDppWipeConfig(&wpsDppCfg);
     }
-    puts("PASS: AP WPS Registrar (PBC & 8-digit PIN), beacon IE, WSC AssocReq gate, full M1-M8, and secret wiping");
+    // Bad-PIN failure wipes s->wpsPin, locks registrar, clears selectedRegistrar, and blocks retries (#78 #1)!
+    {
+      secCfg = (struct SecurityConfig){.hasPassphrase = true};
+      snprintf(secCfg.passphrase, sizeof(secCfg.passphrase), "%s", "WpsTestPass123");
+      apCfg = (struct ApConfig){.width = 20, .wpsRegistrar = true};
+      wpsDppWipeConfig(&wpsDppCfg);
+      wpsDppCfg.wpsPinSet = true;
+      memcpy(wpsDppCfg.wpsPin, "12345670", 9);
+      struct Beacon wpsAp = {.channel = 36, .rates = {0x8c}, .rateCount = 1,
+                             .capability = 0x11, .privacy = true, .ssid = "WpsApNet", .ssidLength = 8};
+      memcpy(wpsAp.bssid, bssid, 6);
+      struct ApSession *ws = calloc(1, sizeof(*ws)); assert(ws);
+      assert(!startApSession(ws, &wpsAp, pmk));
+      assert(!wpsDppCfg.wpsPinSet && wpsDppBufAllZero((const uint8_t *)wpsDppCfg.wpsPin, sizeof(wpsDppCfg.wpsPin)));
+      struct ApBeaconOpts wopts; apBeaconOptsFromSession(ws, false, &wopts);
+      uint8_t wscAssoc[128] = {0x00, 0x00};
+      memcpy(wscAssoc + 4, bssid, 6); memcpy(wscAssoc + 10, peer, 6); memcpy(wscAssoc + 16, bssid, 6);
+      WPA_PUT_LE16(wscAssoc + 24, 0x0001); WPA_PUT_LE16(wscAssoc + 26, 10);
+      size_t ap_ = 28;
+      wscAssoc[ap_++] = 0; wscAssoc[ap_++] = 8; memcpy(wscAssoc + ap_, "WpsApNet", 8); ap_ += 8;
+      wscAssoc[ap_++] = 1; wscAssoc[ap_++] = 1; wscAssoc[ap_++] = 0x8c;
+      static const uint8_t wpsReqIe[] = {221, 14, 0x00, 0x50, 0xf2, 0x04, 0x10, 0x4a, 0x00, 0x01, 0x10, 0x10, 0x3a, 0x00, 0x01, 0x01};
+      memcpy(wscAssoc + ap_, wpsReqIe, sizeof(wpsReqIe)); ap_ += sizeof(wpsReqIe);
+      struct ieee802_11_elems we;
+      assert(apManagementRequestEx(&ws->ap, &wopts, wscAssoc, ap_, &we, NULL) == 2);
+      struct ApSta *wsta = NULL;
+      assert(!associateApStaEx(ws, peer, 0, NULL, 0, NULL, 0, &we, &wsta));
+      struct WpsPeer badEnr = {0};
+      assert(!wpsEnrolleeInit(&badEnr, peer, false, "87654325")); // Wrong valid-checksum PIN.
+      uint8_t eapolStart[4] = {2, 1, 0, 0}, wRx[2100], wTx[4096];
+      static const uint8_t snapEapol[8] = {0xaa,0xaa,3,0,0,0,0x88,0x8e};
+      wRx[0] = 0x08; wRx[1] = 0x01;
+      memcpy(wRx + 4, bssid, 6); memcpy(wRx + 10, peer, 6); memcpy(wRx + 16, bssid, 6);
+      memcpy(wRx + 24, snapEapol, 8); memcpy(wRx + 32, eapolStart, 4);
+      size_t rLen = apWpsHandleEapol(ws, wsta, wRx, 36 + 4, wTx);
+      struct EapWscFrame wf;
+      assert(rLen > 72 && !wpsUnwrapEapolWsc(wTx + 72, rLen - 72, &wf) && wf.isIdentity);
+      uint8_t idResp[64]; size_t idLen = 0;
+      assert(!wpsWrapEapolWscIdentity(WSC_EAP_CODE_RESPONSE, wf.eapId, WSC_ID_ENROLLEE, WSC_ID_ENROLLEE_LEN,
+                                      idResp, sizeof(idResp), &idLen));
+      memcpy(wRx + 32, idResp, idLen);
+      rLen = apWpsHandleEapol(ws, wsta, wRx, 32 + idLen + 4, wTx);
+      for (unsigned step = 0; step < 20 && !ws->wpsLocked; step++) {
+        assert(!wpsProcessFrame(&badEnr, wTx + 72, rLen - 72));
+        uint8_t outE[2048]; size_t outELen = 0;
+        if (wpsNextFrame(&badEnr, outE, sizeof(outE), &outELen) != 1) break;
+        memcpy(wRx + 32, outE, outELen);
+        rLen = apWpsHandleEapol(ws, wsta, wRx, 32 + outELen + 4, wTx);
+        if (!rLen) break;
+      }
+      assert(ws->wpsLocked && !ws->wpsPeerActive && !ws->wpsCompleted &&
+             ws->wpsBeaconDirty && wpsDppBufAllZero((const uint8_t *)ws->wpsPin, sizeof(ws->wpsPin)));
+      // Retry with EAPOL-Start or a fresh WSC AssocReq must be blocked!
+      memcpy(wRx + 32, eapolStart, 4);
+      wsta->wpsActive = true;
+      assert(apWpsHandleEapol(ws, wsta, wRx, 36 + 4, wTx) == 0);
+      assert(associateApStaEx(ws, peer2, 0, NULL, 0, NULL, 0, &we, NULL) == LIBUSB_ERROR_INVALID_PARAM);
+      apBeaconOptsFromSession(ws, false, &wopts);
+      uint8_t wbcn[512]; static const uint8_t z3[3] = {0};
+      size_t wbl = apBeaconTimExOpts(wbcn, &ws->ap, 0, z3, NULL, NULL, &wopts);
+      struct WpsBeaconInfo winfo;
+      assert(wbl > 36 && wpsParseBeaconIe(wbcn + 36, wbl - 36, &winfo) == 0 &&
+             winfo.present && !winfo.selectedRegistrar);
+      wpsPeerDeinit(&badEnr);
+      stopApSession(ws);
+      free(ws);
+      wpsDppWipeConfig(&wpsDppCfg);
+    }
+    puts("PASS: AP WPS Registrar (PBC & 8-digit PIN), BSS 0 gate, EAP ID check, EAP-Failure, bad-PIN lock & wipe");
 
     // 6c. AP 802.11u ANQP Responder (--anqp-domain): IE 107/108 + GAS Initial Req/Resp!
     assert(apValidAnqpDomain("lab.example.org"));
@@ -2085,6 +2321,13 @@ static void testApAdvancedFeatures(void) {
     WPA_PUT_LE16(gasReq + 31, (uint16_t)(WPA_GET_LE16(gasReq + 31) + 2));
     WPA_PUT_LE16(gasReq + 35, (uint16_t)(WPA_GET_LE16(gasReq + 35) + 2));
     assert(!apAnqpHandleGasReq(&as, gasReq, 30, gasTx)); // Truncated rejected!
+    // Fragmented GAS requests rejected (#78 #11).
+    gasReq[1] |= 0x04;
+    assert(!apAnqpHandleGasReq(&as, gasReq, grqLen, gasTx));
+    gasReq[1] &= (uint8_t)~0x04;
+    gasReq[22] |= 0x01;
+    assert(!apAnqpHandleGasReq(&as, gasReq, grqLen, gasTx));
+    gasReq[22] &= (uint8_t)~0x01;
     size_t gtxLen = apAnqpHandleGasReq(&as, gasReq, grqLen, gasTx);
     assert(gtxLen > 40 + 37 && ((WPA_GET_LE32(gasTx + 4) >> 8) & 31) == 18); // QSEL=18
     size_t gmpdu = gtxLen - 40;
@@ -2102,7 +2345,21 @@ static void testApAdvancedFeatures(void) {
            WPA_GET_LE16(gresp.query + 4) == 257 && WPA_GET_LE16(gresp.query + 6) == 258 &&
            WPA_GET_LE16(gresp.query + 8) == 263 && WPA_GET_LE16(gresp.query + 10) == 268);
     stopApSession(&as);
-    puts("PASS: AP 802.11u ANQP responder (IE 107/108, GAS Initial Req/Resp 257/258/263/268, QSEL=18)");
+    // Hidden OWE companion BSS answers GAS Initial Request addressed to oweTransBssid (#79 #10)!
+    snprintf(apCfg.oweTransitionSsid, sizeof(apCfg.oweTransitionSsid), "%s", "HiddenOweAnqp");
+    assert(!startApSession(&as, &anqpAp, NULL) && apHasOweTransBss(&as));
+    uint8_t oweGasReq[128];
+    size_t ogrqLen = anqpBuildGasInitialReq(peer, as.oweTransBssid, 0x55, oweGasReq, sizeof(oweGasReq));
+    size_t ogtxLen = apAnqpHandleGasReq(&as, oweGasReq, ogrqLen, gasTx);
+    assert(ogtxLen > 40 + 37 && !memcmp(gasTx + 40 + 10, as.oweTransBssid, 6) &&
+           !memcmp(gasTx + 40 + 16, as.oweTransBssid, 6));
+    gmpdu = ogtxLen - 40;
+    memcpy(gasWire, gasTx + 40, gmpdu);
+    WPA_PUT_LE32(gasWire + gmpdu, (uint32_t)crc32(0, gasWire, (uInt)gmpdu));
+    assert(!anqpParseGasResponse(gasWire, gmpdu + 4, peer, as.oweTransBssid, 0x55, true, &gresp));
+    stopApSession(&as);
+    apCfg.oweTransitionSsid[0] = 0;
+    puts("PASS: AP 802.11u ANQP responder (IE 107/108, GAS Initial Req/Resp 257/258/263/268, frag reject, OWE BSS, QSEL=18)");
   }
 
   secCfg = savedSec;
