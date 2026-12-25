@@ -564,7 +564,7 @@ static void handshake(void) {
   const uint8_t erasedPtk[16] = {0};
   assert(!keys.stas[0].pairwise && !keys.stas[0].authorized && !memcmp(keys.stas[0].ptk, erasedPtk, 16));
   assert(keys.stas[0].txPn == UINT64_C(0xffffffffffff) && keys.groupTxPn == UINT64_C(0xffffffffffff));
-  assert(apSessionQueue(&keys, ap.bssid, (const u8 *)"x", 1, 0) < 0);
+  assert(apSessionQueue(&keys.authCtx[0], ap.bssid, (const u8 *)"x", 1, 0) < 0);
   keys.stas[0].txPn = 0;
   assert(!apEncrypt(&keys, ap.bssid, own, payload, sizeof(payload), protectedFrame) && !keys.stas[0].txPn);
   protectedLength = ccmpEncrypt(&client, ap.bssid, payload, sizeof(payload), -1, protectedFrame);
@@ -1191,6 +1191,462 @@ static void testApMaxFeatures(void) {
   puts("PASS: Open AP, 5 GHz VHT80 AP beacon, AP HW-CAM PN replay and WPA3-SAE Group 19 AP handshake");
 }
 
+static void testApAdvancedFeatures(void) {
+  struct SecurityConfig savedSec = secCfg;
+  struct ApConfig savedAp = apCfg;
+  const uint8_t bssid[6] = {0x02, 0x22, 0x33, 0x44, 0x55, 0x01};
+  const uint8_t peer[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01};
+  const uint8_t peer2[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02};
+  const uint8_t pmk[32] = {
+    0x44,0x44,0x44,0x44,0x44,0x44,0x44,0x44,0x44,0x44,0x44,0x44,0x44,0x44,0x44,0x44,
+    0x44,0x44,0x44,0x44,0x44,0x44,0x44,0x44,0x44,0x44,0x44,0x44,0x44,0x44,0x44,0x44
+  };
+
+  // 1. ACS: allowed non-DFS channels, scoring, and 40/80 MHz block selection.
+  {
+    unsigned cands[8] = {0};
+    unsigned n2 = apAcsAllowedChannels(false, 20, 0, 0, NULL, cands);
+    assert(n2 == 3 && cands[0] == 1 && cands[1] == 6 && cands[2] == 11);
+    assert(apAcsAllowedChannels(false, 80, 0, 0, NULL, cands) == 0);
+    unsigned n5 = apAcsAllowedChannels(true, 20, 0, 0, NULL, cands);
+    assert(n5 == 8);
+    for (unsigned i = 0; i < n5; i++) {
+      assert(apChannel(cands[i]));
+      assert(!(cands[i] >= 52 && cands[i] <= 64));
+      assert(!(cands[i] >= 100 && cands[i] <= 144));
+    }
+    unsigned n5excl = apAcsAllowedChannels(true, 80, 0, 40, NULL, cands);
+    assert(n5excl == 7);
+    for (unsigned i = 0; i < n5excl; i++) assert(cands[i] != 40);
+    // Synthetic eFuse with valid power only for groups covering 36..48 (0x22,0x23).
+    uint8_t ef[512]; memset(ef, 0xff, sizeof(ef));
+    for (unsigned g = 0x10; g <= 0x36; g++) ef[g] = 0x20;
+    assert(apAcsAllowedChannels(true, 80, 0, 0, ef, cands) == 8);
+
+    struct ApAcsStats st[5] = {
+      {.channel = 36, .busyPct = 5, .faDelta = 10, .ccaDelta = 20, .bssCount = 0, .noiseDbm = -95},
+      {.channel = 40, .busyPct = 80, .faDelta = 5000, .ccaDelta = 5000, .bssCount = 6, .hasRssi = true, .maxRssiDbm = -45, .noiseDbm = -70},
+      {.channel = 149, .busyPct = 10, .faDelta = 20, .ccaDelta = 30, .bssCount = 1, .noiseDbm = -92},
+      {.channel = 153, .busyPct = 8, .faDelta = 15, .ccaDelta = 25, .bssCount = 1, .noiseDbm = -92},
+      {.channel = 52, .busyPct = 0, .faDelta = 0, .ccaDelta = 0, .bssCount = 0, .noiseDbm = -100}, // DFS: must be ignored!
+    };
+    for (unsigned i = 0; i < 5; i++) st[i].score = apAcsScore(&st[i]);
+    assert(st[0].score < st[3].score && st[3].score < st[2].score && st[2].score < st[1].score);
+    unsigned pick = 0;
+    assert(apAcsPickBest(st, 5, 20, 0, &pick) && pick == 36); // DFS 52 ignored even with score 0!
+    // At 80 MHz, block 36..48 is poisoned by noisy channel 40, so ACS chooses 153 in block 149..161!
+    assert(apAcsPickBest(st, 5, 80, 0, &pick) && pick == 153);
+    assert(apAcsPickBest(st, 5, 40, 0, &pick) && pick == 153);
+  }
+  puts("PASS: AP ACS non-DFS filtering, interference scoring, and 20/40/80 MHz block selection");
+
+  // 2. AP OWE (--owe): full STA<->AP DH + 4-way handshake + PMF + Transition Mode IE.
+  {
+    secCfg = (struct SecurityConfig){.oweMode = true};
+    apCfg = (struct ApConfig){.width = 20, .oweMode = true};
+    struct Beacon oweAp = {.channel = 36, .rates = {0x8c}, .rateCount = 1,
+                           .capability = 0x11, .privacy = true, .ssid = "OweApTest", .ssidLength = 9};
+    memcpy(oweAp.bssid, bssid, 6);
+    struct ApSession os = {0};
+    assert(!startApSession(&os, &oweAp, NULL)); // No PSK required for OWE!
+    assert(os.oweMode && os.pmfEnabled && !os.open);
+    struct wpa_ie_data adv;
+    assert(!wpa_parse_wpa_ie_rsn(os.ap.rsn, os.ap.rsnLength, &adv));
+    assert(adv.key_mgmt == WPA_KEY_MGMT_OWE);
+    assert((adv.capabilities & (WPA_CAPABILITY_MFPC | WPA_CAPABILITY_MFPR)) ==
+           (WPA_CAPABILITY_MFPC | WPA_CAPABILITY_MFPR));
+    assert(adv.mgmt_group_cipher == WPA_CIPHER_AES_128_CMAC);
+
+    // Build STA AssocReq containing OWE RSN IE + OWE DH IE (Ext IE 255/32).
+    struct Beacon staView = os.ap;
+    staView.selectedKeyMgmt = WPA_KEY_MGMT_OWE;
+    staView.selectedMfp = 2;
+    assert(!owePrepareAssocReq());
+    uint8_t assocBuf[512];
+    size_t assocWireLen = managementFrame(assocBuf, &staView, peer, 0);
+    assert(assocWireLen > 68);
+    struct ieee802_11_elems aelems;
+    assert(apManagementRequest(&os.ap, assocBuf + 40, assocWireLen - 40, &aelems) == 2);
+    assert(aelems.rsn_ie && aelems.owe_dh && aelems.owe_dh_len == 34);
+
+    // Reject missing DH IE, wrong DH group (20), and truncated DH IE.
+    assert(associateApStaEx(&os, peer, 0, aelems.rsn_ie - 2, aelems.rsn_ie_len + 2,
+                            NULL, 0, NULL, NULL) == LIBUSB_ERROR_INVALID_PARAM);
+    {
+      uint8_t badDh[34]; memcpy(badDh, aelems.owe_dh, 34); WPA_PUT_LE16(badDh, 20);
+      struct ieee802_11_elems badE = aelems; badE.owe_dh = badDh;
+      assert(associateApStaEx(&os, peer, 0, aelems.rsn_ie - 2, aelems.rsn_ie_len + 2,
+                              NULL, 0, &badE, NULL) == WLAN_STATUS_FINITE_CYCLIC_GROUP_NOT_SUPPORTED);
+      badE.owe_dh_len = 10;
+      assert(associateApStaEx(&os, peer, 0, aelems.rsn_ie - 2, aelems.rsn_ie_len + 2,
+                              NULL, 0, &badE, NULL) == WLAN_STATUS_FINITE_CYCLIC_GROUP_NOT_SUPPORTED);
+      // Off-curve X coordinate (all 0xff) must be rejected by oweDeriveKeys.
+      WPA_PUT_LE16(badDh, 19); memset(badDh + 2, 0xff, 32);
+      badE.owe_dh_len = 34;
+      int rc = associateApStaEx(&os, peer, 0, aelems.rsn_ie - 2, aelems.rsn_ie_len + 2,
+                                NULL, 0, &badE, NULL);
+      assert(rc != 0);
+      apResetSta(&os, apFindSta(&os, peer));
+    }
+
+    // Valid OWE association derives matching PMK/PMKID and emits AP DH IE in AssocResp.
+    struct ApSta *oSta = NULL;
+    assert(!associateApStaEx(&os, peer, 0, aelems.rsn_ie - 2, aelems.rsn_ie_len + 2,
+                             aelems.rsnxe ? aelems.rsnxe - 2 : NULL,
+                             aelems.rsnxe ? aelems.rsnxe_len + 2 : 0, &aelems, &oSta));
+    assert(oSta && oSta->oweDerived && oSta->pmfActive);
+    uint8_t assocResp[512];
+    size_t arLen = apManagementReplyEx(assocResp, &os.ap, NULL, peer, true, 0, oSta->aid, oSta->owePub);
+    assert(arLen > 70);
+    // Add 4B dummy FCS for oweProcessAssocResp.
+    uint8_t arFcs[516]; memcpy(arFcs, assocResp + 40, arLen - 40);
+    WPA_PUT_LE32(arFcs + (arLen - 40), (uint32_t)crc32(0, arFcs, (uInt)(arLen - 40)));
+    assert(!oweProcessAssocResp(&staView, arFcs, arLen - 40 + 4));
+    uint8_t staPmk[32], staPmkid[16]; bool reused = true;
+    assert(oweConsumePending(staPmk, staPmkid, &reused) && !reused);
+    assert(!memcmp(staPmk, oSta->owePmk, 32) && !memcmp(staPmkid, oSta->owePmkid, 16));
+
+    // Complete full 4-way handshake with PMF required using the derived OWE PMK!
+    memcpy(pendingSaePmkid, staPmkid, 16);
+    hasPendingSaePmkid = true;
+    struct WpaSession oweClient = {0};
+    assert(!startWpa(&oweClient, &staView, peer, staPmk, monotonicMs()));
+    hasPendingSaePmkid = false;
+    forced_memzero(pendingSaePmkid, sizeof(pendingSaePmkid));
+    for (unsigned step = 0; step < 16; step++) {
+      assert(!wpaTick(&oweClient));
+      if (oSta->queuedLength) {
+        uint8_t wire[4096], pl[4096];
+        size_t sz = apStaEapolFrame(&os, oSta, wire);
+        assert(sz);
+        oSta->queuedLength = 0; oSta->queuedEncrypted = false;
+        assert(!receiveWpa(&oweClient, wire + 40, sz - 40 + 4, pl));
+      }
+      if (oweClient.pendingLength) {
+        assert(receiveApEapol(&os, oweClient.pending + 40, oweClient.pendingLength - 40 + 4) == 1);
+        oweClient.pendingLength = 0;
+      }
+      if (oweClient.state == WPA_COMPLETED && oSta->authorized && oSta->pairwise == 2) break;
+    }
+    assert(oweClient.state == WPA_COMPLETED && oSta->authorized && oSta->pairwise == 2);
+    assert(oweClient.pmfActive && oSta->pmfActive);
+    assert(!memcmp(oSta->ptk, oweClient.keys[4], 16));
+
+    // CCMP data + PMF-protected unicast Deauth round-trip.
+    const uint8_t snapMsg[] = {0xaa,0xaa,3,0,0,0,8,0,1,2,3,4};
+    uint8_t txBuf[4096], rxBuf[4096], wire[4096];
+    size_t encLen = apEncrypt(&os, bssid, peer, snapMsg, sizeof(snapMsg), txBuf);
+    assert(encLen && ccmpDecrypt(&oweClient, txBuf + 40, encLen - 40 + 4, rxBuf) == sizeof(snapMsg));
+    assert(!memcmp(rxBuf, snapMsg, sizeof(snapMsg)));
+    size_t dLen = apDeauthToSta(&os, oSta, 3, txBuf);
+    assert(dLen == 40 + 24 + 16 + 2);
+    memcpy(wire, txBuf + 40, dLen - 40);
+    WPA_PUT_LE32(wire + (dLen - 40), (uint32_t)crc32(0, wire, (uInt)(dLen - 40)));
+    assert(ccmpMgmtDecrypt(&oweClient, wire, dLen - 40 + 4, rxBuf) == 30);
+
+    // Secrets are wiped on STA reset.
+    apResetSta(&os, oSta);
+    uint8_t zeros32[32] = {0};
+    assert(!memcmp(oSta->owePmk, zeros32, 32) && !memcmp(oSta->owePub, zeros32, 32));
+    forced_memzero(staPmk, sizeof(staPmk));
+    stopWpa(&oweClient);
+    stopApSession(&os);
+
+    // OWE Transition Mode vendor IE (221, OUI 50:6f:9a:1c) in Open beacon & ProbeResp.
+    secCfg = (struct SecurityConfig){.openMode = true};
+    apCfg = (struct ApConfig){.width = 20, .openMode = true};
+    snprintf(apCfg.oweTransitionSsid, sizeof(apCfg.oweTransitionSsid), "%s", "HiddenOweNet");
+    struct Beacon openTr = {.channel = 36, .rates = {0x8c}, .rateCount = 1,
+                            .capability = 0x01, .open = true, .ssid = "CafeOpen", .ssidLength = 8};
+    memcpy(openTr.bssid, bssid, 6);
+    struct ApSession ts = {0};
+    assert(!startApSession(&ts, &openTr, NULL));
+    assert(ts.oweTransSsidLen == 12 && memcmp(ts.oweTransBssid, bssid, 6) != 0);
+    assert((ts.oweTransBssid[0] & 0x02) && ts.oweTransBssid[5] == (bssid[5] ^ 1));
+    struct ApBeaconOpts bopts;
+    apBeaconOptsFromSession(&ts, false, &bopts);
+    uint8_t bcn[512]; static const uint8_t z3[3] = {0};
+    size_t bl = apBeaconTimExOpts(bcn, &ts.ap, 0, z3, NULL, NULL, &bopts);
+    assert(bl > 36);
+    bool sawOweTrans = false;
+    for (size_t p = 36; p + 2 <= bl; p += bcn[p + 1] + 2) {
+      if (bcn[p] == 221 && bcn[p + 1] >= 17 &&
+          bcn[p + 2] == 0x50 && bcn[p + 3] == 0x6f && bcn[p + 4] == 0x9a && bcn[p + 5] == 0x1c) {
+        sawOweTrans = true;
+        assert(!memcmp(bcn + p + 6, ts.oweTransBssid, 6));
+        assert(bcn[p + 12] == 12 && !memcmp(bcn + p + 13, "HiddenOweNet", 12));
+      }
+    }
+    assert(sawOweTrans);
+    stopApSession(&ts);
+  }
+  puts("PASS: AP OWE full DH+4-way+PMF round-trip, invalid DH rejection, secret zeroing, and OWE Transition IE");
+
+  // 3. Multi-SSID / Multiple BSSID IE (IE 71), ProbeReq for extra SSID, per-STA BSS tracking.
+  {
+    secCfg = (struct SecurityConfig){0};
+    apCfg = (struct ApConfig){.width = 20};
+    snprintf(apCfg.extraSsid, sizeof(apCfg.extraSsid), "%s", "GuestNet");
+    struct Beacon mainAp = {.channel = 36, .rates = {0x8c}, .rateCount = 1,
+                            .capability = 0x11, .privacy = true, .ssid = "PrimaryNet", .ssidLength = 10};
+    memcpy(mainAp.bssid, bssid, 6);
+    struct ApSession ms = {0};
+    assert(!startApSession(&ms, &mainAp, pmk));
+    uint8_t expExtra[6]; apDeriveExtraBssid(bssid, expExtra);
+    assert(!memcmp(ms.extraBssid, expExtra, 6) && expExtra[5] == (bssid[5] ^ 1));
+    struct ApBeaconOpts bopts; apBeaconOptsFromSession(&ms, false, &bopts);
+    uint8_t bcn[512]; static const uint8_t z3[3] = {0};
+    size_t bl = apBeaconTimExOpts(bcn, &ms.ap, 0, z3, NULL, NULL, &bopts);
+    bool sawMbssid = false, sawTpc = false;
+    for (size_t p = 36; p + 2 <= bl; p += bcn[p + 1] + 2) {
+      if (bcn[p] == WLAN_EID_TPC_REPORT) {
+        sawTpc = true;
+        assert(bcn[p + 1] == 2 && bcn[p + 2] <= 20 && bcn[p + 3] == 0);
+      }
+      if (bcn[p] == WLAN_EID_MULTIPLE_BSSID) {
+        sawMbssid = true;
+        assert(bcn[p + 2] == 1 && bcn[p + 3] == 0); // MaxBSSID=1, subelement 0
+        const uint8_t *sub = bcn + p + 5, *send = bcn + p + 5 + bcn[p + 4];
+        bool sawCap = false, sawSsid = false, sawIdx = false, sawRsn = false;
+        for (const uint8_t *q = sub; q + 2 <= send; q += q[1] + 2) {
+          if (q[0] == WLAN_EID_NONTRANSMITTED_BSSID_CAPA && q[1] == 2) sawCap = true;
+          if (q[0] == WLAN_EID_SSID && q[1] == 8 && !memcmp(q + 2, "GuestNet", 8)) sawSsid = true;
+          if (q[0] == WLAN_EID_MULTIPLE_BSSID_INDEX && q[1] == 3 && q[2] == 1) sawIdx = true;
+          if (q[0] == WLAN_EID_RSN) sawRsn = true;
+        }
+        assert(sawCap && sawSsid && sawIdx && sawRsn);
+      }
+    }
+    assert(sawMbssid && sawTpc);
+
+    // 2.4 GHz beacon must NOT include TPC Report IE (IE 35).
+    struct Beacon ap2g = ms.ap; ap2g.channel = 6; ap2g.rates[0] = 0x82;
+    size_t b2l = apBeacon(bcn, &ap2g);
+    for (size_t p = 36; p + 2 <= b2l; p += bcn[p + 1] + 2) assert(bcn[p] != WLAN_EID_TPC_REPORT);
+
+    // ProbeReq for extra SSID "GuestNet" returns ProbeResp with IE 71 (IE 85 len 1) and no TIM.
+    uint8_t preq[64] = {0x40}, prep[4096];
+    memset(preq + 4, 0xff, 6); memcpy(preq + 10, peer, 6); memset(preq + 16, 0xff, 6);
+    preq[24] = 0; preq[25] = 8; memcpy(preq + 26, "GuestNet", 8);
+    size_t prLen = apProbeReplyEx(&ms.ap, NULL, &bopts, preq, 34, prep);
+    assert(prLen > 76);
+    bool prMb = false, prTpc = false;
+    for (size_t p = 76; p + 2 <= prLen; p += prep[p + 1] + 2) {
+      assert(prep[p] != 5); // No TIM
+      if (prep[p] == WLAN_EID_TPC_REPORT) prTpc = true;
+      if (prep[p] == WLAN_EID_MULTIPLE_BSSID) {
+        const uint8_t *sub = prep + p + 5, *send = prep + p + 5 + prep[p + 4];
+        for (const uint8_t *q = sub; q + 2 <= send; q += q[1] + 2)
+          if (q[0] == WLAN_EID_MULTIPLE_BSSID_INDEX && q[1] == 1 && q[2] == 1) prMb = true;
+      }
+    }
+    assert(prMb && prTpc);
+    // Unrelated SSID gets no reply.
+    preq[26] ^= 1;
+    assert(!apProbeReplyEx(&ms.ap, NULL, &bopts, preq, 34, prep));
+
+    // Client 1 joins primary BSS (0), Client 2 joins extra BSS (1) using extraBssid.
+    struct WpaSession c1 = {0}, c2 = {0};
+    struct Beacon extraView = ms.ap;
+    memcpy(extraView.bssid, ms.extraBssid, 6);
+    memcpy(extraView.ssid, "GuestNet", 8); extraView.ssidLength = 8;
+    assert(!startWpa(&c1, &ms.ap, peer, ms.psk, monotonicMs()));
+    assert(!startWpa(&c2, &extraView, peer2, ms.psk, monotonicMs()));
+    uint8_t rsn1[64], rsn2[64]; size_t rsn1L = sizeof(rsn1), rsn2L = sizeof(rsn2);
+    assert(!wpa_sm_set_assoc_wpa_ie_default(c1.sm, rsn1, &rsn1L));
+    assert(!wpa_sm_set_assoc_wpa_ie_default(c2.sm, rsn2, &rsn2L));
+    uint8_t req2[512]; struct ieee802_11_elems e2; uint8_t bi = 9;
+    size_t req2Len = managementFrame(req2, &extraView, peer2, 0);
+    assert(apManagementRequestEx(&ms.ap, &bopts, req2 + 40, req2Len - 40, &e2, &bi) == 2 && bi == 1);
+    struct ApSta *s1 = NULL, *s2 = NULL;
+    assert(!associateApStaEx(&ms, peer, 0, rsn1, rsn1L, NULL, 0, NULL, &s1));
+    assert(!associateApStaEx(&ms, peer2, bi, rsn2, rsn2L, NULL, 0, NULL, &s2));
+    assert(s1->bssIndex == 0 && s2->bssIndex == 1);
+    assert(!memcmp(apStaBssid(&ms, s1), bssid, 6) && !memcmp(apStaBssid(&ms, s2), ms.extraBssid, 6));
+    uint8_t ar2[512];
+    assert(apManagementReplyEx(ar2, &ms.ap, ms.extraBssid, peer2, true, 0, s2->aid, NULL));
+    assert(!memcmp(ar2 + 50, ms.extraBssid, 6) && !memcmp(ar2 + 56, ms.extraBssid, 6));
+    // Complete 4-way handshake for extra-BSS client s2 (EAPOL uses extraBssid!).
+    for (unsigned step = 0; step < 12; step++) {
+      assert(!wpaTick(&c2));
+      if (s2->queuedLength) {
+        uint8_t wire[4096], pl[4096];
+        size_t sz = apStaEapolFrame(&ms, s2, wire);
+        assert(sz && !memcmp(wire + 50, ms.extraBssid, 6));
+        s2->queuedLength = 0;
+        assert(!receiveWpa(&c2, wire + 40, sz - 40 + 4, pl));
+      }
+      if (c2.pendingLength) {
+        assert(receiveApEapol(&ms, c2.pending + 40, c2.pendingLength - 40 + 4) == 1);
+        c2.pendingLength = 0;
+      }
+      if (c2.state == WPA_COMPLETED && s2->authorized && s2->pairwise == 2) break;
+    }
+    assert(c2.state == WPA_COMPLETED && s2->authorized && s2->pairwise == 2);
+    stopWpa(&c1); stopWpa(&c2); stopApSession(&ms);
+  }
+  puts("PASS: Multi-SSID / Multiple BSSID IE 71, extra-SSID ProbeResp, per-STA BSS tracking, and 5 GHz TPC IE 35");
+
+  // 4. Token-bucket rate limiter & Deficit Round-Robin (DRR) airtime fairness.
+  {
+    struct ApSta rl = {0};
+    assert(apRateLimitAllow(&rl, 0, 1500, 1000)); // 0 = unlimited
+    // 16 kbps = 2000 B/s; burst cap = max(4096, 2000) = 4096 B.
+    assert(apRateLimitAllow(&rl, 16, 1500, 1000)); // rem 2596
+    assert(apRateLimitAllow(&rl, 16, 1500, 1000)); // rem 1096
+    assert(apRateLimitAllow(&rl, 16, 1000, 1000)); // rem 96
+    assert(!apRateLimitAllow(&rl, 16, 1000, 1000) && rl.rlDropped == 1);
+    assert(apRateLimitAllow(&rl, 16, 1500, 2000)); // +2000 B refill -> rem 596
+    assert(!apRateLimitAllow(&rl, 16, 1000, 2000) && rl.rlDropped == 2);
+    assert(apRateLimitAllow(&rl, 16, 1500, 100000)); // Clamped refill -> burst cap
+
+    struct ApDrr drr; apDrrInit(&drr, 1500);
+    bool active[AP_MAX_STAS] = {true, true};
+    size_t headLen[AP_MAX_STAS] = {1500, 500};
+    unsigned sentPkts[2] = {0}, sentBytes[2] = {0};
+    for (unsigned round = 0; round < 20; round++) {
+      int idx = apDrrPickNext(&drr, active, headLen, 2);
+      assert(idx == 0 || idx == 1);
+      sentPkts[idx]++;
+      sentBytes[idx] += (unsigned)headLen[idx];
+    }
+    // 500B flow sends ~3x as many packets as 1500B flow -> equal byte share!
+    assert(sentPkts[1] >= sentPkts[0] * 2 && sentPkts[0] > 0);
+    assert(sentBytes[0] >= 6000 && sentBytes[1] >= 6000);
+    active[0] = false;
+    assert(apDrrPickNext(&drr, active, headLen, 2) == 1 && drr.deficit[0] == 0);
+  }
+  puts("PASS: per-STA token-bucket rate limiter and DRR airtime fairness");
+
+  // 5. AP 802.11k Neighbor Report, 802.11v BTM Request, WDS 4-address frames, and Custom DHCP.
+  {
+    secCfg = (struct SecurityConfig){.pmfExplicit = true, .pmfMode = PMF_REQUIRED};
+    apCfg = (struct ApConfig){.width = 20, .wdsMode = true};
+    struct Beacon ap = {.channel = 36, .rates = {0x8c}, .rateCount = 1,
+                        .capability = 0x11, .privacy = true, .ssid = "KvrWdsAp", .ssidLength = 8};
+    memcpy(ap.bssid, bssid, 6);
+    struct ApSession s = {0};
+    assert(!startApSession(&s, &ap, pmk));
+    s.neighborCount = 1;
+    s.neighbors[0] = (struct ApNeighbor){
+      .bssid = {0x02, 0x22, 0x33, 0x44, 0x55, 0x99},
+      .bssidInfo = 0x3f, .opClass = 124, .channel = 149, .phyType = 9
+    };
+    struct WpaSession cl = {0};
+    struct ApSta *sta = pmfJoin(&s, &cl, peer, s.psk);
+
+    // 802.11k Neighbor Report Request -> CCMP-protected Response cross-checked by kvrParseNeighborFrame().
+    uint8_t nrReq[27] = {0xd0};
+    memcpy(nrReq + 4, bssid, 6); memcpy(nrReq + 10, peer, 6); memcpy(nrReq + 16, bssid, 6);
+    nrReq[24] = WLAN_ACTION_RADIO_MEASUREMENT; nrReq[25] = WLAN_RRM_NEIGHBOR_REPORT_REQUEST; nrReq[26] = 42;
+    uint8_t txBuf[4096], wire[4096], dec[4096];
+    size_t nrLen = apNeighborReportResponse(&s, sta, nrReq, sizeof(nrReq), txBuf);
+    assert(nrLen > 40 + 24 + 16);
+    memcpy(wire, txBuf + 40, nrLen - 40);
+    WPA_PUT_LE32(wire + (nrLen - 40), (uint32_t)crc32(0, wire, (uInt)(nrLen - 40)));
+    size_t decLen = ccmpMgmtDecrypt(&cl, wire, nrLen - 40 + 4, dec);
+    assert(decLen > 31 && dec[24] == 5 && dec[25] == 5 && dec[26] == 42);
+    struct NeighborInfo parsed[KVR_MAX_NEIGHBORS]; unsigned trunc = 0;
+    unsigned got = kvrParseNeighborFrame(dec, decLen, peer, bssid, parsed, &trunc);
+    assert(got == 2 && !trunc && parsed[0].channel == 36 && parsed[1].channel == 149 &&
+           !parsed[0].inconsistent && !parsed[1].inconsistent);
+
+    // 802.11v BTM Request -> cross-checked by kvrParseBtmRequest().
+    size_t btmLen = apBtmRequestFrame(&s, sta, 77, 0, 10, 20, s.neighbors, 1, txBuf);
+    assert(btmLen > 40 + 24 + 16);
+    memcpy(wire, txBuf + 40, btmLen - 40);
+    WPA_PUT_LE32(wire + (btmLen - 40), (uint32_t)crc32(0, wire, (uInt)(btmLen - 40)));
+    decLen = ccmpMgmtDecrypt(&cl, wire, btmLen - 40 + 4, dec);
+    struct BtmInfo btm;
+    assert(decLen > 35 && kvrParseBtmRequest(dec, decLen, peer, bssid, &btm) == 1);
+    assert(btm.dialogToken == 77 && btm.disassocTimer == 10 &&
+           (btm.mode & WNM_BSS_TM_REQ_PREF_CAND_LIST_INCLUDED) &&
+           btm.candidateCount == 1 && btm.candidates[0].channel == 149);
+
+    // WDS 4-address encrypted round-trip (A4 = sa, A3 = da).
+    const uint8_t remoteSa[6] = {0x02, 0x77, 0x00, 0x00, 0x00, 0x01};
+    const uint8_t remoteDa[6] = {0x02, 0x88, 0x00, 0x00, 0x00, 0x02};
+    const uint8_t payload[] = {0xaa,0xaa,3,0,0,0,8,0,0xde,0xad,0xbe,0xef};
+    size_t wLen = apEncryptWds(&s, peer, remoteSa, remoteDa, payload, sizeof(payload), txBuf, false);
+    assert(wLen == 40 + 30 + 16 + sizeof(payload));
+    assert((txBuf[41] & 3) == 3 && !memcmp(txBuf + 56, remoteDa, 6) && !memcmp(txBuf + 64, remoteSa, 6));
+    assert(!apDataHeaderLength(txBuf + 40, wLen - 40, false));
+    assert(apDataHeaderLength(txBuf + 40, wLen - 40, true) == 30);
+    // Reverse WDS frame from peer bridge -> AP (A1=bssid, A2=peer, A3=remoteDa, A4=remoteSa).
+    uint8_t rxWds[128] = {0x08, 0x43};
+    memcpy(rxWds + 4, bssid, 6); memcpy(rxWds + 10, peer, 6);
+    memcpy(rxWds + 16, remoteDa, 6); memcpy(rxWds + 24, remoteSa, 6);
+    uint64_t wpn = 55;
+    rxWds[30] = (uint8_t)wpn; rxWds[33] = 0x20;
+    uint8_t aad[30], nonce[13];
+    assert(apCcmpHeader(rxWds, 30, wpn, true, aad, nonce) == 28);
+    assert(!ccm(true, sta->ptk, nonce, aad, 28, payload, sizeof(payload), rxWds + 38, rxWds + 38 + sizeof(payload)));
+    size_t rxWdsLen = 30 + 16 + sizeof(payload);
+    WPA_PUT_LE32(rxWds + rxWdsLen, (uint32_t)crc32(0, rxWds, (uInt)rxWdsLen));
+    uint8_t outSa[6] = {0}, outDa[6] = {0}; struct ApSta *gotSta = NULL;
+    // Refused when wdsMode is off!
+    s.wdsMode = false;
+    assert(!apDecryptWds(&s, rxWds, rxWdsLen + 4, false, dec, &gotSta, outSa, outDa, NULL));
+    s.wdsMode = true;
+    // Tampered A4 fails CCMP MIC!
+    rxWds[29] ^= 1;
+    assert(!apDecryptWds(&s, rxWds, rxWdsLen + 4, false, dec, &gotSta, outSa, outDa, NULL));
+    rxWds[29] ^= 1;
+    assert(apDecryptWds(&s, rxWds, rxWdsLen + 4, false, dec, &gotSta, outSa, outDa, NULL) == sizeof(payload));
+    assert(gotSta == sta && !memcmp(outSa, remoteSa, 6) && !memcmp(outDa, remoteDa, 6) &&
+           !memcmp(dec, payload, sizeof(payload)));
+    // Replay rejected.
+    assert(!apDecryptWds(&s, rxWds, rxWdsLen + 4, false, dec, &gotSta, outSa, outDa, NULL));
+    stopWpa(&cl); stopApSession(&s);
+
+    // Custom DHCP range/lease/DNS parsing, pool exhaustion/recycle, and Option 6 output.
+    uint32_t dStart = 0, dEnd = 0, dDns = 0;
+    assert(parseDhcpRange("192.168.77.10-192.168.77.11", &dStart, &dEnd));
+    assert(dStart == 0xc0a84d0au && dEnd == 0xc0a84d0bu);
+    assert(parseIpv4Addr("1.1.1.1", &dDns) && dDns == 0x01010101u);
+    assert(!parseDhcpRange("192.168.77.1-192.168.77.10", &dStart, &dEnd));
+    assert(!parseDhcpRange("192.168.77.20-192.168.77.10", &dStart, &dEnd));
+    assert(!parseDhcpRange("192.168.77.10-192.168.78.20", &dStart, &dEnd));
+    assert(!parseDhcpRange("192.168.77.10-192.168.77.255", &dStart, &dEnd));
+    assert(!parseIpv4Addr("999.1.1.1", &dDns));
+    secCfg = (struct SecurityConfig){.openMode = true};
+    apCfg = (struct ApConfig){.width = 20, .openMode = true,
+                              .dhcpStart = 0xc0a84d0au, .dhcpEnd = 0xc0a84d0bu,
+                              .dhcpLeaseSec = 1200, .dhcpDns = 0x01010101u};
+    struct Beacon openDhcp = {.channel = 6, .rates = {0x82}, .rateCount = 1,
+                              .capability = 0x01, .open = true, .ssid = "DhcpAp", .ssidLength = 6};
+    memcpy(openDhcp.bssid, bssid, 6);
+    struct ApSession ds = {0};
+    assert(!startApSession(&ds, &openDhcp, NULL));
+    struct ApSta *d1 = apAllocSta(&ds, peer, 1000);
+    struct ApSta *d2 = apAllocSta(&ds, peer2, 1000);
+    const uint8_t peer3[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x03};
+    struct ApSta *d3 = apAllocSta(&ds, peer3, 1000);
+    assert(d1->lease.config.address == 0xc0a84d0au);
+    assert(d2->lease.config.address == 0xc0a84d0bu);
+    assert(d3->lease.config.address == 0); // Pool exhausted -> fails closed!
+    d1->authorized = true; d1->pairwise = 2; d3->authorized = true; d3->pairwise = 2;
+    uint8_t disc[336], resp[600], dstMac[6];
+    struct DhcpLease want = {.address = 0xc0a84d0au, .server = 0xc0a84d01u, .mask = 0xffffff00u, .seconds = 1200}, gotL;
+    assert(dhcpPacket(disc, peer, 0x55aa, 1, &want) == sizeof(disc));
+    size_t dn = apDhcpReplySta(&ds, d1, &d1->lease, disc, sizeof(disc), resp, dstMac, 1000);
+    assert(dn && !decodeDhcp(resp, dn, peer, 0x55aa, &gotL));
+    assert(gotL.type == 2 && gotL.address == 0xc0a84d0au && gotL.seconds == 1200 &&
+           (gotL.provided & 4) && gotL.dns == 0x01010101u);
+    assert(dhcpPacket(disc, peer3, 0x55ab, 1, &want) == sizeof(disc));
+    assert(!apDhcpReplySta(&ds, d3, &d3->lease, disc, sizeof(disc), resp, dstMac, 1000));
+    apResetSta(&ds, d1);
+    const uint8_t peer4[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x04};
+    struct ApSta *d4 = apAllocSta(&ds, peer4, 2000);
+    assert(d4 && d4->lease.config.address == 0xc0a84d0au); // Recycled freed IP!
+    stopApSession(&ds);
+  }
+  puts("PASS: AP 802.11k/11v (cross-parsed by t2u_kvr.h), WDS 4-addr CCMP, and custom DHCP range/lease/DNS");
+
+  secCfg = savedSec;
+  apCfg = savedAp;
+}
+
 int main(void) {
   shareSocket();
   assert(eloop_init() == 0);
@@ -1223,6 +1679,7 @@ int main(void) {
   testApPmf();
   testApCsa();
   testApMaxFeatures();
+  testApAdvancedFeatures();
   eloop_destroy();
   puts("PASS: bundled AP authenticator initialization, RSN profile, GTK install/failure and teardown");
   return 0;

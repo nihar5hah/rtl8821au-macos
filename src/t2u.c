@@ -4636,8 +4636,14 @@ static size_t apDhcpReplySta(const struct ApSession *s, const struct ApSta *sta,
   if (response != 6) {
     boot[p++] = 1; boot[p++] = 4; WPA_PUT_BE32(boot + p, lease->mask); p += 4;
     boot[p++] = 51; boot[p++] = 4; WPA_PUT_BE32(boot + p, lease->seconds); p += 4;
+    if (lease->dns) {
+      boot[p++] = 6; boot[p++] = 4; WPA_PUT_BE32(boot + p, lease->dns); p += 4;
+    }
   }
-  if (client) { boot[p++] = 61; boot[p++] = clientLength; memcpy(boot + p, client, clientLength); p += clientLength; }
+  if (client) {
+    if (p + 2 + clientLength + 1 > 600 - 36) return 0;
+    boot[p++] = 61; boot[p++] = clientLength; memcpy(boot + p, client, clientLength); p += clientLength;
+  }
   boot[p++] = 255;
   if (p < 300) p = 300;
   WPA_PUT_BE16(u + 4, p + 8); WPA_PUT_BE16(out + 2, p + 28);
@@ -10744,20 +10750,31 @@ static int injectRadio(libusb_device_handle *usb, const uint8_t efuse[512], unsi
   return afterCleanup(result, writeReg(usb, 0x522, 1, 0xff));
 }
 
-static size_t apProbeReply(const struct Beacon *ap, const struct ApCsaState *csa,
-                            const uint8_t *request, size_t length, uint8_t buffer[4096]) {
-  if (length < 26 || request[0] != 0x40 || (request[1] & 0xc7) || (request[22] & 15) ||
+static size_t apProbeReplyEx(const struct Beacon *ap, const struct ApCsaState *csa,
+                             const struct ApBeaconOpts *opts,
+                             const uint8_t *request, size_t length, uint8_t buffer[4096]) {
+  if (!ap || !request || !buffer || length < 26 || request[0] != 0x40 ||
+      (request[1] & 0xc7) || (request[22] & 15) ||
       !unicastMac(request + 10) || !memcmp(request + 10, ap->bssid, 6) ||
-      (!is_broadcast_ether_addr(request + 4) && memcmp(request + 4, ap->bssid, 6)) ||
-      (!is_broadcast_ether_addr(request + 16) && memcmp(request + 16, ap->bssid, 6))) return 0;
+      (opts && opts->hasExtraBss && !memcmp(request + 10, opts->extraBssid, 6))) return 0;
+  bool daOk = is_broadcast_ether_addr(request + 4) || !memcmp(request + 4, ap->bssid, 6) ||
+              (opts && opts->hasExtraBss && !memcmp(request + 4, opts->extraBssid, 6));
+  bool bssidOk = is_broadcast_ether_addr(request + 16) || !memcmp(request + 16, ap->bssid, 6) ||
+                 (opts && opts->hasExtraBss && !memcmp(request + 16, opts->extraBssid, 6));
+  if (!daOk || !bssidOk) return 0;
   struct ieee802_11_elems elems;
-  if (ieee802_11_parse_elems(request + 24, length - 24, &elems, 0) == ParseFailed ||
-      !elems.ssid || (elems.ssid_len && (elems.ssid_len != ap->ssidLength ||
-      memcmp(elems.ssid, ap->ssid, ap->ssidLength)))) return 0;
+  if (ieee802_11_parse_elems(request + 24, length - 24, &elems, 0) == ParseFailed || !elems.ssid)
+    return 0;
+  bool matchPrimary = elems.ssid_len == ap->ssidLength && !memcmp(elems.ssid, ap->ssid, ap->ssidLength);
+  bool matchExtra = opts && opts->hasExtraBss && elems.ssid_len == opts->extraSsidLen &&
+                    !memcmp(elems.ssid, opts->extraSsid, opts->extraSsidLen);
+  if (elems.ssid_len && !matchPrimary && !matchExtra) return 0;
+  struct ApBeaconOpts prOpts = {0};
+  if (opts) { prOpts = *opts; prOpts.isProbeResp = true; }
   memset(buffer, 0, 4096);
   uint8_t *frame = buffer + 40;
   static const uint8_t zero[3] = {0};
-  size_t size = apBeaconTimEx(frame, ap, 0, zero, NULL, csa);
+  size_t size = apBeaconTimExOpts(frame, ap, 0, zero, NULL, csa, opts ? &prOpts : NULL);
   if (!size) return 0;
   frame[0] = 0x50; memcpy(frame + 4, request + 10, 6);
   for (size_t offset = 36; offset + 2 <= size; offset += frame[offset + 1] + 2) {
@@ -10768,6 +10785,12 @@ static size_t apProbeReply(const struct Beacon *ap, const struct ApCsaState *csa
   }
   txDescriptor(buffer, size, ap->channel, 18);
   return size + 40;
+}
+
+__attribute__((unused))
+static size_t apProbeReply(const struct Beacon *ap, const struct ApCsaState *csa,
+                            const uint8_t *request, size_t length, uint8_t buffer[4096]) {
+  return apProbeReplyEx(ap, csa, NULL, request, length, buffer);
 }
 
 #define T2U_AP_RADIO
@@ -11347,7 +11370,7 @@ static void printUsage(FILE *stream, const char *program) {
   fputs("fw40-rate-test FILE SSID 36..48|149..161 requests firmware-controlled HT40 MCS0..7 with RSSI feedback\n", stream);
   fputs("Global flags: --json (NDJSON telemetry), --mac random|XX:XX:XX:XX:XX:XX (custom MAC), --passphrase-fd N (pipe/socketpair secret input), --hw-crypto (HW AES CAM)\n", stream);
   fputs("Sidecar flags (STA session commands only): --monitor-pcap PATH (DLT 127 Radiotap pcap of STA RX + EAPOL/SW TX, O_CREAT|O_TRUNC|O_NOFOLLOW 0600; never '-') and --keylog PATH (0600 Wireshark 80211_keys UAT file with own-session PMK)\n", stream);
-  fputs("AP flags (ap-local/ap-test/ap-share-test/p2p-go): --ap-width 20|40|40+|40-|80 (5G VHT80=433Mbps), --open, --wpa3, --wpa2-wpa3, --pmf optional|required|off, --csa SECONDS:CHANNEL (announce IE 37 and switch), --hw-crypto, --mac\n", stream);
+  fputs("AP flags (ap-local/ap-test/ap-share-test/p2p-go): --ap-width 20|40|40+|40-|80 (5G VHT80=433Mbps), --acs (or channel 'auto'), --open, --owe, --owe-transition HIDDEN_SSID, --extra-ssid NAME, --sta-rate-limit KBPS, --wds, --wpa3, --wpa2-wpa3, --pmf optional|required|off, --csa SECONDS:CHANNEL (announce IE 37 and switch), --dhcp-range START-END, --dhcp-lease SEC, --dhcp-dns IP, --hw-crypto, --mac\n", stream);
   fputs("Association commands accept --bssid MAC, --open (open Wi-Fi), --wpa3 (SAE), --owe (RFC 8110 Enhanced Open), --pmf optional|required|off, --hw-crypto (HW AES CAM), and 802.1X: --eap peap|ttls|tls --identity USER [--anon-identity ID] [--ca-cert PATH|--no-ca-verify] [--client-cert PATH --private-key PATH] [--phase2 STR]\n", stream);
   fputs("Tunnel/connect commands also accept --default-route (split /1 IPv4+IPv6 default route) and --dns auto|IP1[,IP2] (session-scoped macOS DNS)\n", stream);
   fputs("ibss FILE SSID CHANNEL [SECONDS]: start an IEEE 802.11 IBSS (Ad-Hoc) network (192.168.78.1 ARP/ICMP responder)\n", stream);
@@ -11428,6 +11451,34 @@ int main(int argc, char **argv) {
         apCfg.transitionMode = true; i++;
       } else if (!endFlags && !strcmp(argv[i], "--csa")) {
         if (i + 1 >= argc || !parseCsaSpec(argv[i + 1], &apCfg.csaAfter, &apCfg.csaChannel)) return 2;
+        i += 2;
+      } else if (!endFlags && !strcmp(argv[i], "--acs")) {
+        apCfg.acsMode = true; i++;
+      } else if (!endFlags && !strcmp(argv[i], "--wds")) {
+        apCfg.wdsMode = true; i++;
+      } else if (!endFlags && !strcmp(argv[i], "--owe-transition")) {
+        if (i + 1 >= argc || !argv[i + 1][0] || strlen(argv[i + 1]) > 32) return 2;
+        snprintf(apCfg.oweTransitionSsid, sizeof(apCfg.oweTransitionSsid), "%s", argv[i + 1]);
+        i += 2;
+      } else if (!endFlags && !strcmp(argv[i], "--extra-ssid")) {
+        if (i + 1 >= argc || !argv[i + 1][0] || strlen(argv[i + 1]) > 32) return 2;
+        snprintf(apCfg.extraSsid, sizeof(apCfg.extraSsid), "%s", argv[i + 1]);
+        i += 2;
+      } else if (!endFlags && !strcmp(argv[i], "--sta-rate-limit")) {
+        if (i + 1 >= argc || !argv[i + 1][0] || argv[i + 1][0] < '0' || argv[i + 1][0] > '9') return 2;
+        char *end; unsigned long kbps = strtoul(argv[i + 1], &end, 10);
+        if (*end || kbps > 1000000ul) return 2;
+        apCfg.staRateLimitKbps = (unsigned)kbps; i += 2;
+      } else if (!endFlags && !strcmp(argv[i], "--dhcp-range")) {
+        if (i + 1 >= argc || !parseDhcpRange(argv[i + 1], &apCfg.dhcpStart, &apCfg.dhcpEnd)) return 2;
+        i += 2;
+      } else if (!endFlags && !strcmp(argv[i], "--dhcp-lease")) {
+        if (i + 1 >= argc || !argv[i + 1][0] || argv[i + 1][0] < '0' || argv[i + 1][0] > '9') return 2;
+        char *end; unsigned long sec = strtoul(argv[i + 1], &end, 10);
+        if (*end || sec < 30 || sec > 604800ul) return 2;
+        apCfg.dhcpLeaseSec = (unsigned)sec; i += 2;
+      } else if (!endFlags && !strcmp(argv[i], "--dhcp-dns")) {
+        if (i + 1 >= argc || !parseIpv4Addr(argv[i + 1], &apCfg.dhcpDns)) return 2;
         i += 2;
       } else if (!endFlags && !strcmp(argv[i], "--dfs-client")) {
         dfsClientOptIn = true; i++;
@@ -11804,6 +11855,9 @@ int main(int argc, char **argv) {
   unsigned calibrationChannel = 0;
   if (directInject) {
     calibrationChannel = (unsigned)strtoul(argv[3], NULL, 10);
+  } else if (apTestMode && !strcmp(argv[4], "auto")) {
+    apCfg.acsMode = true;
+    calibrationChannel = 0;
   } else if (calibrate && !(autoTest && !strcmp(argv[4], "auto"))) {
     char *end;
     unsigned long channel = strtoul(argv[4], &end, 10);
@@ -11824,25 +11878,36 @@ int main(int argc, char **argv) {
   if (ssid && (!strlen(ssid) || strlen(ssid) > 32)) return 2;
   if (modesCfg.p2pGo && (!ssid || strlen(ssid) > 22)) return 2; // DIRECT-XX- (10B) + <=22B <= 32B.
   if (monitoring && jsonOutput && !strcmp(argv[5], "-")) return 2; // Keep PCAP pipe binary-clean.
+  bool anyAdvApFlag = apCfg.acsMode || apCfg.wdsMode || apCfg.oweTransitionSsid[0] ||
+                      apCfg.extraSsid[0] || apCfg.staRateLimitKbps ||
+                      apCfg.dhcpStart || apCfg.dhcpEnd || apCfg.dhcpLeaseSec || apCfg.dhcpDns;
+  bool anyDhcpFlag = apCfg.dhcpStart || apCfg.dhcpEnd || apCfg.dhcpLeaseSec || apCfg.dhcpDns;
   if (apTestMode) {
     apCfg.openMode = secCfg.openMode;
     apCfg.wpa3Mode = secCfg.wpa3Mode;
-    if (apCfg.openMode && (apCfg.wpa3Mode || apCfg.transitionMode)) return 2;
+    apCfg.oweMode = secCfg.oweMode;
+    if (apCfg.openMode && (apCfg.wpa3Mode || apCfg.transitionMode || apCfg.oweMode)) return 2;
     if (apCfg.openMode && secCfg.pmfExplicit && secCfg.pmfMode != PMF_OFF) return 2;
-    if ((apCfg.wpa3Mode || apCfg.transitionMode) && secCfg.pmfExplicit && secCfg.pmfMode == PMF_OFF) return 2;
+    if ((apCfg.wpa3Mode || apCfg.transitionMode || apCfg.oweMode) && secCfg.pmfExplicit && secCfg.pmfMode == PMF_OFF) return 2;
     if (apCfg.wpa3Mode && apCfg.transitionMode) return 2;
-    if (apCfg.width == 80 && band24(calibrationChannel)) return 2;
-    if (apCfg.width > 20) {
+    if (apCfg.oweMode && (apCfg.wpa3Mode || apCfg.transitionMode)) return 2;
+    if (apCfg.oweTransitionSsid[0] && !apCfg.openMode && !apCfg.oweMode) return 2;
+    if (apCfg.oweTransitionSsid[0] && ssid && !strcmp(apCfg.oweTransitionSsid, ssid)) return 2;
+    if (apCfg.extraSsid[0] && ssid && !strcmp(apCfg.extraSsid, ssid)) return 2;
+    if (anyDhcpFlag && apShareMode) return 2;
+    if (apCfg.width == 80 && calibrationChannel && band24(calibrationChannel)) return 2;
+    if (apCfg.width > 20 && calibrationChannel) {
       unsigned cc, cs;
       if (!capturePlanEx(calibrationChannel, apCfg.width, apCfg.secondaryDir, &cc, &cs)) return 2;
     }
     if (apCfg.csaChannel) {
       unsigned cc, cs;
-      if (apCfg.csaChannel == calibrationChannel ||
-          band24(apCfg.csaChannel) != band24(calibrationChannel) ||
-          (apCfg.width > 20 && !capturePlanEx(apCfg.csaChannel, apCfg.width, apCfg.secondaryDir, &cc, &cs))) return 2;
+      if (calibrationChannel &&
+          (apCfg.csaChannel == calibrationChannel ||
+           band24(apCfg.csaChannel) != band24(calibrationChannel))) return 2;
+      if (apCfg.width > 20 && !capturePlanEx(apCfg.csaChannel, apCfg.width, apCfg.secondaryDir, &cc, &cs)) return 2;
     }
-  } else if (apCfg.width != 20 || apCfg.transitionMode || apCfg.csaAfter || apCfg.csaChannel) {
+  } else if (apCfg.width != 20 || apCfg.transitionMode || apCfg.csaAfter || apCfg.csaChannel || anyAdvApFlag) {
     return 2;
   }
   if ((tunnel.defaultRoute || tunnel.dnsSpec[0]) && !tunnelMode) return 2;
@@ -11856,7 +11921,7 @@ int main(int argc, char **argv) {
     }
   }
   if ((bssidSelected || anySecFlag) && ((!apTestMode && (directInject || monInject || modesCfg.ibss || modesCfg.p2pScan || !calibrate || !ssid)) ||
-      (apTestMode && (bssidSelected || secCfg.oweMode || secCfg.eapMode != EAP_MODE_NONE)))) return 2;
+      (apTestMode && (bssidSelected || secCfg.eapMode != EAP_MODE_NONE)))) return 2;
   bool firmware = (argc == 3 && strcmp(argv[1], "firmware-test") == 0) || scan;
   bool shutdownOnly = argc == 2 && !strcmp(argv[1], "power-off");
   if (!firmware && !shutdownOnly && (argc != 2 || (strcmp(argv[1], "probe") != 0 &&

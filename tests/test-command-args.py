@@ -705,11 +705,40 @@ class CommandArgs(unittest.TestCase):
                 ["wpa-test", "unused", "OweNet", "36", "--owe", "--wpa3"],
                 ["wpa-test", "unused", "OweNet", "36", "--owe", "--pmf", "off"],
                 ["wpa-test", "unused", "OweNet", "36", "--owe", "--eap", "peap", "--identity", "a"],
-                ["ap-test", "unused", "OweAp", "36", "--owe"],
+                ["ap-test", "unused", "OweAp", "36", "--owe", "--open"],
+                ["ap-local", "unused", "OweAp", "36", "--owe", "--pmf", "off"],
+                ["ap-local", "unused", "OweAp", "36", "--owe", "--wpa3"],
+                ["ap-local", "unused", "OweAp", "36", "--owe-transition", "HiddenOwe"],
+                ["ap-local", "unused", "OweAp", "36", "--open", "--owe-transition", "OweAp"],
+                ["ap-local", "unused", "MyAP", "36", "--extra-ssid", "MyAP"],
+                ["ap-local", "unused", "MyAP", "36", "--sta-rate-limit", "1000001"],
+                ["ap-local", "unused", "MyAP", "36", "--dhcp-range", "192.168.77.1-192.168.77.10"],
+                ["ap-local", "unused", "MyAP", "36", "--dhcp-range", "192.168.77.20-192.168.77.10"],
+                ["ap-local", "unused", "MyAP", "36", "--dhcp-lease", "29"],
+                ["ap-local", "unused", "MyAP", "36", "--dhcp-dns", "255.255.255.255"],
+                ["ap-share-test", "unused", "MyAP", "36", "3", "--dhcp-dns", "1.1.1.1"],
+                ["wpa-test", "unused", "TestNet", "36", "--acs"],
+                ["wpa-test", "unused", "TestNet", "36", "--wds"],
+                ["wpa-test", "unused", "TestNet", "36", "--extra-ssid", "Guest"],
+                ["wpa-test", "unused", "TestNet", "36", "--sta-rate-limit", "100"],
+                ["ap-local", "unused", "MyAP", "auto", "--ap-width", "80", "--csa", "10:52"],
             ):
                 result = subprocess.run([root / "build" / binary, *args],
                     stdin=subprocess.DEVNULL, capture_output=True, timeout=3)
                 self.assertEqual(result.returncode, 2, (binary, args))
+                self.assertNotIn(b"interface_claimed", result.stdout)
+            # Valid advanced AP flags pass CLI parsing and reach libusb open (never exit 2).
+            for args in (
+                ["ap-test", "unused", "OweAp", "36", "--owe"],
+                ["ap-local", "unused", "OweAp", "auto", "--owe", "--ap-width", "80"],
+                ["ap-local", "unused", "OpenAp", "36", "--open", "--owe-transition", "HiddenOwe"],
+                ["ap-local", "unused", "MainAp", "36", "--open", "--extra-ssid", "GuestAp",
+                 "--sta-rate-limit", "2048", "--wds", "--dhcp-range", "192.168.77.10-192.168.77.50",
+                 "--dhcp-lease", "1200", "--dhcp-dns", "1.1.1.1", "--acs"],
+            ):
+                result = subprocess.run([root / "build" / binary, *args],
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=3)
+                self.assertNotEqual(result.returncode, 2, (binary, args, result.stderr))
                 self.assertNotIn(b"interface_claimed", result.stdout)
 
 
