@@ -46,6 +46,7 @@
 #include "rtl8821a-tables.h"
 #include "t2u_kvr.h"
 #include "t2u_csa.h"
+#include "t2u_phy_tune.h"
 
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 static volatile sig_atomic_t interrupted;
@@ -1407,6 +1408,9 @@ struct Beacon {
   bool vht, vht80; // VHT rates (needs ht40), at 80 MHz (needs vht). Firmware rate control only.
   bool hasSignal;
   int8_t signalDbm;
+  bool hasCountryMaxPower, hasPowerConstraint;
+  int8_t countryMaxPowerDbm;
+  uint8_t powerConstraintDb;
 };
 
 static bool matchesTarget(const struct Beacon *ap, const char *ssid, unsigned channel,
@@ -1475,6 +1479,7 @@ static bool htTarget(const struct Beacon *ap, bool shortGi) {
   unsigned center, side;
   int secDir = htSecondaryDir(ap);
   if (ap->ht40 && (!stationTxChannel(ap->channel) || !(ap->htCapabilities & 2) ||
+      (band24(ap->channel) && ((ap->htCapabilities & 0x4000u) || phyTuneCfg.obssIntolerant)) ||
       !secDir || !capturePlanEx(ap->channel, 40, secDir, &center, &side) ||
       (ap->htOperation[1] & 7) != (side == 2 ? 5 : 7))) return false;
   if (ap->vht ? !vhtTarget(ap) : ap->vht80) return false;
@@ -1587,8 +1592,11 @@ static int decodeBeacon(const uint8_t *frame, size_t size, struct Beacon *beacon
   beacon->capability = WPA_GET_LE16(frame + 34);
   memcpy(beacon->bssid, frame + 16, 6);
   bool hasSsid = false;
+  const uint8_t *countryBody = NULL;
+  size_t countryLen = 0;
+  size_t p = 36;
   size -= 4;
-  for (size_t p = 36; p < size;) {
+  for (; p < size;) {
     if (size - p < 2 || frame[p + 1] > size - p - 2) return -1;
     unsigned id = frame[p], n = frame[p + 1];
     if (id == 0) {
@@ -1607,6 +1615,14 @@ static int decodeBeacon(const uint8_t *frame, size_t size, struct Beacon *beacon
       if (n > sizeof(beacon->rates) - beacon->rateCount) return -1;
       memcpy(beacon->rates + beacon->rateCount, frame + p + 2, n);
       beacon->rateCount += n;
+    } else if (id == 7) {
+      if (!countryBody) { countryBody = frame + p + 2; countryLen = n; }
+    } else if (id == 32) {
+      uint8_t db = 0;
+      if (!beacon->hasPowerConstraint && phyTuneParsePowerConstraint(frame + p + 2, n, &db)) {
+        beacon->hasPowerConstraint = true;
+        beacon->powerConstraintDb = db;
+      }
     } else if (id == 48) {
       if (beacon->rsnLength) return -1;
       memcpy(beacon->rsn, frame + p, n + 2);
@@ -1623,6 +1639,13 @@ static int decodeBeacon(const uint8_t *frame, size_t size, struct Beacon *beacon
       if (decodeWmm(frame + p + 2, n, beacon)) return -1;
     }
     p += n + 2;
+  }
+  if (countryBody && beacon->channel) {
+    int8_t maxDbm = 0;
+    if (phyTuneParseCountryMaxPower(countryBody, countryLen, beacon->channel, &maxDbm)) {
+      beacon->hasCountryMaxPower = true;
+      beacon->countryMaxPowerDbm = maxDbm;
+    }
   }
   return hasSsid ? 0 : -1;
 }
@@ -1714,7 +1737,10 @@ static int ratePower(const struct Beacon *ap, unsigned rate, int index) {
   static const uint8_t extra2[] = {18,16,14,12, 18,18,16,16,14,12,10,8, 18,18,16,14,12,10,8,6};
   static const uint8_t extra5[] = {10,10,10,10,10,10,8,6, 10,10,10,10,10,8,6,4,2,0};
   if (band24(ap->channel)) {
-    if (rate >= COUNT(extra2)) return index > 63 ? 63 : index;
+    if (rate >= COUNT(extra2))
+      return phyTuneClampPowerIndex(index, ap->hasCountryMaxPower, ap->countryMaxPowerDbm,
+                                    ap->hasPowerConstraint, ap->powerConstraintDb,
+                                    phyTuneCfg.hasTxPowerCap, phyTuneCfg.txPowerCapDbm);
     unsigned add = extra2[rate];
     unsigned cap = rate < 4 ? (ap->channel == 13 ? 6 : 8) :
       rate < 12 ? (ap->channel <= 2 || (ap->channel >= 9 && ap->channel <= 11) ? 10 :
@@ -1736,7 +1762,9 @@ static int ratePower(const struct Beacon *ap, unsigned rate, int index) {
       rate >= 44 && ap->vht80 ? (ap->channel <= 48 ? 2 : 8) : ap->ht40 && ap->channel < 44 && rate >= 12 ? 6 : 10;
     index += (int)(add > cap ? cap : add);
   }
-  return index > 63 ? 63 : index;
+  return phyTuneClampPowerIndex(index, ap->hasCountryMaxPower, ap->countryMaxPowerDbm,
+                                ap->hasPowerConstraint, ap->powerConstraintDb,
+                                phyTuneCfg.hasTxPowerCap, phyTuneCfg.txPowerCapDbm);
 }
 
 static bool selectApSecurity(const struct Beacon *ap, int *outAkm, unsigned *outMfp, bool *outH2e);
@@ -1967,6 +1995,7 @@ static size_t managementFrame(uint8_t buffer[512], const struct Beacon *ap,
         ht[2] |= 0x42; ht[15] = 150;
         if (band24(ap->channel) && (ap->htCapabilities & 0x1000)) ht[3] |= 0x10; // DSSSCCK40.
       }
+      if (phyTuneCfg.obssIntolerant && band24(ap->channel)) ht[3] |= 0x40; // 40 MHz Intolerant.
       memcpy(frame + length, ht, sizeof(ht)); length += sizeof(ht);
       if (ap->vht) { // 3895-byte MPDU, 64 KB A-MPDU, 1SS RX STBC, one stream MCS0..9 (390 Mbit/s long GI).
         uint8_t vht[14] = {191,12,0,0x01,0x80,1,0xfe,0xff,0x86,1,0xfe,0xff,0x86,1};
@@ -2150,6 +2179,10 @@ struct WpaSession {
   uint64_t txPn, rxPn[5][17], igtkIpn[2], mgmtTxPn, mgmtRxPn; // QoS TIDs 0..15, non-QoS slot 16.
   uint8_t saQueryReply[128];
   size_t saQueryReplyLen;
+  uint8_t tpcReply[64];
+  size_t tpcReplyLen;
+  int8_t tpcTxPowerDbm;
+  struct PhyFrameStats phyStats;
   struct {
     uint8_t key[16];
     uint64_t rxPn[17], installedAt;
@@ -2245,6 +2278,7 @@ static void observeTxReport(struct WpaSession *w, const struct RxRecord *rx) {
   w->txReportPending &= ~bit;
   if (status == 1) w->txAcked++;
   else w->txNoAck++;
+  phyStatsObserveTxReport(&w->phyStats, status == 1, rx->frame[4] & 0x3fu);
   unsigned slot = token >> 2;
   unsigned serial = w->txReportSeq[slot] ? w->txReportSeq[slot] : slot;
   if (!w->ap->htAdaptive || !w->ap->htEnabled || w->state != WPA_COMPLETED ||
@@ -2715,13 +2749,22 @@ static size_t ccmpEncryptFrame(struct WpaSession *w, const uint8_t dest[6],
         WPA_PUT_LE32(buffer + 12, WPA_GET_LE32(buffer + 12) | (uint32_t)w->txBa.pairs << 17);
         w->baStats.txMpdus++;
       }
-      if (aggregate || w->activeProtection) {
-        // USE_RTS at 6M, not rtw88's 24M: on a weak HT20 link, aggregates without it carried
-        // about 30% fewer frames, little better than no aggregation. Applies to VHT too.
-        WPA_PUT_LE32(buffer + 12, WPA_GET_LE32(buffer + 12) | 1u << 12);
-        WPA_PUT_LE32(buffer + 16, WPA_GET_LE32(buffer + 16) | 4u << 24);
-        WPA_PUT_LE32(buffer + 20, WPA_GET_LE32(buffer + 20) | 1u << 12);
+      phyTuneApplyDescLdpc(
+        phyTuneTxLdpcActive(phyTuneCfg.txLdpc, w->ap->htEnabled, vht,
+                            w->ap->hasHt, w->ap->htCapabilities, w->ap->vhtCapabilities),
+        buffer);
+      bool needProt = aggregate || w->activeProtection ||
+        phyTuneNeedsRts(phyTuneCfg.rtsThreshold, mpduLength, !(dest[0] & 1));
+      if (needProt) {
+        // USE_RTS (or optional CTS-to-self) at 6M: on a weak HT20 link, aggregates without
+        // protection carried about 30% fewer frames. Applies to VHT too.
+        phyTuneApplyProtection(buffer, true, phyTuneCfg.ctsToSelf);
       }
+    } else {
+      phyTuneApplyCckShortPreamble(buffer, phyTuneCfg.shortPreamble, w->ap->channel,
+                                   w->ap->capability);
+      if (phyTuneNeedsRts(phyTuneCfg.rtsThreshold, mpduLength, !(dest[0] & 1)))
+        phyTuneApplyProtection(buffer, true, phyTuneCfg.ctsToSelf);
     }
     txChecksum(buffer);
   }
@@ -3077,6 +3120,14 @@ static size_t receiveWpa(struct WpaSession *w, const uint8_t *frame, size_t leng
       w->edcaDirty = true;
     }
     w->activeProtection = beacon.htOperation[2] & 3;
+    if (beacon.hasCountryMaxPower || beacon.hasPowerConstraint) {
+      int clamped = phyTuneClampPowerIndex((int)w->tpcTxPowerDbm * 2,
+                                           beacon.hasCountryMaxPower, beacon.countryMaxPowerDbm,
+                                           beacon.hasPowerConstraint, beacon.powerConstraintDb,
+                                           phyTuneCfg.hasTxPowerCap, phyTuneCfg.txPowerCapDbm);
+      if (clamped >= 0 && clamped / 2 < w->tpcTxPowerDbm)
+        w->tpcTxPowerDbm = (int8_t)(clamped / 2);
+    }
     if (w->dfsBeaconWait && (!beacon.channel || beacon.channel == w->ap->channel))
       w->dfsBeaconReady = true;
     w->lastLinkMs = now; w->linkBeacons++;
@@ -3139,6 +3190,11 @@ static size_t receiveWpa(struct WpaSession *w, const uint8_t *frame, size_t leng
                 now != UINT64_MAX) {
               staCsaObserve(&w->csa, csaMode, csaCh, csaCount, apWidth(w->ap), htSecondaryDir(w->ap), now);
             }
+          } else if (decMgmt[24] == 0 && decMgmt[25] == WLAN_SM_ACTION_TPC_REQUEST) {
+            uint8_t token = 0;
+            if (phyTuneParseTpcRequest(decMgmt, decLen, w->own, w->ap->bssid, &token))
+              w->tpcReplyLen = phyTuneBuildTpcReportFrame(w->tpcReply, w->own, w->ap->bssid,
+                                                          token, w->tpcTxPowerDbm, 0);
           } else if (decMgmt[24] == 8 && decMgmt[25] == 0) (void)queueSaQueryResponse(w, decMgmt, decLen);
           else if (decMgmt[24] == 3) receiveBlockAck(w, decMgmt, decLen);
           else receiveKvrAction(w, decMgmt, decLen);
@@ -3147,18 +3203,24 @@ static size_t receiveWpa(struct WpaSession *w, const uint8_t *frame, size_t leng
       }
       return 0;
     }
-    // Spectrum Management CSA Action (category 0, action 4 = WLAN_ACTION_SPECTRUM_MGMT,
-    // action code 4 per IEEE 802.11 Table 9-356). Protected CSA was handled above.
-    if (frame[24] == 0 && frame[25] == 4) {
-      const uint8_t *body = NULL; size_t bodyLen = 0;
-      uint8_t csaMode = 0, csaCh = 0, csaCount = 0;
-      // Unprotected robust Spectrum Management action is dropped when PMF is active.
-      if (!(w->pmfActive && w->keySet[4]) &&
-          staCsaValidAction(frame, length, w->own, w->ap->bssid, false, &body, &bodyLen) &&
-          staCsaParseIe(body, bodyLen, &csaMode, &csaCh, &csaCount) == 1 &&
-          staCsaChannelAllowed(w->ap->channel, csaCh) && stationTxChannel(csaCh) &&
-          now != UINT64_MAX) {
-        staCsaObserve(&w->csa, csaMode, csaCh, csaCount, apWidth(w->ap), htSecondaryDir(w->ap), now);
+    // Spectrum Management CSA/TPC Actions (category 0). Protected actions were handled above.
+    if (frame[24] == 0 && (frame[25] == 4 || frame[25] == WLAN_SM_ACTION_TPC_REQUEST)) {
+      if (!(w->pmfActive && w->keySet[4])) {
+        if (frame[25] == 4) {
+          const uint8_t *body = NULL; size_t bodyLen = 0;
+          uint8_t csaMode = 0, csaCh = 0, csaCount = 0;
+          if (staCsaValidAction(frame, length, w->own, w->ap->bssid, false, &body, &bodyLen) &&
+              staCsaParseIe(body, bodyLen, &csaMode, &csaCh, &csaCount) == 1 &&
+              staCsaChannelAllowed(w->ap->channel, csaCh) && stationTxChannel(csaCh) &&
+              now != UINT64_MAX) {
+            staCsaObserve(&w->csa, csaMode, csaCh, csaCount, apWidth(w->ap), htSecondaryDir(w->ap), now);
+          }
+        } else {
+          uint8_t token = 0;
+          if (phyTuneParseTpcRequest(frame, length, w->own, w->ap->bssid, &token))
+            w->tpcReplyLen = phyTuneBuildTpcReportFrame(w->tpcReply, w->own, w->ap->bssid,
+                                                        token, w->tpcTxPowerDbm, 0);
+        }
       }
       return 0;
     }
@@ -3200,6 +3262,8 @@ consumed:
 
 static size_t receiveManaged(struct WpaSession *w, const struct RxRecord *rx, uint8_t plain[4096]) {
   if (rx->icvError && w->hwCryptoActive) return 0;
+  if (!rx->bad && !rx->c2h && rx->length >= 10)
+    phyStatsObserveRx(&w->phyStats, rx->frame[0], rx->rate, rx->bandwidth);
   unsigned beacons = w->linkBeacons;
   w->rxHwDecrypted = w->hwCryptoActive && rx->hwDecrypted && rx->encType == 4 && !rx->icvError;
   size_t length = receiveWpa(w, rx->frame, rx->length, plain);
@@ -6884,10 +6948,13 @@ done:
   return rc;
 }
 
+#define T2U_PHY_TUNE_INTEGRATION
+#include "t2u_phy_tune.h"
+
 static int securitySelftest(void);
 static int monTxSelftest(void);
 static int selftest(void) {
-  if (csaSelftest()) return 1;
+  if (csaSelftest() || phyTuneSelftest()) return 1;
   // Verify DFS 40/80 capture geometry and DFS TX power policy.
   unsigned dc, ds;
   if (!capturePlanEx(52, 80, 0, &dc, &ds) || dc != 58 || ds != 0xa4 ||
@@ -8872,6 +8939,24 @@ static int flushEapol(libusb_device_handle *usb, struct WpaSession *w) {
     size_t n = w->saQueryReplyLen;
     w->saQueryReplyLen = 0;
     TRY(transmitFrame(usb, 0x09, w->saQueryReply, n));
+    phyStatsObserveTxDesc(&w->phyStats, w->saQueryReply, w->saQueryReply[40]);
+  }
+  if (w->tpcReplyLen) {
+    size_t n = w->tpcReplyLen;
+    w->tpcReplyLen = 0;
+    if (w->pmfActive && w->keySet[4]) {
+      uint8_t enc[4096];
+      size_t encLen = ccmpMgmtEncrypt(w, w->tpcReply, n, enc, 18);
+      if (!encLen) return LIBUSB_ERROR_IO;
+      TRY(transmitFrame(usb, 0x09, enc, encLen));
+      phyStatsObserveTxDesc(&w->phyStats, enc, enc[40]);
+    } else {
+      uint8_t pkt[128];
+      txDescriptor(pkt, n, w->ap->channel, 18);
+      memcpy(pkt + 40, w->tpcReply, n);
+      TRY(transmitFrame(usb, 0x09, pkt, 40 + n));
+      phyStatsObserveTxDesc(&w->phyStats, pkt, pkt[40]);
+    }
   }
   if (w->baReplyPending) { // Queued by the same received frame.
     w->baReplyPending = false;
@@ -8880,8 +8965,10 @@ static int flushEapol(libusb_device_handle *usb, struct WpaSession *w) {
       size_t n = ccmpMgmtEncrypt(w, w->baReply + 40, BA_FRAME - 40, enc, 18);
       if (!n) return LIBUSB_ERROR_IO;
       TRY(transmitFrame(usb, 0x09, enc, n));
+      phyStatsObserveTxDesc(&w->phyStats, enc, enc[40]);
     } else {
       TRY(transmitFrame(usb, 0x09, w->baReply, BA_FRAME));
+      phyStatsObserveTxDesc(&w->phyStats, w->baReply, w->baReply[40]);
     }
   }
   if (txBaRequest(w, now, request)) {
@@ -8890,12 +8977,16 @@ static int flushEapol(libusb_device_handle *usb, struct WpaSession *w) {
       size_t n = ccmpMgmtEncrypt(w, request + 40, BA_FRAME - 40, enc, 0);
       if (!n) return LIBUSB_ERROR_IO;
       TRY(transmitFrame(usb, 0x08, enc, n));
+      phyStatsObserveTxDesc(&w->phyStats, enc, enc[40]);
     } else {
       TRY(transmitFrame(usb, 0x08, request, BA_FRAME));
+      phyStatsObserveTxDesc(&w->phyStats, request, request[40]);
     }
   }
   if (!w->pendingLength) return 0;
   int result = transmitFrame(usb, 0x08, w->pending, w->pendingLength);
+  if (result == 0 && w->pendingLength > 40)
+    phyStatsObserveTxDesc(&w->phyStats, w->pending, w->pending[40]);
   if (result == 0 && sidecar.fd >= 0 && w->pendingLength > 40)
     (void)sidecarRecordTxMpdu(&sidecar, w->pending + 40, w->pendingLength - 40,
                               w->ap->channel, sidecarNowWallUs());
@@ -8922,6 +9013,7 @@ static int sendProtected(libusb_device_handle *usb, struct WpaSession *w,
   }
   int result = transmitFrame(usb, 0x08, buffer, total);
   if (result == 0) {
+    phyStatsObserveTxDesc(&w->phyStats, buffer, buffer[40]);
     if (w->ap->qosEnabled) w->qosSends++;
     if (sidecar.fd >= 0 && (w->open || !w->hwCryptoActive) && total > 40)
       (void)sidecarRecordTxMpdu(&sidecar, buffer + 40, total - 40,
@@ -8966,6 +9058,8 @@ static int txPendingFlush(libusb_device_handle *usb, struct WpaSession *w,
     ccmpEncrypt(w, p->dest, p->plain + 14, p->length - 14, 0, txPkt);
   forced_memzero(p, sizeof(*p));
   int result = txLen ? txBatchAppend(usb, b, txPkt, txLen) : LIBUSB_ERROR_OTHER;
+  if (result == 0 && txLen > 40)
+    phyStatsObserveTxDesc(&w->phyStats, txPkt, txPkt[40]);
   if (result == 0 && sidecar.fd >= 0 && (w->open || !w->hwCryptoActive) && txLen > 40)
     (void)sidecarRecordTxMpdu(&sidecar, txPkt + 40, txLen - 40,
                               w->ap->channel, sidecarNowWallUs());
@@ -8984,6 +9078,8 @@ static int txQueuePayload(libusb_device_handle *usb, struct WpaSession *w,
   size_t txLen = ccmpEncrypt(w, dest, payload, length, w->ap->qosEnabled ? 0 : -1, txPkt);
   if (!txLen) { forced_memzero(txPkt, sizeof(txPkt)); return LIBUSB_ERROR_OTHER; }
   result = txBatchAppend(usb, b, txPkt, txLen);
+  if (result == 0 && txLen > 40)
+    phyStatsObserveTxDesc(&w->phyStats, txPkt, txPkt[40]);
   if (result == 0 && sidecar.fd >= 0 && (w->open || !w->hwCryptoActive) && txLen > 40)
     (void)sidecarRecordTxMpdu(&sidecar, txPkt + 40, txLen - 40,
                               w->ap->channel, sidecarNowWallUs());
@@ -9653,6 +9749,15 @@ static int wpaTest(libusb_device_handle *usb, const struct Beacon *ap,
     goto done;
   }
   w.firmwareBox = firmwareBox;
+  {
+    int tpcBase = staTxPower(efuse, ap->channel,
+                             ap->vht80 ? POWER_VHT80 : ap->ht40 ? POWER_HT40 :
+                             ap->htEnabled ? POWER_HT20 : POWER_OFDM);
+    if (tpcBase >= 0) {
+      int tpcIdx = ratePower(ap, ap->vht ? 44 : ap->htEnabled ? 12 : 4, tpcBase);
+      if (tpcIdx >= 0) w.tpcTxPowerDbm = (int8_t)(tpcIdx / 2);
+    }
+  }
   result = managedReceiveFilter(usb, dataMode == 3 && !tunnel.remote, ap->vht);
   if (result < 0) goto done;
   result = writeReg(usb, 0x6a4, 2, 0xffff);
@@ -9776,6 +9881,7 @@ done:
              w.firmwareRateReports, w.firmwareRate, w.firmwareSgi, w.firmwareBandwidth);
     else puts("Firmware RA selection: unobserved; requested rate mask is not observed transmit rate");
   }
+  phyStatsPrintSummary(&w.phyStats, jsonOutput);
   if (result == LIBUSB_ERROR_ACCESS && w.failure) result = w.failure;
   stopWpa(&w);
   eloop_destroy();
@@ -9880,7 +9986,7 @@ static int joinTest(libusb_device_handle *usb, const uint8_t efuse[512], const s
   TRY(writeReg(usb, 0x63a, 2, 0x100a));
   TRY(writeReg(usb, 0x514, 4, 0x100a100a));
   TRY(writeReg(usb, 0x51b, 1, (ap->capability & 0x400) ? 9 : 20));
-  TRY(writeReg(usb, 0x42a, 2, 0x3030)); // rtw88: 48 hardware retries; three bounded software attempts.
+  TRY(writeReg(usb, 0x42a, 2, phyTuneRetryReg())); // rtw88 default 0x3030 (48 retries); --retry-limit overrides.
   TRY(writeReg(usb, 0x508, 4, 0x005ea42b));
   TRY(writeReg(usb, 0x50c, 4, 0x0000a44f));
   TRY(writeReg(usb, 0x504, 4, 0x005ea324));
@@ -10041,6 +10147,11 @@ static int joinTest(libusb_device_handle *usb, const uint8_t efuse[512], const s
         // rtw88 stations set EN_BCN_FUNCTION. Without it the firmware never adapts the rate:
         // every frame starts at MCS7 and is retried down. The beacon queue stays paused.
         result = updateReg(usb, 0x550, 1, 8, 8);
+        if (result == 0)
+          phyTuneApplyRaLdpc(
+            phyTuneTxLdpcActive(phyTuneCfg.txLdpc, ap->htEnabled, ap->vht,
+                                ap->hasHt, ap->htCapabilities, ap->vhtCapabilities),
+            command);
         if (result == 0) result = sendFirmwareCommand(usb, &firmwareBox, (const uint8_t[8]){1,1});
         if (result == 0) result = sendFirmwareCommand(usb, &firmwareBox, command);
       }
@@ -10148,7 +10259,11 @@ static int programStaTxPower(libusb_device_handle *usb, const uint8_t efuse[512]
   int vht = width == 80 ? staTxPower(efuse, channel, POWER_VHT80) : ht;
   if (cck < 0 || ofdm < 0 || ht < 0 || narrow < 0 || vht < 0) return LIBUSB_ERROR_NOT_SUPPORTED;
   struct Beacon profile = {.channel=(uint8_t)channel, .ht40=width >= 40,
-                           .vht=width >= 40 && !band24(channel), .vht80=width == 80};
+                           .vht=width >= 40 && !band24(channel), .vht80=width == 80,
+                           .hasCountryMaxPower=ap->hasCountryMaxPower,
+                           .countryMaxPowerDbm=ap->countryMaxPowerDbm,
+                           .hasPowerConstraint=ap->hasPowerConstraint,
+                           .powerConstraintDb=ap->powerConstraintDb};
   if (width == 40) profile.htOperation[1] = side ? (side == 2 ? 5 : 7) : ap->htOperation[1];
   if (width == 80 && vht < ht) ht = vht;
   if (width >= 40 && ap->htFirmware && narrow < ht) ht = narrow;
@@ -10295,7 +10410,13 @@ static int serviceStaCsa(libusb_device_handle *usb, const uint8_t efuse[512],
     uint8_t command[8];
     if (!firmwareRaCommandDfs(target, width, targetAp.vht ? vhtRates(&targetAp) : 0,
                               sgiSupported(&targetAp), dfsClientOptIn, command)) result = LIBUSB_ERROR_NOT_SUPPORTED;
-    else result = sendFirmwareCommand(usb, w->firmwareBox, command);
+    else {
+      phyTuneApplyRaLdpc(
+        phyTuneTxLdpcActive(phyTuneCfg.txLdpc, targetAp.htEnabled, targetAp.vht,
+                            targetAp.hasHt, targetAp.htCapabilities, targetAp.vhtCapabilities),
+        command);
+      result = sendFirmwareCommand(usb, w->firmwareBox, command);
+    }
   }
   if (result < 0) {
     // Keep 0x522=0xff (w->csaPaused stays true) when retune or readback fails.
@@ -10698,7 +10819,7 @@ static int injectRadio(libusb_device_handle *usb, const uint8_t efuse[512], unsi
   TRY(writeReg(usb, 0x63a, 2, 0x100a));
   TRY(writeReg(usb, 0x514, 4, 0x100a100a));
   TRY(writeReg(usb, 0x51b, 1, band24(channel) ? 20 : 9));
-  TRY(writeReg(usb, 0x42a, 2, 0x3030));
+  TRY(writeReg(usb, 0x42a, 2, phyTuneRetryReg()));
   TRY(writeReg(usb, 0x508, 4, 0x005ea42b));
   TRY(writeReg(usb, 0x55c, 1, 0x50));
   TRY(writeReg(usb, 0x638, 1, 0x50));
@@ -11346,6 +11467,7 @@ static void printUsage(FILE *stream, const char *program) {
   fputs("ht40-auto-test FILE SSID 36..48|149..161 [MCS] uses ACK-guided HT40 rate selection (default initial MCS0)\n", stream);
   fputs("fw40-rate-test FILE SSID 36..48|149..161 requests firmware-controlled HT40 MCS0..7 with RSSI feedback\n", stream);
   fputs("Global flags: --json (NDJSON telemetry), --mac random|XX:XX:XX:XX:XX:XX (custom MAC), --passphrase-fd N (pipe/socketpair secret input), --hw-crypto (HW AES CAM)\n", stream);
+  fputs("PHY tuning flags: --tx-power-cap DBM (0..30, cap-down only), --rts-threshold N (0..2347), --cts-to-self, --retry-limit SHORT:LONG (1..63 each), --short-preamble, --tx-ldpc (gated on AP RX-LDPC), --obss-intolerant\n", stream);
   fputs("Sidecar flags (STA session commands only): --monitor-pcap PATH (DLT 127 Radiotap pcap of STA RX + EAPOL/SW TX, O_CREAT|O_TRUNC|O_NOFOLLOW 0600; never '-') and --keylog PATH (0600 Wireshark 80211_keys UAT file with own-session PMK)\n", stream);
   fputs("AP flags (ap-local/ap-test/ap-share-test/p2p-go): --ap-width 20|40|40+|40-|80 (5G VHT80=433Mbps), --open, --wpa3, --wpa2-wpa3, --pmf optional|required|off, --csa SECONDS:CHANNEL (announce IE 37 and switch), --hw-crypto, --mac\n", stream);
   fputs("Association commands accept --bssid MAC, --open (open Wi-Fi), --wpa3 (SAE), --owe (RFC 8110 Enhanced Open), --pmf optional|required|off, --hw-crypto (HW AES CAM), and 802.1X: --eap peap|ttls|tls --identity USER [--anon-identity ID] [--ca-cert PATH|--no-ca-verify] [--client-cert PATH --private-key PATH] [--phase2 STR]\n", stream);
@@ -11431,6 +11553,24 @@ int main(int argc, char **argv) {
         i += 2;
       } else if (!endFlags && !strcmp(argv[i], "--dfs-client")) {
         dfsClientOptIn = true; i++;
+      } else if (!endFlags && !strcmp(argv[i], "--tx-power-cap")) {
+        if (i + 1 >= argc || !phyTuneParseTxPowerCap(argv[i + 1], &phyTuneCfg.txPowerCapDbm)) return 2;
+        phyTuneCfg.hasTxPowerCap = true; i += 2;
+      } else if (!endFlags && !strcmp(argv[i], "--rts-threshold")) {
+        if (i + 1 >= argc || !phyTuneParseRtsThreshold(argv[i + 1], &phyTuneCfg.rtsThreshold)) return 2;
+        i += 2;
+      } else if (!endFlags && !strcmp(argv[i], "--cts-to-self")) {
+        phyTuneCfg.ctsToSelf = true; i++;
+      } else if (!endFlags && !strcmp(argv[i], "--retry-limit")) {
+        if (i + 1 >= argc || !phyTuneParseRetryLimit(argv[i + 1], &phyTuneCfg.shortRetryLimit,
+                                                     &phyTuneCfg.longRetryLimit)) return 2;
+        i += 2;
+      } else if (!endFlags && !strcmp(argv[i], "--short-preamble")) {
+        phyTuneCfg.shortPreamble = true; i++;
+      } else if (!endFlags && !strcmp(argv[i], "--tx-ldpc")) {
+        phyTuneCfg.txLdpc = true; i++;
+      } else if (!endFlags && !strcmp(argv[i], "--obss-intolerant")) {
+        phyTuneCfg.obssIntolerant = true; i++;
       } else {
         argv[out++] = argv[i++];
       }
@@ -11682,6 +11822,10 @@ int main(int argc, char **argv) {
     if (!capturePlanEx(monitor.channel, monitor.width, monitor.secondaryDir, &monitor.center, &monitor.subchannel)) return 2;
   }
   monitorOnly = monitoring || surveying;
+  if (monitorOnly && (phyTuneCfg.hasTxPowerCap || phyTuneCfg.rtsThreshold != PHY_RTS_THRESHOLD_MAX ||
+      phyTuneCfg.ctsToSelf || phyTuneCfg.shortRetryLimit != 0x30 || phyTuneCfg.longRetryLimit != 0x30 ||
+      phyTuneCfg.shortPreamble || phyTuneCfg.txLdpc || phyTuneCfg.obssIntolerant))
+    return 2;
   const char *monitorFilter = "";
   if (monitoring) {
     char *end;
