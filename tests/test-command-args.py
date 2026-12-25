@@ -824,6 +824,34 @@ class CommandArgs(unittest.TestCase):
                 self.assertEqual(res.returncode, 2, (binary, args))
                 self.assertNotIn(b"interface_claimed", res.stdout)
 
+    def test_wpa1_opt_in_arguments(self):
+        root = Path(__file__).resolve().parents[1]
+        for binary in ("t2u", "t2u-sanitized"):
+            for args in (
+                ["wpa-test", "unused", "OldNet", "6", "--wpa1", "--open"],
+                ["wpa-test", "unused", "OldNet", "6", "--wpa1", "--wpa3"],
+                ["wpa-test", "unused", "OldNet", "6", "--wpa1", "--owe"],
+                ["wpa-test", "unused", "OldNet", "6", "--wpa1", "--ft"],
+                ["wpa-test", "unused", "OldNet", "6", "--wpa1", "--pmf", "required"],
+                ["wpa-test", "unused", "OldNet", "6", "--wpa1", "--eap", "peap", "--identity", "alice"],
+                ["wpa-test", "unused", "OldNet", "6", "--wpa1", "--frag-threshold", "512"],
+                ["ap-test", "unused", "OldAp", "6", "--wpa1"],
+                ["ap-local", "unused", "OldAp", "6", "--wpa1"],
+                ["ap-share-test", "unused", "OldAp", "6", "3", "--wpa1"],
+                ["p2p-go", "unused", "OldGo", "6", "--wpa1"],
+                ["repeater", "unused", "UpNet", "LocalNet", "6", "--wpa1"],
+                ["ibss", "unused", "AdHoc", "6", "--wpa1"],
+            ):
+                res = subprocess.run([root / "build" / binary, *args],
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=3)
+                self.assertEqual(res.returncode, 2, (binary, args, res.stdout, res.stderr))
+                self.assertNotIn(b"interface_claimed", res.stdout)
+            res = subprocess.run([root / "build" / binary, "wpa-test", "unused", "OldNet", "6", "--wpa1"],
+                stdin=subprocess.DEVNULL, capture_output=True, start_new_session=True, timeout=3)
+            self.assertEqual(res.returncode, 1, (binary, res.stdout, res.stderr))
+            self.assertIn(b"WARNING: legacy WPA1-TKIP mode enabled by explicit --wpa1 opt-in", res.stdout)
+            self.assertNotIn(b"interface_claimed", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
