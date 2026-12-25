@@ -80,7 +80,7 @@ static struct {
   bool direct, ack;
 } injection;
 enum PmfMode { PMF_OPTIONAL = 0, PMF_REQUIRED = 1, PMF_OFF = 2 };
-enum EapMode { EAP_MODE_NONE = 0, EAP_MODE_PEAP = 1, EAP_MODE_TTLS = 2, EAP_MODE_TLS = 3 };
+enum EapMode { EAP_MODE_NONE = 0, EAP_MODE_PEAP = 1, EAP_MODE_TTLS = 2, EAP_MODE_TLS = 3, EAP_MODE_PWD = 4 };
 static struct SecurityConfig {
   bool openMode, wpa3Mode, oweMode, hasPassphrase, eapNoCaVerify, pmfExplicit;
   enum PmfMode pmfMode;
@@ -1388,6 +1388,8 @@ done:
   return result;
 }
 
+#include "t2u_tdls_anqp.h"
+
 struct Beacon {
   uint8_t bssid[6], ssid[32], ssidLength, channel, rates[32], rateCount, rsn[257], rsnxe[18];
   uint16_t capability, rsnLength, htCapabilities, vhtRxMap, vhtTxMap;
@@ -1396,6 +1398,7 @@ struct Beacon {
   uint8_t htAmpdu, htMcs[16], htOperation[22], vhtOperation[5], wmmAc[4][4], wmmQosInfo;
   bool privacy, open, saeH2e, hasCachedPmkid, hasHt, hasHtOperation, hasVht, hasVhtOperation, hasWmm, qosEnabled, htEnabled;
   uint8_t cachedPmkid[16];
+  struct AnqpBeaconInfo anqp;
   int selectedKeyMgmt;
   unsigned selectedMfp;
   bool txReports;
@@ -1624,6 +1627,7 @@ static int decodeBeacon(const uint8_t *frame, size_t size, struct Beacon *beacon
     }
     p += n + 2;
   }
+  if (hasSsid) anqpParseBeaconIes(frame + 36, size - 36, &beacon->anqp);
   return hasSsid ? 0 : -1;
 }
 
@@ -2192,6 +2196,7 @@ struct WpaSession {
     unsigned mpdus, held, timeouts, missing, late, discarded;
     unsigned txRequests, txAccepted, txEnded, txMpdus;
   } baStats;
+  struct TdlsPeer tdls;
 };
 static void observePeerSignal(struct WpaSession *w, const struct RxRecord *rx,
                               bool accepted, uint64_t now) {
@@ -2514,6 +2519,7 @@ static int startWpa(struct WpaSession *w, const struct Beacon *ap, const uint8_t
   if ((akm == WPA_KEY_MGMT_IEEE8021X || akm == WPA_KEY_MGMT_IEEE8021X_SHA256) &&
       !(pmk && ap->hasCachedPmkid) && startEapolSupplicant(w)) goto fail;
   wpa_sm_notify_assoc(w->sm, ap->bssid);
+  tdlsInitSession(w);
   return 0;
 fail:
   stopEapolSupplicant(w);
@@ -2739,6 +2745,9 @@ static size_t ccmpEncryptAmsdu(struct WpaSession *w, const struct TxPending *p, 
 }
 
 #include "t2u_hwaccel.h"
+#define T2U_TDLS_ANQP_DATA
+#include "t2u_tdls_anqp.h"
+#undef T2U_TDLS_ANQP_DATA
 
 static int wpaQueue(void *ctx, const uint8_t *dest, uint16_t proto,
                     const uint8_t *data, size_t length) {
@@ -3163,28 +3172,47 @@ static size_t receiveWpa(struct WpaSession *w, const uint8_t *frame, size_t leng
       return 0;
     }
     if (w->pmfActive && w->keySet[4] && isRobustActionCategory(frame[24])) return 0;
+    if (frame[24] == WLAN_ACTION_PUBLIC && frame[25] == WLAN_TDLS_DISCOVERY_RESPONSE) {
+      (void)tdlsHandleDiscoveryResp(w, frame, length);
+      return 0;
+    }
     receiveKvrAction(w, frame, length);
     receiveBlockAck(w, frame, length);
     return 0;
   }
-  const uint8_t *eapol = NULL;
-  size_t eapolLength = w->open ? 0 : eapolPayload(frame, length, w->own, w->ap->bssid, &eapol);
+  bool directTdls = false;
   size_t dataLength = 0;
+  const uint8_t *eapol = NULL;
+  size_t eapolLength = 0;
   enum frame_encryption encrypted = FRAME_NOT_ENCRYPTED;
-  if (!eapolLength) {
-    dataLength = w->rxHwDecrypted ? ccmpHwDecrypt(w, frame, length, false, plain) :
-                 ccmpDecrypt(w, frame, length, plain);
-    if (dataLength) w->lastLinkMs = now;
-    if (dataLength && frame[0] == 0x88 && (frame[24] & 0x80)) {
-      if (w->state == WPA_COMPLETED) return dataLength; // splitMsdu validates before delivery.
-      goto consumed;
+  if (w->tdls.active && w->tdls.tpkSet && !w->open && length >= 47 &&
+      frame[0] == 0x88 && (frame[1] & 0x47) == 0x40) {
+    dataLength = tdlsDecryptDirect(w, &w->tdls, frame, length, plain);
+    if (!dataLength) return 0;
+    directTdls = true;
+    w->lastLinkMs = now;
+  } else {
+    eapolLength = w->open ? 0 : eapolPayload(frame, length, w->own, w->ap->bssid, &eapol);
+    if (!eapolLength) {
+      dataLength = w->rxHwDecrypted ? ccmpHwDecrypt(w, frame, length, false, plain) :
+                   ccmpDecrypt(w, frame, length, plain);
+      if (dataLength) w->lastLinkMs = now;
+      if (dataLength && frame[0] == 0x88 && (frame[24] & 0x80)) {
+        if (w->state == WPA_COMPLETED) return dataLength; // splitMsdu validates before delivery.
+        goto consumed;
+      }
+      if (!w->open && dataLength >= 8 && !memcmp(plain, "\xaa\xaa\x03\0\0\0\x88\x8e", 8)) {
+        if (dataLength < 12 || memcmp(frame + 4, w->own, 6) ||
+            memcmp(frame + 16, w->ap->bssid, 6)) goto consumed;
+        eapol = plain + 8; eapolLength = dataLength - 8;
+        encrypted = FRAME_ENCRYPTED;
+      }
     }
-    if (!w->open && dataLength >= 8 && !memcmp(plain, "\xaa\xaa\x03\0\0\0\x88\x8e", 8)) {
-      if (dataLength < 12 || memcmp(frame + 4, w->own, 6) ||
-          memcmp(frame + 16, w->ap->bssid, 6)) goto consumed;
-      eapol = plain + 8; eapolLength = dataLength - 8;
-      encrypted = FRAME_ENCRYPTED;
-    }
+  }
+  if (!eapolLength && w->state == WPA_COMPLETED && !w->open &&
+      dataLength >= 12 && !memcmp(plain, tdlsSnapHdr, 8) && w->tdls.enabled) {
+    (void)tdlsProcessEncapFrame(&w->tdls, directTdls ? frame + 10 : frame + 16, plain, dataLength);
+    goto consumed;
   }
   if (eapolLength && w->sm) {
     int handled = w->eapol ? eapol_sm_rx_eapol(w->eapol, w->ap->bssid, eapol, eapolLength, encrypted) : 0;
@@ -7877,7 +7905,7 @@ static int selftest(void) {
     (void)decodeBeacon(record, length, &beacon);
   }
   puts("PASS: conditional radio tables, RX descriptor bounds and beacon IE bounds");
-  return phyDmSelftest() || hwAccelSelftest() || ipv6Selftest() || modesSelftest() || monitorSelftest() || monTxSelftest() || securitySelftest() || ccmpSelftest() || throughputSelftest() || nd6Selftest() || dhcpSelftest() || leaseSelftest() || ipSelftest() || benchSelftest() || blockAckSelftest() || txBlockAckSelftest() || wpaSelftest() || kvrSelftest() || kvrPmfSelftest() || sidecarSelftest();
+  return phyDmSelftest() || hwAccelSelftest() || ipv6Selftest() || modesSelftest() || monitorSelftest() || monTxSelftest() || securitySelftest() || ccmpSelftest() || throughputSelftest() || nd6Selftest() || dhcpSelftest() || leaseSelftest() || ipSelftest() || benchSelftest() || blockAckSelftest() || txBlockAckSelftest() || wpaSelftest() || kvrSelftest() || kvrPmfSelftest() || sidecarSelftest() || tdlsAnqpSelftest();
 }
 
 static bool removed; // Set by rxFailure; cleared by any register success or a reopen.
@@ -8894,14 +8922,38 @@ static int flushEapol(libusb_device_handle *usb, struct WpaSession *w) {
       TRY(transmitFrame(usb, 0x08, request, BA_FRAME));
     }
   }
-  if (!w->pendingLength) return 0;
-  int result = transmitFrame(usb, 0x08, w->pending, w->pendingLength);
-  if (result == 0 && sidecar.fd >= 0 && w->pendingLength > 40)
-    (void)sidecarRecordTxMpdu(&sidecar, w->pending + 40, w->pendingLength - 40,
-                              w->ap->channel, sidecarNowWallUs());
-  forced_memzero(w->pending, sizeof(w->pending));
-  w->pendingLength = 0;
-  return result;
+  if (w->pendingLength) {
+    int result = transmitFrame(usb, 0x08, w->pending, w->pendingLength);
+    if (result == 0 && sidecar.fd >= 0 && w->pendingLength > 40)
+      (void)sidecarRecordTxMpdu(&sidecar, w->pending + 40, w->pendingLength - 40,
+                                w->ap->channel, sidecarNowWallUs());
+    forced_memzero(w->pending, sizeof(w->pending));
+    w->pendingLength = 0;
+    if (result < 0) return result;
+  }
+  if (w->state == WPA_COMPLETED && !w->open && w->tdls.pendingTxLen) {
+    int result = 0;
+    if (w->tdls.pendingTxDirect) {
+      uint8_t raw[1024] = {0};
+      size_t n = w->tdls.pendingTxLen;
+      if (n <= sizeof(raw) - 40) {
+        memcpy(raw + 40, w->tdls.pendingTx, n);
+        txDescriptor(raw, n, w->ap->channel, 18);
+        result = transmitFrame(usb, 0x09, raw, 40 + n);
+      }
+      forced_memzero(raw, sizeof(raw));
+    } else {
+      uint8_t enc[4096];
+      size_t n = ccmpEncrypt(w, w->tdls.peerMac, w->tdls.pendingTx, w->tdls.pendingTxLen,
+                             w->ap->qosEnabled ? 0 : -1, enc);
+      if (n) result = transmitFrame(usb, 0x08, enc, n);
+      forced_memzero(enc, sizeof(enc));
+    }
+    forced_memzero(w->tdls.pendingTx, sizeof(w->tdls.pendingTx));
+    w->tdls.pendingTxLen = 0;
+    return result;
+  }
+  return 0;
 }
 
 static int sendProtected(libusb_device_handle *usb, struct WpaSession *w,
@@ -8976,6 +9028,21 @@ static int txPendingFlush(libusb_device_handle *usb, struct WpaSession *w,
 static int txQueuePayload(libusb_device_handle *usb, struct WpaSession *w,
                           struct TxPending *p, struct TxAggBatch *b,
                           const uint8_t dest[6], const uint8_t *payload, size_t length) {
+  if (w->tdls.active && w->tdls.tpkSet && !memcmp(dest, w->tdls.peerMac, 6) &&
+      length >= 8 && memcmp(payload, tdlsSnapHdr, 8) &&
+      memcmp(payload, "\xaa\xaa\x03\0\0\0\x88\x8e", 8)) {
+    int flushed = txPendingFlush(usb, w, p, b);
+    if (flushed < 0) return flushed;
+    uint8_t txPkt[4096];
+    size_t txLen = tdlsEncryptDirect(w, &w->tdls, payload, length, 0, txPkt);
+    if (!txLen) { forced_memzero(txPkt, sizeof(txPkt)); return LIBUSB_ERROR_OTHER; }
+    int res = txBatchAppend(usb, b, txPkt, txLen);
+    if (res == 0 && sidecar.fd >= 0 && txLen > 40)
+      (void)sidecarRecordTxMpdu(&sidecar, txPkt + 40, txLen - 40,
+                                w->ap->channel, sidecarNowWallUs());
+    forced_memzero(txPkt, sizeof(txPkt));
+    return res;
+  }
   if (amsduAppend(p, w, dest, payload, length)) return 0;
   int result = txPendingFlush(usb, w, p, b);
   if (result < 0) return result;
@@ -9737,6 +9804,13 @@ static int wpaTest(libusb_device_handle *usb, const struct Beacon *ap,
   fprintf(stderr, "WPA%s did not complete: received=%u sent=%u state=%d\n",
           rekeyBaseline ? " pairwise rekey" : "", w.received, w.sends, w.state);
 done:
+  if (w.tdls.active && w.tdls.tpkSet && !w.csaPaused && result != LIBUSB_ERROR_NO_DEVICE) {
+    uint8_t tdBuf[256];
+    size_t tdLen = tdlsBuildTeardown(&w.tdls, 26, tdBuf, sizeof(tdBuf));
+    if (tdLen) (void)sendProtected(usb, &w, w.tdls.peerMac, tdBuf, tdLen);
+    forced_memzero(tdBuf, sizeof(tdBuf));
+  }
+  tdlsClearPeer(&w.tdls);
   if (w.pmfActive && w.keySet[4] && !w.csaPaused) {
     uint8_t deauthRaw[26] = {0xc0}, encDeauth[4096];
     memcpy(deauthRaw + 4, ap->bssid, 6);
@@ -10777,6 +10851,13 @@ static size_t apProbeReply(const struct Beacon *ap, const struct ApCsaState *csa
 #include "t2u_modes.h"
 #undef T2U_AP_RADIO
 
+#define T2U_TDLS_ANQP_RADIO
+#include "t2u_tdls_anqp.h"
+#undef T2U_TDLS_ANQP_RADIO
+
+static bool anqpScanCmd;
+static uint8_t anqpScanBssid[6];
+
 static int radioTest(libusb_device_handle *usb, const uint8_t efuse[512], const char *ssid,
                      unsigned calibrationChannel, bool associate, const uint8_t *pmk,
                      unsigned dataMode, struct Monitor *monitor) {
@@ -10832,6 +10913,7 @@ static int radioTest(libusb_device_handle *usb, const uint8_t efuse[512], const 
   if (monTxConfig.active) return monitorInjectRadio(usb, efuse, monitor, &monTxConfig);
   if (monitor) return monitorRadio(usb, efuse, monitor);
   if (injection.direct) return injectRadio(usb, efuse, calibrationChannel);
+  if (anqpScanCmd) return anqpScanRadio(usb, efuse, calibrationChannel, anqpScanBssid);
   puts("radio initialized; all TX queues paused; beginning passive beacon scan");
   struct Beacon seen[128];
   unsigned seenCount = 0, printed = 0, frames = 0, bad = 0, events = 0;
@@ -11024,6 +11106,10 @@ static int radioTest(libusb_device_handle *usb, const uint8_t efuse[512], const 
     else TRY(calibrateRadioDfs(usb, calibrationChannel, 20));
   }
   if (associate) return joinTest(usb, efuse, &seen[best], pmk, dataMode);
+  if (anqpScanOptIn) {
+    for (unsigned i = 0; i < seenCount && !interrupted; i++)
+      if (seen[i].anqp.hasAnqp) (void)anqpQueryAp(usb, efuse, &seen[i], false);
+  }
   return 0;
 }
 
@@ -11345,10 +11431,11 @@ static void printUsage(FILE *stream, const char *program) {
   fputs("ht40-test FILE SSID 36..48|149..161 [MCS] requests fixed-MCS long-GI HT40 (default MCS0); experimental\n", stream);
   fputs("ht40-auto-test FILE SSID 36..48|149..161 [MCS] uses ACK-guided HT40 rate selection (default initial MCS0)\n", stream);
   fputs("fw40-rate-test FILE SSID 36..48|149..161 requests firmware-controlled HT40 MCS0..7 with RSSI feedback\n", stream);
-  fputs("Global flags: --json (NDJSON telemetry), --mac random|XX:XX:XX:XX:XX:XX (custom MAC), --passphrase-fd N (pipe/socketpair secret input), --hw-crypto (HW AES CAM)\n", stream);
+  fputs("Global flags: --json (NDJSON telemetry), --mac random|XX:XX:XX:XX:XX:XX (custom MAC), --passphrase-fd N (pipe/socketpair secret input), --hw-crypto (HW AES CAM), --anqp (query ANQP during scan), --tdls-peer MAC (802.11z TDLS direct peer)\n", stream);
+  fputs("anqp-scan FILE CHANNEL BSSID: query 802.11u/Passpoint ANQP GAS elements from an advertising AP\n", stream);
   fputs("Sidecar flags (STA session commands only): --monitor-pcap PATH (DLT 127 Radiotap pcap of STA RX + EAPOL/SW TX, O_CREAT|O_TRUNC|O_NOFOLLOW 0600; never '-') and --keylog PATH (0600 Wireshark 80211_keys UAT file with own-session PMK)\n", stream);
   fputs("AP flags (ap-local/ap-test/ap-share-test/p2p-go): --ap-width 20|40|40+|40-|80 (5G VHT80=433Mbps), --open, --wpa3, --wpa2-wpa3, --pmf optional|required|off, --csa SECONDS:CHANNEL (announce IE 37 and switch), --hw-crypto, --mac\n", stream);
-  fputs("Association commands accept --bssid MAC, --open (open Wi-Fi), --wpa3 (SAE), --owe (RFC 8110 Enhanced Open), --pmf optional|required|off, --hw-crypto (HW AES CAM), and 802.1X: --eap peap|ttls|tls --identity USER [--anon-identity ID] [--ca-cert PATH|--no-ca-verify] [--client-cert PATH --private-key PATH] [--phase2 STR]\n", stream);
+  fputs("Association commands accept --bssid MAC, --open (open Wi-Fi), --wpa3 (SAE), --owe (RFC 8110 Enhanced Open), --pmf optional|required|off, --hw-crypto (HW AES CAM), and 802.1X: --eap peap|ttls|tls|pwd --identity USER [--anon-identity ID] [--ca-cert PATH|--no-ca-verify] [--client-cert PATH --private-key PATH] [--phase2 STR]\n", stream);
   fputs("Tunnel/connect commands also accept --default-route (split /1 IPv4+IPv6 default route) and --dns auto|IP1[,IP2] (session-scoped macOS DNS)\n", stream);
   fputs("ibss FILE SSID CHANNEL [SECONDS]: start an IEEE 802.11 IBSS (Ad-Hoc) network (192.168.78.1 ARP/ICMP responder)\n", stream);
   fputs("p2p-scan FILE [SECONDS]: active Wi-Fi Direct P2P discovery on social channels 1, 6, 11\n", stream);
@@ -11431,6 +11518,14 @@ int main(int argc, char **argv) {
         i += 2;
       } else if (!endFlags && !strcmp(argv[i], "--dfs-client")) {
         dfsClientOptIn = true; i++;
+      } else if (!endFlags && !strcmp(argv[i], "--anqp")) {
+        anqpScanOptIn = true; i++;
+      } else if (!endFlags && !strcmp(argv[i], "--tdls-peer")) {
+        if (i + 1 >= argc) return 2;
+        const char *address = argv[i + 1];
+        if (strlen(address) != 17 || hwaddr_aton(address, tdlsCfg.peerMac) ||
+            (tdlsCfg.peerMac[0] & 1) || !memcmp(tdlsCfg.peerMac, (const uint8_t[6]){0}, 6)) return 2;
+        tdlsCfg.enabled = true; i += 2;
       } else {
         argv[out++] = argv[i++];
       }
@@ -11441,7 +11536,8 @@ int main(int argc, char **argv) {
   // Parse optional trailing/interleaved station/AP flags (after command, FILE, SSID).
   bool anySecFlag = false;
   if (argc >= 5 && strcmp(argv[1], "monitor") != 0 && strcmp(argv[1], "survey") != 0 &&
-      strcmp(argv[1], "monitor-inject") != 0 && strcmp(argv[1], "inject") != 0) {
+      strcmp(argv[1], "monitor-inject") != 0 && strcmp(argv[1], "inject") != 0 &&
+      strcmp(argv[1], "anqp-scan") != 0) {
     int out = 4;
     for (int i = 4; i < argc; ) {
       if (i >= endFlagsAt) {
@@ -11479,6 +11575,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i + 1], "peap")) secCfg.eapMode = EAP_MODE_PEAP;
         else if (!strcmp(argv[i + 1], "ttls")) secCfg.eapMode = EAP_MODE_TTLS;
         else if (!strcmp(argv[i + 1], "tls")) secCfg.eapMode = EAP_MODE_TLS;
+        else if (!strcmp(argv[i + 1], "pwd")) secCfg.eapMode = EAP_MODE_PWD;
         else return 2;
         anySecFlag = true; i += 2;
       } else if (!strcmp(argv[i], "--identity") && i + 1 < argc) {
@@ -11525,6 +11622,32 @@ int main(int argc, char **argv) {
     argv = connectArgs; argc = 6; autoTest = true;
   } else if ((argc == 6 || argc == 7) && !strcmp(argv[1], "auto-bench")) {
     argv[1] = "fw40-bench"; autoTest = true;
+  }
+  if (anqpScanOptIn && strcmp(argv[1], "scan") != 0 && strcmp(argv[1], "anqp-scan") != 0)
+    return 2;
+  if (tdlsCfg.enabled) {
+    const char *cmd = argv[1];
+    bool tdlsOk = !strcmp(cmd, "wpa-test") || !strcmp(cmd, "data-test") || !strcmp(cmd, "ip-test") ||
+      !strcmp(cmd, "renew-test") || !strcmp(cmd, "reconnect-test") || !strcmp(cmd, "tunnel-test") ||
+      !strcmp(cmd, "tunnel-reconnect-test") || !strcmp(cmd, "fw-tunnel-test") ||
+      !strcmp(cmd, "fw-tunnel-reconnect-test") || !strcmp(cmd, "fw-connect") ||
+      !strcmp(cmd, "fw40-connect") || !strcmp(cmd, "connect") || !strcmp(cmd, "qos-test") ||
+      !strcmp(cmd, "qos-report-test") || !strcmp(cmd, "ht-test") || !strcmp(cmd, "ht-auto-test") ||
+      !strcmp(cmd, "ht-sgi-test") || !strcmp(cmd, "ht40-test") || !strcmp(cmd, "ht40-auto-test") ||
+      !strcmp(cmd, "fw-rate-test") || !strcmp(cmd, "fw40-rate-test") || !strcmp(cmd, "rekey-test") ||
+      !strcmp(cmd, "fw-bench") || !strcmp(cmd, "fw40-bench");
+    if (!tdlsOk || secCfg.openMode) return 2;
+  }
+  anqpScanCmd = argc == 5 && !strcmp(argv[1], "anqp-scan");
+  unsigned anqpChannel = 0;
+  if (argc >= 2 && !strcmp(argv[1], "anqp-scan")) {
+    if (!anqpScanCmd) return 2;
+    char *end;
+    unsigned long ch = strtoul(argv[3], &end, 10);
+    if (!argv[3][0] || *end || !stationTxChannel((unsigned)ch)) return 2;
+    if (strlen(argv[4]) != 17 || hwaddr_aton(argv[4], anqpScanBssid) ||
+        (anqpScanBssid[0] & 1) || !memcmp(anqpScanBssid, (const uint8_t[6]){0}, 6)) return 2;
+    anqpChannel = (unsigned)ch;
   }
   // --dfs-client is station-only (connect / fw-connect / fw40-connect / fw-tunnel-test).
   if (dfsClientOptIn) {
@@ -11804,6 +11927,8 @@ int main(int argc, char **argv) {
   unsigned calibrationChannel = 0;
   if (directInject) {
     calibrationChannel = (unsigned)strtoul(argv[3], NULL, 10);
+  } else if (anqpScanCmd) {
+    calibrationChannel = anqpChannel;
   } else if (calibrate && !(autoTest && !strcmp(argv[4], "auto"))) {
     char *end;
     unsigned long channel = strtoul(argv[4], &end, 10);
@@ -11819,8 +11944,8 @@ int main(int argc, char **argv) {
     if (ht40Test && (!capturePlan(calibrationChannel, 40, &center, &side) ||
                      (vhtTest && band24(calibrationChannel)))) return 2;
   }
-  bool scan = monitoring || surveying || monInject || directInject || modesCfg.p2pScan || calibrate || ((argc == 3 || argc == 4) && strcmp(argv[1], "scan") == 0);
-  const char *ssid = !monitoring && !surveying && !monInject && !directInject && !modesCfg.p2pScan && scan && argc >= 4 ? argv[3] : NULL;
+  bool scan = monitoring || surveying || monInject || directInject || modesCfg.p2pScan || anqpScanCmd || calibrate || ((argc == 3 || argc == 4) && strcmp(argv[1], "scan") == 0);
+  const char *ssid = !monitoring && !surveying && !monInject && !directInject && !modesCfg.p2pScan && !anqpScanCmd && scan && argc >= 4 ? argv[3] : NULL;
   if (ssid && (!strlen(ssid) || strlen(ssid) > 32)) return 2;
   if (modesCfg.p2pGo && (!ssid || strlen(ssid) > 22)) return 2; // DIRECT-XX- (10B) + <=22B <= 32B.
   if (monitoring && jsonOutput && !strcmp(argv[5], "-")) return 2; // Keep PCAP pipe binary-clean.
@@ -11855,7 +11980,7 @@ int main(int argc, char **argv) {
       return 2;
     }
   }
-  if ((bssidSelected || anySecFlag) && ((!apTestMode && (directInject || monInject || modesCfg.ibss || modesCfg.p2pScan || !calibrate || !ssid)) ||
+  if ((bssidSelected || anySecFlag) && ((!apTestMode && (directInject || monInject || modesCfg.ibss || modesCfg.p2pScan || anqpScanCmd || !calibrate || !ssid)) ||
       (apTestMode && (bssidSelected || secCfg.oweMode || secCfg.eapMode != EAP_MODE_NONE)))) return 2;
   bool firmware = (argc == 3 && strcmp(argv[1], "firmware-test") == 0) || scan;
   bool shutdownOnly = argc == 2 && !strcmp(argv[1], "power-off");
