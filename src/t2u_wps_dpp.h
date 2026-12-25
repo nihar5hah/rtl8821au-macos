@@ -1,7 +1,7 @@
 // Wi-Fi Protected Setup (WPS PBC / authorized 8-digit PIN: Enrollee + AP Registrar)
 // and Wi-Fi Easy Connect (DPP: QR URI, Public Action framing, GAS Config Req/Resp).
 // Strictly legitimate onboarding only (no Pixie Dust, brute-force, or offensive tooling).
-#ifndef T2U_WPS_DPP_H
+#if !defined(T2U_WPS_DPP_RADIO) && !defined(T2U_WPS_DPP_H)
 #define T2U_WPS_DPP_H
 
 #include <stdbool.h>
@@ -37,6 +37,51 @@ static struct WpsDppConfig wpsDppCfg;
 static void wpsDppWipeConfig(struct WpsDppConfig *cfg) {
   if (!cfg) return;
   forced_memzero(cfg, sizeof(*cfg));
+}
+
+static void wpsDppWipeGlobal(void) {
+  wpsDppWipeConfig(&wpsDppCfg);
+}
+
+struct WpsDppOnboardResult {
+  bool isDpp;
+  bool hasPassphrase;
+  bool hasBssid;
+  unsigned channel;
+  uint8_t bssid[ETH_ALEN];
+  char ssid[SSID_MAX_LEN + 1];
+  size_t ssidLen;
+  uint8_t pmk[32];
+  char passphrase[64];
+};
+
+static unsigned dppChannelToFreq(unsigned ch) {
+  if (ch >= 1 && ch <= 13) return 2407u + 5u * ch;
+  if (ch >= 36 && ch <= 165) return 5000u + 5u * ch;
+  return 0;
+}
+
+static unsigned dppFreqToChannel(unsigned freq) {
+  if (freq >= 2412 && freq <= 2472 && ((freq - 2407) % 5) == 0)
+    return (freq - 2407) / 5;
+  if (freq >= 5180 && freq <= 5825 && ((freq - 5000) % 5) == 0)
+    return (freq - 5000) / 5;
+  return 0;
+}
+
+static int wpsBuildAssocWscReqIe(uint8_t *out, size_t outCap, size_t *outLen) {
+  if (!out || !outLen) return -1;
+  struct wpabuf *ie = wps_build_assoc_req_ie(WPS_REQ_ENROLLEE_INFO);
+  if (!ie) return -1;
+  size_t n = wpabuf_len(ie);
+  if (n == 0 || n > outCap) {
+    wpabuf_free(ie);
+    return -1;
+  }
+  memcpy(out, wpabuf_head(ie), n);
+  *outLen = n;
+  wpabuf_free(ie);
+  return 0;
 }
 
 // ---------------- WPS PIN checksum & Vendor IE ----------------
@@ -1389,4 +1434,778 @@ dpp_out:
   return 0;
 }
 
-#endif
+#endif // !T2U_WPS_DPP_RADIO && !T2U_WPS_DPP_H
+
+#if defined(T2U_WPS_DPP_RADIO) && !defined(T2U_WPS_DPP_RADIO_H)
+#define T2U_WPS_DPP_RADIO_H
+
+static unsigned wpsDppStepTimeoutMs = 2000;
+static unsigned wpsDppTotalTimeoutMs = 30000;
+static unsigned wpsDppScanDwellMs = 350;
+static unsigned wpsDppTargetDwellMs = 1500;
+static unsigned dppDwellMs = 1200;
+static unsigned wpsDppMaxRetries = 3;
+
+static int wpsDppExtractCred(const uint8_t *ssid, size_t ssidLen,
+                             const uint8_t *key, size_t keyLen,
+                             const uint8_t *rawPsk, bool hasRawPsk,
+                             struct WpsDppOnboardResult *out) {
+  if (!out || !ssid || ssidLen == 0 || ssidLen > SSID_MAX_LEN) return -1;
+  if (memchr(ssid, 0, ssidLen)) return -1;
+  forced_memzero(out, sizeof(*out));
+  memcpy(out->ssid, ssid, ssidLen);
+  out->ssid[ssidLen] = '\0';
+  out->ssidLen = ssidLen;
+  if (hasRawPsk && rawPsk) {
+    memcpy(out->pmk, rawPsk, 32);
+    out->hasPassphrase = false;
+    return 0;
+  }
+  if (!key) { forced_memzero(out, sizeof(*out)); return -1; }
+  if (keyLen == 64) {
+    char hex[65];
+    memcpy(hex, key, 64);
+    hex[64] = '\0';
+    int rc = wifiPmk(out->ssid, hex, out->pmk);
+    forced_memzero(hex, sizeof(hex));
+    if (rc != 0) { forced_memzero(out, sizeof(*out)); return -1; }
+    out->hasPassphrase = false;
+    return 0;
+  }
+  if (keyLen >= 8 && keyLen <= 63) {
+    for (size_t i = 0; i < keyLen; i++) {
+      if (key[i] < 0x20 || key[i] > 0x7e) {
+        forced_memzero(out, sizeof(*out));
+        return -1;
+      }
+    }
+    memcpy(out->passphrase, key, keyLen);
+    out->passphrase[keyLen] = '\0';
+    if (wifiPmk(out->ssid, out->passphrase, out->pmk) != 0) {
+      forced_memzero(out, sizeof(*out));
+      return -1;
+    }
+    out->hasPassphrase = true;
+    return 0;
+  }
+  forced_memzero(out, sizeof(*out));
+  return -1;
+}
+
+static int wpsDppProgramTxPower(libusb_device_handle *usb, const uint8_t efuse[512],
+                                unsigned channel) {
+  if (managedChannel(channel))
+    return programChannelTxPower(usb, efuse, channel, 20, 0);
+  if (!stationTxChannel(channel)) return LIBUSB_ERROR_NOT_SUPPORTED;
+  int ofdm = staTxPower(efuse, channel, POWER_OFDM);
+  if (ofdm < 0) return LIBUSB_ERROR_NOT_SUPPORTED;
+  struct Beacon profile = {.channel = (uint8_t)channel};
+  uint32_t readback = 0;
+  TRY(writeReg(usb, 0xc20, 4, 0));
+  for (unsigned rate = 4; rate < 12; rate++) {
+    uint32_t idx = (uint32_t)ratePower(&profile, rate, ofdm);
+    TRY(writeReg(usb, 0xc20 + rate, 1, idx));
+    TRY(readReg(usb, 0xc20 + rate, 1, &readback));
+    if (readback != idx) return LIBUSB_ERROR_IO;
+  }
+  return 0;
+}
+
+static int wpsDppSetupStaMac(libusb_device_handle *usb, const uint8_t own[6],
+                             const uint8_t bssid[6], bool acceptAction, bool acceptData) {
+  uint32_t readback = 0;
+  uint16_t mgmtFilter = acceptAction ? 0x3d02 : 0x1d02;
+  TRY(writeReg(usb, 0x610, 4, WPA_GET_LE32(own)));
+  TRY(writeReg(usb, 0x614, 2, WPA_GET_LE16(own + 4)));
+  TRY(writeReg(usb, 0x618, 4, WPA_GET_LE32(bssid)));
+  TRY(writeReg(usb, 0x61c, 2, WPA_GET_LE16(bssid + 4)));
+  TRY(writeReg(usb, 0x608, 4, acceptAction ? 0x9000200a : 0x9000208a));
+  TRY(writeReg(usb, 0x6a0, 2, mgmtFilter));
+  TRY(readReg(usb, 0x6a0, 2, &readback));
+  if (readback != mgmtFilter) return LIBUSB_ERROR_IO;
+  TRY(writeReg(usb, 0x6a2, 2, 0));
+  TRY(writeReg(usb, 0x6a4, 2, acceptData ? 0xffff : 0));
+  return 0;
+}
+
+static int wpsDppSendMgmtMpdu(libusb_device_handle *usb, const uint8_t *mpdu,
+                              size_t mpduLen, unsigned channel) {
+  if (!mpdu || mpduLen < 24 || mpduLen > 2000u || !stationTxChannel(channel))
+    return LIBUSB_ERROR_INVALID_PARAM;
+  uint8_t buf[2048];
+  memcpy(buf + 40, mpdu, mpduLen);
+  txDescriptor(buf, mpduLen, channel, 18); // QSEL=18 for management frames.
+  if (is_multicast_ether_addr(mpdu + 4)) {
+    WPA_PUT_LE32(buf, WPA_GET_LE32(buf) | (1u << 24));
+    txChecksum(buf);
+  }
+  return transmitFrame(usb, 0x09, buf, 40 + mpduLen);
+}
+
+static int wpsDppSendActionFrame(libusb_device_handle *usb, const uint8_t da[6],
+                                 const uint8_t sa[6], const uint8_t bssid[6],
+                                 unsigned channel, const uint8_t *body, size_t bodyLen) {
+  if (!da || !sa || !bssid || !body || bodyLen == 0 || bodyLen > 1950u)
+    return LIBUSB_ERROR_INVALID_PARAM;
+  uint8_t mpdu[2000];
+  memset(mpdu, 0, 24);
+  mpdu[0] = 0xd0; // Action frame.
+  memcpy(mpdu + 4, da, ETH_ALEN);
+  memcpy(mpdu + 10, sa, ETH_ALEN);
+  memcpy(mpdu + 16, bssid, ETH_ALEN);
+  memcpy(mpdu + 24, body, bodyLen);
+  return wpsDppSendMgmtMpdu(usb, mpdu, 24 + bodyLen, channel);
+}
+
+static int wpsDppSendDeauth(libusb_device_handle *usb, const uint8_t apBssid[6],
+                            const uint8_t own[6], unsigned channel) {
+  uint8_t mpdu[26] = {0};
+  mpdu[0] = 0xc0;
+  memcpy(mpdu + 4, apBssid, ETH_ALEN);
+  memcpy(mpdu + 10, own, ETH_ALEN);
+  memcpy(mpdu + 16, apBssid, ETH_ALEN);
+  WPA_PUT_LE16(mpdu + 24, 3);
+  return wpsDppSendMgmtMpdu(usb, mpdu, sizeof(mpdu), channel);
+}
+
+static int wpsDppSendEapol(libusb_device_handle *usb, const uint8_t apBssid[6],
+                           const uint8_t own[6], unsigned channel,
+                           const uint8_t *eapol, size_t eapolLen) {
+  if (!apBssid || !own || !eapol || eapolLen < 4 || eapolLen > 2048u ||
+      !stationTxChannel(channel))
+    return LIBUSB_ERROR_INVALID_PARAM;
+  static const uint8_t snap[8] = {0xaa, 0xaa, 3, 0, 0, 0, 0x88, 0x8e};
+  uint8_t buf[2128];
+  memset(buf, 0, 64);
+  uint8_t *frame = buf + 40;
+  frame[0] = 0x08;
+  frame[1] = 0x01; // ToDS=1.
+  memcpy(frame + 4, apBssid, ETH_ALEN);
+  memcpy(frame + 10, own, ETH_ALEN);
+  memcpy(frame + 16, apBssid, ETH_ALEN);
+  memcpy(frame + 24, snap, sizeof(snap));
+  memcpy(frame + 32, eapol, eapolLen);
+  txDescriptor(buf, 32 + eapolLen, channel, 0);
+  int rc = transmitFrame(usb, 0x08, buf, 72 + eapolLen);
+  forced_memzero(buf, sizeof(buf));
+  return rc;
+}
+
+static size_t wpsBuildAssocReqMpdu(uint8_t mpdu[512], const struct Beacon *ap,
+                                   const uint8_t own[6],
+                                   const uint8_t *wscIe, size_t wscIeLen) {
+  if (!mpdu || !ap || !own || !wscIe || wscIeLen == 0 || ap->ssidLength > 32 ||
+      ap->rateCount == 0 || ap->rateCount > sizeof(ap->rates))
+    return 0;
+  memset(mpdu, 0, 512);
+  mpdu[0] = 0x00; // Association Request.
+  memcpy(mpdu + 4, ap->bssid, ETH_ALEN);
+  memcpy(mpdu + 10, own, ETH_ALEN);
+  memcpy(mpdu + 16, ap->bssid, ETH_ALEN);
+  WPA_PUT_LE16(mpdu + 24, ap->capability & 0x431);
+  WPA_PUT_LE16(mpdu + 26, 10);
+  size_t len = 28;
+  mpdu[len++] = 0;
+  mpdu[len++] = ap->ssidLength;
+  memcpy(mpdu + len, ap->ssid, ap->ssidLength);
+  len += ap->ssidLength;
+  unsigned first = ap->rateCount > 8 ? 8 : ap->rateCount;
+  mpdu[len++] = 1;
+  mpdu[len++] = (uint8_t)first;
+  memcpy(mpdu + len, ap->rates, first);
+  len += first;
+  if (ap->rateCount > first) {
+    mpdu[len++] = 50;
+    mpdu[len++] = (uint8_t)(ap->rateCount - first);
+    memcpy(mpdu + len, ap->rates + first, ap->rateCount - first);
+    len += ap->rateCount - first;
+  }
+  // WPS Association Request carries WSC Request IE with NO RSN IE.
+  if (len + wscIeLen > 472) return 0;
+  memcpy(mpdu + len, wscIe, wscIeLen);
+  len += wscIeLen;
+  return len;
+}
+
+static bool wpsIsDeauthOrDisassoc(const uint8_t *frame, size_t len,
+                                  const uint8_t own[6], const uint8_t apBssid[6]) {
+  return len >= 26 && (frame[0] == 0xc0 || frame[0] == 0xa0) &&
+         !memcmp(frame + 4, own, ETH_ALEN) &&
+         !memcmp(frame + 10, apBssid, ETH_ALEN) &&
+         !memcmp(frame + 16, apBssid, ETH_ALEN);
+}
+
+static int wpsExchangeMgmt(libusb_device_handle *usb, const struct Beacon *ap,
+                           const uint8_t own[6], const uint8_t *mpdu,
+                           size_t mpduLen, bool association) {
+  uint8_t rxBuf[32768];
+  for (unsigned attempt = 0; attempt < wpsDppMaxRetries && !interrupted; attempt++) {
+    TRY(wpsDppSendMgmtMpdu(usb, mpdu, mpduLen, ap->channel));
+    uint64_t start = monotonicMs();
+    if (start == UINT64_MAX) return LIBUSB_ERROR_IO;
+    for (;;) {
+      uint64_t now = monotonicMs();
+      if (now == UINT64_MAX || now < start) return LIBUSB_ERROR_IO;
+      if (interrupted) return LIBUSB_ERROR_INTERRUPTED;
+      if (now - start >= wpsDppStepTimeoutMs) break;
+      unsigned waitMs = wpsDppStepTimeoutMs - (unsigned)(now - start);
+      if (waitMs > 250) waitMs = 250;
+      int recvd = 0;
+      int r = libusb_bulk_transfer(usb, 0x84, rxBuf, sizeof(rxBuf), &recvd, waitMs);
+      if (r < 0 && r != LIBUSB_ERROR_TIMEOUT) return r;
+      if (recvd < 0 || recvd > (int)sizeof(rxBuf)) return LIBUSB_ERROR_IO;
+      for (size_t off = 0; off + 24 <= (size_t)recvd; ) {
+        struct RxRecord rx;
+        if (decodeRx(rxBuf + off, (size_t)recvd - off, &rx)) break;
+        off += rx.consumed;
+        if (rx.bad || rx.c2h) continue;
+        if (wpsIsDeauthOrDisassoc(rx.frame, rx.length, own, ap->bssid))
+          return LIBUSB_ERROR_ACCESS;
+        uint16_t val = 0;
+        int resp = managementResponse(rx.frame, rx.length, own, ap->bssid, association, &val);
+        if (resp < 0) {
+          fprintf(stderr, "WPS %s rejected/malformed: status_or_aid=%u\n",
+                  association ? "association" : "authentication", val);
+          return LIBUSB_ERROR_ACCESS;
+        }
+        if (resp == 1) return 0;
+      }
+    }
+  }
+  return interrupted ? LIBUSB_ERROR_INTERRUPTED : LIBUSB_ERROR_TIMEOUT;
+}
+
+static int wpsOnboardRadio(libusb_device_handle *usb, const uint8_t efuse[512],
+                           const char *targetSsid, unsigned targetChannel,
+                           const struct WpsDppConfig *cfg,
+                           struct WpsDppOnboardResult *out) {
+  if (!efuse || !targetSsid || !targetSsid[0] || strlen(targetSsid) > SSID_MAX_LEN ||
+      !cfg || !out)
+    return LIBUSB_ERROR_INVALID_PARAM;
+  if (!cfg->wpsPbc && !(cfg->wpsPinSet && wpsPinValid(cfg->wpsPin)))
+    return LIBUSB_ERROR_INVALID_PARAM;
+  if (targetChannel && !stationTxChannel(targetChannel))
+    return LIBUSB_ERROR_NOT_SUPPORTED;
+  forced_memzero(out, sizeof(*out));
+
+  uint8_t rxBuf[32768];
+  struct Beacon ap;
+  memset(&ap, 0, sizeof(ap));
+  bool found = false, foundActive = false, sawLocked = false;
+  int result = 0;
+  bool associated = false;
+  struct WpsPeer enr;
+  memset(&enr, 0, sizeof(enr));
+  uint8_t txFrame[2048], lastTx[2048];
+  memset(txFrame, 0, sizeof(txFrame));
+  memset(lastTx, 0, sizeof(lastTx));
+  size_t lastTxLen = 0;
+  const uint8_t *own = activeOwnMac(efuse);
+
+  // 1. Scan for target SSID AP with a valid WPS IE (non-DFS unless --dfs-client).
+  TRY(writeReg(usb, 0x522, 1, 0xff));
+  unsigned scanAttempts = targetChannel ? 3 : 2;
+  unsigned dwellMs = targetChannel ? wpsDppTargetDwellMs : wpsDppScanDwellMs;
+  for (unsigned attempt = 0; attempt < scanAttempts && !foundActive && !interrupted; attempt++) {
+    for (unsigned c = 0; c < COUNT(channels) && !foundActive && !interrupted; c++) {
+      unsigned ch = channels[c];
+      if (targetChannel ? ch != targetChannel : !stationTxChannel(ch)) continue;
+      TRY(setChannel(usb, ch, efuse));
+      uint64_t start = monotonicMs();
+      if (start == UINT64_MAX) return LIBUSB_ERROR_IO;
+      for (;;) {
+        uint64_t now = monotonicMs();
+        if (now == UINT64_MAX || now < start) return LIBUSB_ERROR_IO;
+        if (interrupted) return LIBUSB_ERROR_INTERRUPTED;
+        if (now - start >= dwellMs) break;
+        unsigned waitMs = dwellMs - (unsigned)(now - start);
+        if (waitMs > 100) waitMs = 100;
+        int recvd = 0;
+        int r = libusb_bulk_transfer(usb, 0x84, rxBuf, sizeof(rxBuf), &recvd, waitMs);
+        if (r < 0 && r != LIBUSB_ERROR_TIMEOUT) return r;
+        if (recvd < 0 || recvd > (int)sizeof(rxBuf)) return LIBUSB_ERROR_IO;
+        for (size_t off = 0; off + 24 <= (size_t)recvd; ) {
+          struct RxRecord rx;
+          if (decodeRx(rxBuf + off, (size_t)recvd - off, &rx)) break;
+          off += rx.consumed;
+          if (rx.bad || rx.c2h || rx.length < 40) continue;
+          struct Beacon cand;
+          if (decodeBeacon(rx.frame, rx.length, &cand)) continue;
+          if (!cand.channel) cand.channel = (uint8_t)ch;
+          if (!stationTxChannel(cand.channel)) continue;
+          if (!matchesTarget(&cand, targetSsid, targetChannel,
+                             bssidSelected ? selectedBssid : NULL)) continue;
+          struct WpsBeaconInfo wi;
+          if (wpsParseBeaconIe(rx.frame + 36, rx.length - 40, &wi) != 0 || !wi.present)
+            continue;
+          if (wi.apSetupLocked) { sawLocked = true; continue; }
+          cand.hasSignal = rx.hasSignal;
+          cand.signalDbm = rx.signalDbm;
+          bool modeActive = cfg->wpsPbc ? wi.pbcActive : wi.pinActive;
+          if (!found || (modeActive && !foundActive) ||
+              (modeActive == foundActive && cand.hasSignal &&
+               (!ap.hasSignal || cand.signalDbm > ap.signalDbm))) {
+            ap = cand;
+            found = true;
+            foundActive = modeActive;
+          }
+          if (foundActive) break;
+        }
+        if (foundActive) break;
+      }
+    }
+  }
+  if (interrupted) return LIBUSB_ERROR_INTERRUPTED;
+  if (!found) {
+    fputs(sawLocked ? "WPS: target AP has setup locked\n"
+                    : "WPS: no matching AP advertising a WPS IE was found\n", stderr);
+    return sawLocked ? LIBUSB_ERROR_ACCESS : LIBUSB_ERROR_NOT_FOUND;
+  }
+  if (!stationTxChannel(ap.channel)) return LIBUSB_ERROR_NOT_SUPPORTED;
+
+  // 2. Tune, calibrate, program TX power, configure MAC for Auth/Assoc + EAPOL.
+  TRY(setChannel(usb, ap.channel, efuse));
+  if (managedChannel(ap.channel)) TRY(calibrateRadio(usb, ap.channel, 20));
+  else TRY(calibrateRadioDfs(usb, ap.channel, 20));
+  TRY(wpsDppProgramTxPower(usb, efuse, ap.channel));
+  TRY(wpsDppSetupStaMac(usb, own, ap.bssid, false, true));
+  TRY(writeReg(usb, 0x522, 1, 0x6b)); // Management + BE (EAPOL) queues.
+
+  // 3. Open System Auth + Assoc Request with WSC Request IE (no RSN IE, QSEL=18).
+  uint8_t authMpdu[30] = {0};
+  authMpdu[0] = 0xb0;
+  memcpy(authMpdu + 4, ap.bssid, ETH_ALEN);
+  memcpy(authMpdu + 10, own, ETH_ALEN);
+  memcpy(authMpdu + 16, ap.bssid, ETH_ALEN);
+  WPA_PUT_LE16(authMpdu + 26, 1);
+  result = wpsExchangeMgmt(usb, &ap, own, authMpdu, sizeof(authMpdu), false);
+  if (result < 0) goto cleanup;
+
+  uint8_t wscIe[128], assocMpdu[512];
+  size_t wscIeLen = 0, assocLen = 0;
+  if (wpsBuildAssocWscReqIe(wscIe, sizeof(wscIe), &wscIeLen) != 0 ||
+      (assocLen = wpsBuildAssocReqMpdu(assocMpdu, &ap, own, wscIe, wscIeLen)) == 0) {
+    result = LIBUSB_ERROR_INVALID_PARAM;
+    goto cleanup;
+  }
+  result = wpsExchangeMgmt(usb, &ap, own, assocMpdu, assocLen, true);
+  if (result < 0) goto cleanup;
+  associated = true;
+
+  // 4. EAPOL-Start, EAP-Identity, and EAP-WSC M1..M8 exchange with bounded retries.
+  if (wpsEnrolleeInit(&enr, own, cfg->wpsPbc, cfg->wpsPbc ? NULL : cfg->wpsPin) != 0) {
+    result = LIBUSB_ERROR_NO_MEM;
+    goto cleanup;
+  }
+  static const uint8_t eapolStart[4] = {WSC_EAPOL_VERSION, 1, 0, 0};
+  result = wpsDppSendEapol(usb, ap.bssid, own, ap.channel, eapolStart, sizeof(eapolStart));
+  if (result < 0) goto cleanup;
+  memcpy(lastTx, eapolStart, sizeof(eapolStart));
+  lastTxLen = sizeof(eapolStart);
+
+  uint64_t overallStart = monotonicMs(), stepStart = overallStart;
+  if (overallStart == UINT64_MAX) { result = LIBUSB_ERROR_IO; goto cleanup; }
+  unsigned retries = 0;
+  while (!interrupted && result == 0) {
+    uint64_t now = monotonicMs();
+    if (now == UINT64_MAX || now < overallStart || now < stepStart) {
+      result = LIBUSB_ERROR_IO;
+      break;
+    }
+    if (now - overallStart >= wpsDppTotalTimeoutMs) {
+      result = LIBUSB_ERROR_TIMEOUT;
+      break;
+    }
+    if (now - stepStart >= wpsDppStepTimeoutMs) {
+      if (retries < wpsDppMaxRetries && lastTxLen > 0) {
+        result = wpsDppSendEapol(usb, ap.bssid, own, ap.channel, lastTx, lastTxLen);
+        retries++;
+        stepStart = now;
+        continue;
+      }
+      result = LIBUSB_ERROR_TIMEOUT;
+      break;
+    }
+    unsigned remStep = wpsDppStepTimeoutMs - (unsigned)(now - stepStart);
+    unsigned remAll = wpsDppTotalTimeoutMs - (unsigned)(now - overallStart);
+    unsigned waitMs = remStep < remAll ? remStep : remAll;
+    if (waitMs > 250) waitMs = 250;
+    int recvd = 0;
+    int r = libusb_bulk_transfer(usb, 0x84, rxBuf, sizeof(rxBuf), &recvd, waitMs);
+    if (r < 0 && r != LIBUSB_ERROR_TIMEOUT) { result = r; break; }
+    if (recvd < 0 || recvd > (int)sizeof(rxBuf)) { result = LIBUSB_ERROR_IO; break; }
+
+    for (size_t off = 0; off + 24 <= (size_t)recvd; ) {
+      struct RxRecord rx;
+      if (decodeRx(rxBuf + off, (size_t)recvd - off, &rx)) break;
+      off += rx.consumed;
+      if (rx.bad || rx.c2h) continue;
+      if (wpsIsDeauthOrDisassoc(rx.frame, rx.length, own, ap.bssid)) {
+        result = enr.hasCred ? 0 : LIBUSB_ERROR_ACCESS;
+        goto finish_exchange;
+      }
+      const uint8_t *eapol = NULL;
+      size_t eapolLen = eapolPayload(rx.frame, rx.length, own, ap.bssid, &eapol);
+      if (!eapolLen || !eapol) continue;
+      if (eapolLen >= 8 && eapol[1] == WSC_EAPOL_TYPE_EAP &&
+          (eapol[4] == 3 || eapol[4] == 4)) {
+        // EAP-Success (3) or EAP-Failure (4).
+        result = enr.hasCred ? 0 : LIBUSB_ERROR_ACCESS;
+        goto finish_exchange;
+      }
+      struct EapWscFrame wf;
+      if (wpsUnwrapEapolWsc(eapol, eapolLen, &wf) != 0) continue;
+      if (wf.eapCode != WSC_EAP_CODE_REQUEST) continue;
+      if (wf.isIdentity) {
+        size_t idLen = 0;
+        if (wpsWrapEapolWscIdentity(WSC_EAP_CODE_RESPONSE, wf.eapId, WSC_ID_ENROLLEE,
+                                    WSC_ID_ENROLLEE_LEN, txFrame, sizeof(txFrame), &idLen) != 0) {
+          result = LIBUSB_ERROR_IO;
+          break;
+        }
+        result = wpsDppSendEapol(usb, ap.bssid, own, ap.channel, txFrame, idLen);
+        if (result < 0) break;
+        memcpy(lastTx, txFrame, idLen);
+        lastTxLen = idLen;
+        stepStart = monotonicMs();
+        if (stepStart == UINT64_MAX) { result = LIBUSB_ERROR_IO; break; }
+        retries = 0;
+        continue;
+      }
+      if (wpsProcessFrame(&enr, eapol, eapolLen) != 0) {
+        result = LIBUSB_ERROR_ACCESS;
+        break;
+      }
+      while (enr.needFragAck) {
+        size_t ackLen = 0;
+        if (wpsNextFrame(&enr, txFrame, sizeof(txFrame), &ackLen) != 1) {
+          result = LIBUSB_ERROR_IO;
+          break;
+        }
+        result = wpsDppSendEapol(usb, ap.bssid, own, ap.channel, txFrame, ackLen);
+        if (result < 0) break;
+        memcpy(lastTx, txFrame, ackLen);
+        lastTxLen = ackLen;
+        stepStart = monotonicMs();
+        if (stepStart == UINT64_MAX) { result = LIBUSB_ERROR_IO; break; }
+        retries = 0;
+      }
+      if (result < 0) break;
+      if (enr.reasmLen > 0) {
+        stepStart = monotonicMs();
+        if (stepStart == UINT64_MAX) { result = LIBUSB_ERROR_IO; break; }
+        retries = 0;
+        continue;
+      }
+      if (wf.opCode == WSC_NACK) {
+        result = LIBUSB_ERROR_ACCESS;
+        break;
+      }
+      if (!enr.done) {
+        size_t outLen = 0;
+        int got = wpsNextFrame(&enr, txFrame, sizeof(txFrame), &outLen);
+        if (got != 1) { result = LIBUSB_ERROR_ACCESS; break; }
+        result = wpsDppSendEapol(usb, ap.bssid, own, ap.channel, txFrame, outLen);
+        if (result < 0) break;
+        memcpy(lastTx, txFrame, outLen);
+        lastTxLen = outLen;
+        stepStart = monotonicMs();
+        if (stepStart == UINT64_MAX) { result = LIBUSB_ERROR_IO; break; }
+        retries = 0;
+        if (enr.failed) { result = LIBUSB_ERROR_ACCESS; break; }
+      }
+      if (enr.done) {
+        result = enr.hasCred ? 0 : LIBUSB_ERROR_ACCESS;
+        goto finish_exchange;
+      }
+    }
+  }
+finish_exchange:
+  if (result == 0 && interrupted) result = LIBUSB_ERROR_INTERRUPTED;
+  if (result == 0) {
+    if (!enr.hasCred ||
+        wpsDppExtractCred(enr.ssid, enr.ssidLen, enr.key, enr.keyLen,
+                          NULL, false, out) != 0) {
+      result = LIBUSB_ERROR_ACCESS;
+    } else {
+      out->isDpp = false;
+      out->channel = ap.channel;
+      memcpy(out->bssid, ap.bssid, ETH_ALEN);
+      out->hasBssid = true;
+    }
+  }
+cleanup:
+  if (associated) {
+    int deauthRc = wpsDppSendDeauth(usb, ap.bssid, own, ap.channel);
+    result = afterCleanup(result, deauthRc);
+  }
+  result = afterCleanup(result, writeReg(usb, 0x522, 1, 0xff));
+  forced_memzero(lastTx, sizeof(lastTx));
+  forced_memzero(txFrame, sizeof(txFrame));
+  wpsPeerDeinit(&enr);
+  if (result < 0) forced_memzero(out, sizeof(*out));
+  return result;
+}
+
+static int dppOnboardRadio(libusb_device_handle *usb, const uint8_t efuse[512],
+                           const char *dppUri, unsigned fallbackChannel,
+                           struct WpsDppOnboardResult *out) {
+  if (!efuse || !dppUri || !dppUri[0] || !out) return LIBUSB_ERROR_INVALID_PARAM;
+  if (fallbackChannel && !apChannel(fallbackChannel)) return LIBUSB_ERROR_NOT_SUPPORTED;
+  forced_memzero(out, sizeof(*out));
+
+  char chanSpec[32];
+  if (dppChanSpecForChannel(fallbackChannel, chanSpec, sizeof(chanSpec)) != 0)
+    return LIBUSB_ERROR_NOT_SUPPORTED;
+
+  const uint8_t *own = activeOwnMac(efuse);
+  struct DppBootstrapPeer enrBoot;
+  memset(&enrBoot, 0, sizeof(enrBoot));
+  struct dpp_bootstrap_info *peerBi = NULL;
+  struct dpp_authentication *enrAuth = NULL, *initAuth = NULL;
+  struct wpabuf *authConf = NULL, *gasReq = NULL;
+  int result = 0;
+
+  if (dppGenerateBootstrap(&enrBoot, own, chanSpec) != 0)
+    return LIBUSB_ERROR_IO;
+  if (dppParseQrUri(enrBoot.global, dppUri, &peerBi) != 0 || !peerBi) {
+    result = LIBUSB_ERROR_INVALID_PARAM;
+    goto cleanup;
+  }
+
+  // Enforce non-DFS channels strictly via apChannel().
+  unsigned chanList[16];
+  size_t chanCount = 0;
+  if (peerBi->num_freq > 0) {
+    for (unsigned i = 0; i < peerBi->num_freq && chanCount < COUNT(chanList); i++) {
+      unsigned ch = dppFreqToChannel(peerBi->freq[i]);
+      if (!apChannel(ch)) continue;
+      bool dup = false;
+      for (size_t j = 0; j < chanCount; j++)
+        if (chanList[j] == ch) { dup = true; break; }
+      if (!dup) chanList[chanCount++] = ch;
+    }
+    if (chanCount == 0) {
+      fputs("DPP: URI channel list contains no legal non-DFS channels\n", stderr);
+      result = LIBUSB_ERROR_NOT_SUPPORTED;
+      goto cleanup;
+    }
+  } else if (fallbackChannel) {
+    chanList[chanCount++] = fallbackChannel;
+  } else {
+    chanList[0] = 1; chanList[1] = 6; chanList[2] = 11;
+    chanCount = 3;
+  }
+
+  static const uint8_t bcast[ETH_ALEN] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+  bool hasPeerMac = wpsValidUnicastMac(peerBi->mac_addr);
+  const uint8_t *targetMac = hasPeerMac ? peerBi->mac_addr : bcast;
+  uint8_t paFrame[128], rxBuf[32768];
+  size_t paLen = 0;
+  if (dppWrapPresenceAnnouncement(enrBoot.bi, paFrame, sizeof(paFrame), &paLen) != 0) {
+    result = LIBUSB_ERROR_IO;
+    goto cleanup;
+  }
+
+  uint64_t overallStart = monotonicMs();
+  if (overallStart == UINT64_MAX) { result = LIBUSB_ERROR_IO; goto cleanup; }
+  bool gotCred = false;
+
+  for (unsigned round = 0; round < wpsDppMaxRetries && !gotCred && !interrupted && result == 0; round++) {
+    for (size_t ci = 0; ci < chanCount && !gotCred && !interrupted && result == 0; ci++) {
+      unsigned ch = chanList[ci];
+      unsigned freq = dppChannelToFreq(ch);
+      if (!apChannel(ch) || !freq) { result = LIBUSB_ERROR_NOT_SUPPORTED; goto cleanup; }
+
+      if ((result = setChannel(usb, ch, efuse)) < 0) goto cleanup;
+      if ((result = calibrateRadio(usb, ch, 20)) < 0) goto cleanup;
+      if ((result = programChannelTxPower(usb, efuse, ch, 20, 0)) < 0) goto cleanup;
+      if ((result = wpsDppSetupStaMac(usb, own, targetMac, true, false)) < 0) goto cleanup;
+      if ((result = writeReg(usb, 0x522, 1, 0x6f)) < 0) goto cleanup; // Mgmt queue only.
+
+      // Transmit DPP Presence Announcement (QSEL=18, Cat 4, Act 9, OUI 50:6f:9a:1a).
+      result = wpsDppSendActionFrame(usb, targetMac, own, targetMac, ch, paFrame, paLen);
+      if (result < 0) goto cleanup;
+
+      bool sentAuthReq = false, gasSent = false;
+      uint8_t gasTok = 0;
+      uint8_t activePeer[ETH_ALEN] = {0};
+      uint64_t dwellStart = monotonicMs();
+      if (dwellStart == UINT64_MAX) { result = LIBUSB_ERROR_IO; goto cleanup; }
+
+      while (!gotCred && !interrupted && result == 0) {
+        uint64_t now = monotonicMs();
+        if (now == UINT64_MAX || now < overallStart || now < dwellStart) {
+          result = LIBUSB_ERROR_IO;
+          break;
+        }
+        if (now - overallStart >= wpsDppTotalTimeoutMs) {
+          result = LIBUSB_ERROR_TIMEOUT;
+          break;
+        }
+        if (now - dwellStart >= dppDwellMs) break;
+
+        // If no Configurator Auth Request arrived after half the dwell, initiate
+        // DPP Auth Request directly using the parsed --dpp-uri bootstrap key.
+        if (!enrAuth && !initAuth && !sentAuthReq && now - dwellStart >= dppDwellMs / 2) {
+          initAuth = dpp_auth_init(enrBoot.global, NULL, peerBi, NULL,
+                                   DPP_CAPAB_ENROLLEE, freq, NULL, 0);
+          if (initAuth && initAuth->req_msg) {
+            result = wpsDppSendActionFrame(usb, targetMac, own, targetMac, ch,
+                                           wpabuf_head_u8(initAuth->req_msg),
+                                           wpabuf_len(initAuth->req_msg));
+            if (result < 0) break;
+            sentAuthReq = true;
+            dwellStart = now;
+            continue;
+          }
+          dppAuthFreeClean(initAuth);
+          initAuth = NULL;
+          sentAuthReq = true;
+        }
+
+        unsigned remDwell = dppDwellMs - (unsigned)(now - dwellStart);
+        unsigned remAll = wpsDppTotalTimeoutMs - (unsigned)(now - overallStart);
+        unsigned waitMs = remDwell < remAll ? remDwell : remAll;
+        if (waitMs > 100) waitMs = 100;
+        int recvd = 0;
+        int r = libusb_bulk_transfer(usb, 0x84, rxBuf, sizeof(rxBuf), &recvd, waitMs);
+        if (r < 0 && r != LIBUSB_ERROR_TIMEOUT) { result = r; break; }
+        if (recvd < 0 || recvd > (int)sizeof(rxBuf)) { result = LIBUSB_ERROR_IO; break; }
+
+        for (size_t off = 0; off + 24 <= (size_t)recvd; ) {
+          struct RxRecord rx;
+          if (decodeRx(rxBuf + off, (size_t)recvd - off, &rx)) break;
+          off += rx.consumed;
+          if (rx.bad || rx.c2h || rx.length < 28) continue;
+          if (rx.frame[0] != 0xd0 || memcmp(rx.frame + 4, own, ETH_ALEN) != 0) continue;
+          const uint8_t *sa = rx.frame + 10;
+          const uint8_t *body = rx.frame + 24;
+          size_t bodyLen = rx.length - 28; // Strip 4-byte FCS.
+
+          struct DppActionFrame af;
+          if (dppUnwrapActionFrame(body, bodyLen, &af) == 0) {
+            if (af.frameType == DPP_FRAME_AUTH_REQ && !enrAuth) {
+              if (initAuth) { dppAuthFreeClean(initAuth); initAuth = NULL; }
+              enrAuth = dpp_auth_req_rx(enrBoot.global, NULL, DPP_CAPAB_ENROLLEE, 0,
+                                        NULL, enrBoot.bi, freq, af.hdr6, af.attrs, af.attrsLen);
+              if (enrAuth && enrAuth->resp_msg) {
+                memcpy(activePeer, sa, ETH_ALEN);
+                result = wpsDppSendActionFrame(usb, activePeer, own, activePeer, ch,
+                                               wpabuf_head_u8(enrAuth->resp_msg),
+                                               wpabuf_len(enrAuth->resp_msg));
+                if (result < 0) break;
+                dwellStart = monotonicMs();
+                if (dwellStart == UINT64_MAX) { result = LIBUSB_ERROR_IO; break; }
+              } else {
+                dppAuthFreeClean(enrAuth);
+                enrAuth = NULL;
+              }
+            } else if (af.frameType == DPP_FRAME_AUTH_RESP && initAuth && !gasSent) {
+              authConf = dpp_auth_resp_rx(initAuth, af.hdr6, af.attrs, af.attrsLen);
+              if (!authConf) {
+                dppAuthFreeClean(initAuth);
+                initAuth = NULL;
+                continue;
+              }
+              memcpy(activePeer, sa, ETH_ALEN);
+              result = wpsDppSendActionFrame(usb, activePeer, own, activePeer, ch,
+                                             wpabuf_head_u8(authConf), wpabuf_len(authConf));
+              wpabuf_clear_free(authConf);
+              authConf = NULL;
+              if (result < 0) break;
+              gasReq = dpp_build_conf_req_helper(initAuth, "t2u-sta", DPP_NETROLE_STA,
+                                                 NULL, NULL, NULL, NULL);
+              if (!gasReq || wpabuf_len(gasReq) < 3) {
+                result = LIBUSB_ERROR_ACCESS;
+                break;
+              }
+              gasTok = wpabuf_head_u8(gasReq)[2];
+              result = wpsDppSendActionFrame(usb, activePeer, own, activePeer, ch,
+                                             wpabuf_head_u8(gasReq), wpabuf_len(gasReq));
+              wpabuf_clear_free(gasReq);
+              gasReq = NULL;
+              if (result < 0) break;
+              gasSent = true;
+              dwellStart = monotonicMs();
+              if (dwellStart == UINT64_MAX) { result = LIBUSB_ERROR_IO; break; }
+            } else if (af.frameType == DPP_FRAME_AUTH_CONF && enrAuth && !gasSent &&
+                       memcmp(sa, activePeer, ETH_ALEN) == 0) {
+              if (dpp_auth_conf_rx(enrAuth, af.hdr6, af.attrs, af.attrsLen) != 0) {
+                dppAuthFreeClean(enrAuth);
+                enrAuth = NULL;
+                result = LIBUSB_ERROR_ACCESS;
+                break;
+              }
+              gasReq = dpp_build_conf_req_helper(enrAuth, "t2u-sta", DPP_NETROLE_STA,
+                                                 NULL, NULL, NULL, NULL);
+              if (!gasReq || wpabuf_len(gasReq) < 3) {
+                result = LIBUSB_ERROR_ACCESS;
+                break;
+              }
+              gasTok = wpabuf_head_u8(gasReq)[2];
+              result = wpsDppSendActionFrame(usb, activePeer, own, activePeer, ch,
+                                             wpabuf_head_u8(gasReq), wpabuf_len(gasReq));
+              wpabuf_clear_free(gasReq);
+              gasReq = NULL;
+              if (result < 0) break;
+              gasSent = true;
+              dwellStart = monotonicMs();
+              if (dwellStart == UINT64_MAX) { result = LIBUSB_ERROR_IO; break; }
+            }
+            continue;
+          }
+
+          uint8_t respTok = 0;
+          uint16_t respStatus = 0xffffu;
+          const uint8_t *respAttrs = NULL;
+          size_t respAttrsLen = 0;
+          struct dpp_authentication *active = enrAuth ? enrAuth : initAuth;
+          if (active && gasSent && memcmp(sa, activePeer, ETH_ALEN) == 0 &&
+              dppUnwrapGasConfigResp(body, bodyLen, &respTok, &respStatus,
+                                     &respAttrs, &respAttrsLen) == 0 &&
+              respTok == gasTok && respStatus == 0) {
+            struct wpabuf respBuf;
+            wpabuf_set(&respBuf, respAttrs, respAttrsLen);
+            if (dpp_conf_resp_rx(active, &respBuf) != 0 || active->num_conf_obj < 1) {
+              result = LIBUSB_ERROR_ACCESS;
+              break;
+            }
+            const struct dpp_config_obj *obj = &active->conf_obj[0];
+            if (wpsDppExtractCred(obj->ssid, obj->ssid_len,
+                                  (const uint8_t *)obj->passphrase, strlen(obj->passphrase),
+                                  obj->psk, obj->psk_set != 0, out) != 0) {
+              result = LIBUSB_ERROR_ACCESS;
+              break;
+            }
+            out->isDpp = true;
+            out->channel = ch;
+            memcpy(out->bssid, activePeer, ETH_ALEN);
+            out->hasBssid = true;
+            gotCred = true;
+            break;
+          }
+        }
+      }
+
+      wpabuf_clear_free(gasReq); gasReq = NULL;
+      wpabuf_clear_free(authConf); authConf = NULL;
+      dppAuthFreeClean(enrAuth); enrAuth = NULL;
+      dppAuthFreeClean(initAuth); initAuth = NULL;
+    }
+  }
+  if (result == 0 && !gotCred)
+    result = interrupted ? LIBUSB_ERROR_INTERRUPTED : LIBUSB_ERROR_TIMEOUT;
+
+cleanup:
+  result = afterCleanup(result, writeReg(usb, 0x522, 1, 0xff));
+  wpabuf_clear_free(gasReq);
+  wpabuf_clear_free(authConf);
+  dppAuthFreeClean(enrAuth);
+  dppAuthFreeClean(initAuth);
+  dppBootstrapDeinit(&enrBoot);
+  if (result < 0) forced_memzero(out, sizeof(*out));
+  return result;
+}
+
+#endif // T2U_WPS_DPP_RADIO && !T2U_WPS_DPP_RADIO_H
