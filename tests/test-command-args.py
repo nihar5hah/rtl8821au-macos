@@ -824,6 +824,37 @@ class CommandArgs(unittest.TestCase):
                 self.assertEqual(res.returncode, 2, (binary, args))
                 self.assertNotIn(b"interface_claimed", res.stdout)
 
+    def test_mesh_arguments(self):
+        root = Path(__file__).resolve().parents[1]
+        for binary in ("t2u", "t2u-sanitized"):
+            for args in (
+                ["mesh", "unused", "MyMesh", "52"],
+                ["mesh", "unused", "MyMesh", "64"],
+                ["mesh", "unused", "MyMesh", "100"],
+                ["mesh", "unused", "MyMesh", "144"],
+                ["mesh", "unused", "MyMesh", "14"],
+                ["mesh", "unused", "MyMesh", "36", "--dfs-client"],
+                ["mesh", "unused", "", "36"],
+                ["mesh", "unused", "X" * 33, "36"],
+                ["mesh", "unused", "MyMesh", "36", "86401"],
+                ["mesh", "unused", "MyMesh", "36", "--mesh-ip", "224.0.0.1"],
+                ["mesh", "unused", "MyMesh", "36", "--mesh-ip", "not-an-ip"],
+                ["mesh", "unused", "MyMesh", "36", "--open"],
+                ["mesh", "unused", "MyMesh", "36", "--wds"],
+                ["mesh", "unused", "MyMesh", "36", "--mesh-ip", "192.168.80.2", "--mesh-ip", "192.168.80.3"],
+                ["ibss", "unused", "MyIBSS", "36", "--mesh-ip", "192.168.80.2"],
+                ["probe", "--mesh-ip", "192.168.80.2"],
+                ["mesh", "unused", "MyMesh"],
+            ):
+                res = subprocess.run([root / "build" / binary, *args],
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=3)
+                self.assertEqual(res.returncode, 2, (binary, args, res.stderr))
+                self.assertNotIn(b"interface_claimed", res.stdout)
+            help_res = subprocess.run([root / "build" / binary, "--help"],
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=3)
+            self.assertEqual(help_res.returncode, 0)
+            self.assertIn(b"mesh FILE MESH_ID CHANNEL", help_res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
