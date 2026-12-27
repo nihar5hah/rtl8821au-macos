@@ -533,6 +533,58 @@ func parseTelemetrySummary(event: String, obj: [String: Any]) -> TelemetrySummar
 // MARK: - Secure Keychain Storage
 
 enum KeychainStore {
+    // Cached Keychain account names so menu construction never blocks the main actor on
+    // synchronous SecItemCopyMatching IPC. Refreshed off-main at launch/periodically and
+    // updated immediately on save/delete.
+    private static let presenceLock = NSLock()
+    private static var savedSSIDs: Set<String> = []
+    private static var presenceGeneration: UInt64 = 0
+
+    static func hasSavedSecret(ssid: String) -> Bool {
+        presenceLock.lock()
+        defer { presenceLock.unlock() }
+        return savedSSIDs.contains(ssid)
+    }
+
+    private static func updatePresence(ssid: String, present: Bool) {
+        presenceLock.lock()
+        presenceGeneration &+= 1
+        if present { savedSSIDs.insert(ssid) } else { savedSSIDs.remove(ssid) }
+        presenceLock.unlock()
+    }
+
+    /// Enumerate account names only (attributes, never secret data) on a background queue.
+    /// Completion runs on the main queue when provided.
+    static func refreshPresence(completion: (() -> Void)? = nil) {
+        presenceLock.lock()
+        let gen = presenceGeneration
+        presenceLock.unlock()
+        DispatchQueue.global(qos: .utility).async {
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: kKeychainService,
+                kSecReturnAttributes as String: true,
+                kSecMatchLimit as String: kSecMatchLimitAll,
+            ]
+            var result: AnyObject?
+            let status = SecItemCopyMatching(query as CFDictionary, &result)
+            var names: Set<String> = []
+            if status == errSecSuccess, let items = result as? [[String: Any]] {
+                for item in items {
+                    if let acct = item[kSecAttrAccount as String] as? String { names.insert(acct) }
+                }
+            }
+            if status == errSecSuccess || status == errSecItemNotFound {
+                presenceLock.lock()
+                if presenceGeneration == gen { savedSSIDs = names }
+                presenceLock.unlock()
+            }
+            if let completion {
+                DispatchQueue.main.async { completion() }
+            }
+        }
+    }
+
     static func load(ssid: String) -> String? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -558,11 +610,16 @@ enum KeychainStore {
             kSecValueData as String: data,
             kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
         ]
-        if SecItemUpdate(query as CFDictionary, attrs as CFDictionary) == errSecSuccess { return true }
+        if SecItemUpdate(query as CFDictionary, attrs as CFDictionary) == errSecSuccess {
+            updatePresence(ssid: ssid, present: true)
+            return true
+        }
         var addQuery = query
         addQuery[kSecValueData as String] = data
         addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+        let added = SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+        if added { updatePresence(ssid: ssid, present: true) }
+        return added
     }
 
     static func delete(ssid: String) -> Bool {
@@ -572,7 +629,11 @@ enum KeychainStore {
             kSecAttrAccount as String: ssid,
         ]
         let status = SecItemDelete(query as CFDictionary)
-        return status == errSecSuccess || status == errSecItemNotFound
+        if status == errSecSuccess || status == errSecItemNotFound {
+            updatePresence(ssid: ssid, present: false)
+            return true
+        }
+        return false
     }
 }
 
@@ -823,17 +884,64 @@ final class ShareBrokerSession {
 final class DriverProcess {
     private(set) var pid: pid_t = 0
     private var stdinWriteFd: Int32 = -1
+    private var stdinSource: DispatchSourceWrite?
+    private var stdinBuffer = Data()
+    private var stdinCloseRequested = false
     private var stdoutSource: DispatchSourceRead?
     private var stderrSource: DispatchSourceRead?
     private var stdoutBuf = Data()
     private var stderrBuf = Data()
+    private var stdoutEOF = false
+    private var stderrEOF = false
     private var running = false
+    private var generation: UInt64 = 0
+    private var stopEscalation: DispatchWorkItem?
     private let lock = NSLock()
+    // Serial queue owns all pipe buffers, read/write sources, and stdin flushing.
+    private let ioQueue = DispatchQueue(label: "com.rtl8821au.t2u.driver.io")
+    private let ioQueueKey = DispatchSpecificKey<UInt8>()
+
+    init() {
+        ioQueue.setSpecific(key: ioQueueKey, value: 1)
+    }
+
+    private func onIOQueue() -> Bool {
+        DispatchQueue.getSpecific(key: ioQueueKey) != nil
+    }
+
+    /// Wait for queued exit teardown without deadlocking if already on ioQueue.
+    private func joinIOQueue() {
+        if !onIOQueue() { ioQueue.sync {} }
+    }
 
     var isRunning: Bool {
         lock.lock()
         defer { lock.unlock() }
         return running
+    }
+
+    /// Blocking full write loop used only before spawn for the small passphrase pipe payload.
+    private static func writeAll(fd: Int32, bytes: [UInt8]) -> Bool {
+        guard !bytes.isEmpty else { return true }
+        var offset = 0
+        var stalls = 0
+        while offset < bytes.count {
+            let n = bytes.withUnsafeBytes { raw -> Int in
+                Darwin.write(fd, raw.baseAddress!.advanced(by: offset), bytes.count - offset)
+            }
+            if n > 0 { offset += n; stalls = 0; continue }
+            if n < 0 && errno == EINTR { continue }
+            if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                stalls += 1
+                if stalls > 500 { return false }
+                var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                let pr = poll(&pfd, 1, 10)
+                if pr < 0 && errno != EINTR { return false }
+                continue
+            }
+            return false
+        }
+        return true
     }
 
     func start(
@@ -846,6 +954,10 @@ final class DriverProcess {
         onStderrLine: @escaping (String) -> Void,
         onExit: @escaping (Int32) -> Void
     ) -> Bool {
+        lock.lock()
+        let busy = running
+        lock.unlock()
+        if busy { return false }
         var inPipe: [Int32] = [-1, -1]
         var outPipe: [Int32] = [-1, -1]
         var errPipe: [Int32] = [-1, -1]
@@ -871,15 +983,20 @@ final class DriverProcess {
                 close(errPipe[0]); close(errPipe[1])
                 return false
             }
+            _ = fcntl(secPipe[1], F_SETNOSIGPIPE, 1)
             var payload = Array((secret + "\n").utf8)
-            payload.withUnsafeBytes { raw in
-                if let base = raw.baseAddress {
-                    _ = Darwin.write(secPipe[1], base, raw.count)
-                }
-            }
+            let wrote = DriverProcess.writeAll(fd: secPipe[1], bytes: payload)
             for i in payload.indices { payload[i] = 0 }
             close(secPipe[1])
             secPipe[1] = -1
+            if !wrote {
+                close(secPipe[0])
+                secPipe[0] = -1
+                if inPipe[0] >= 0 { close(inPipe[0]); close(inPipe[1]) }
+                close(outPipe[0]); close(outPipe[1])
+                close(errPipe[0]); close(errPipe[1])
+                return false
+            }
             fullArgs.insert("--passphrase-fd", at: 1)
             fullArgs.insert(String(secPipe[0]), at: 2)
         }
@@ -932,19 +1049,42 @@ final class DriverProcess {
             if cur >= 0 { _ = fcntl(inPipe[1], F_SETFL, cur | O_NONBLOCK) }
         }
 
+        // Drain any prior run's teardown before resetting the shared pipe state.
+        ioQueue.sync {
+            self.closeStdinNowOnIOQueue()
+            if let src = self.stdoutSource {
+                self.stdoutSource = nil
+                src.cancel()
+            }
+            if let src = self.stderrSource {
+                self.stderrSource = nil
+                src.cancel()
+            }
+            self.stdoutBuf.removeAll(keepingCapacity: false)
+            self.stderrBuf.removeAll(keepingCapacity: false)
+            self.stdoutEOF = false
+            self.stderrEOF = false
+            self.stdinCloseRequested = false
+        }
+
         lock.lock()
+        generation &+= 1
+        let runGeneration = generation
         pid = childPid
         stdinWriteFd = inPipe[1]
         running = true
+        stopEscalation?.cancel()
+        stopEscalation = nil
         lock.unlock()
 
         _ = fcntl(outPipe[0], F_SETFL, O_NONBLOCK)
         _ = fcntl(errPipe[0], F_SETFL, O_NONBLOCK)
 
-        let queue = DispatchQueue(label: "com.rtl8821au.t2u.io")
+        let queue = ioQueue
         let outSrc = DispatchSource.makeReadSource(fileDescriptor: outPipe[0], queue: queue)
         outSrc.setEventHandler { [weak self] in
-            self?.drainFD(outPipe[0], isStdout: true, handler: onStdoutLine)
+            guard let self, !self.stdoutEOF else { return }
+            self.drainFD(outPipe[0], isStdout: true, handler: onStdoutLine)
         }
         outSrc.setCancelHandler { close(outPipe[0]) }
         stdoutSource = outSrc
@@ -952,7 +1092,8 @@ final class DriverProcess {
 
         let errSrc = DispatchSource.makeReadSource(fileDescriptor: errPipe[0], queue: queue)
         errSrc.setEventHandler { [weak self] in
-            self?.drainFD(errPipe[0], isStdout: false, handler: onStderrLine)
+            guard let self, !self.stderrEOF else { return }
+            self.drainFD(errPipe[0], isStdout: false, handler: onStderrLine)
         }
         errSrc.setCancelHandler { close(errPipe[0]) }
         stderrSource = errSrc
@@ -962,23 +1103,30 @@ final class DriverProcess {
             var status: Int32 = 0
             while waitpid(childPid, &status, 0) < 0 && errno == EINTR {}
             let exitCode: Int32 = (status & 0x7f) == 0 ? ((status >> 8) & 0xff) : (128 + (status & 0x7f))
-            if let self {
-                self.lock.lock()
-                if self.pid == childPid {
-                    if self.stdinWriteFd >= 0 {
-                        close(self.stdinWriteFd)
-                        self.stdinWriteFd = -1
+            guard let self else { return }
+            self.lock.lock()
+            let owned = self.running && self.pid == childPid && self.generation == runGeneration
+            if owned {
+                let pendingStop = self.stopEscalation
+                self.stopEscalation = nil
+                // Queue teardown before clearing `running`, so a start() that sees
+                // !isRunning and syncs on ioQueue waits behind this teardown.
+                queue.async {
+                    self.closeStdinNowOnIOQueue()
+                    if !self.stdoutEOF {
+                        self.finalDrain(outPipe[0], isStdout: true, handler: onStdoutLine)
                     }
-                    self.running = false
-                    self.pid = 0
+                    if !self.stderrEOF {
+                        self.finalDrain(errPipe[0], isStdout: false, handler: onStderrLine)
+                    }
+                    DispatchQueue.main.async { onExit(exitCode) }
                 }
+                self.running = false
+                self.pid = 0
                 self.lock.unlock()
-            }
-            queue.async {
-                self?.stdoutSource?.cancel()
-                self?.stderrSource?.cancel()
-                self?.stdoutSource = nil
-                self?.stderrSource = nil
+                pendingStop?.cancel()
+            } else {
+                self.lock.unlock()
                 DispatchQueue.main.async { onExit(exitCode) }
             }
         }
@@ -986,52 +1134,203 @@ final class DriverProcess {
     }
 
     func writeStdinLine(_ line: String) {
-        let payload = Array((line.hasSuffix("\n") ? line : line + "\n").utf8)
-        lock.lock()
-        let fd = running ? stdinWriteFd : -1
-        if fd >= 0 {
-            payload.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress else { return }
-                var written = 0
-                while written < raw.count {
-                    let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
-                    if n > 0 {
-                        written += n
-                    } else if n < 0 && errno == EINTR {
-                        continue
-                    } else {
-                        break
-                    }
-                }
-            }
+        let payload = Data((line.hasSuffix("\n") ? line : line + "\n").utf8)
+        ioQueue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let open = self.running && self.stdinWriteFd >= 0 && !self.stdinCloseRequested
+            if open { self.stdinBuffer.append(payload) }
+            self.lock.unlock()
+            if open { self.flushStdinOnIOQueue() }
         }
-        lock.unlock()
     }
 
-    func closeStdin() {
+    /// Runs on ioQueue. Writes buffered bytes without dropping any on short writes/EINTR/EAGAIN.
+    private func flushStdinOnIOQueue() {
+        lock.lock()
+        let fd = stdinWriteFd
+        let open = running
+        let pending = stdinBuffer
+        lock.unlock()
+        guard fd >= 0, open else { return }
+        guard !pending.isEmpty else {
+            lock.lock()
+            let closeNow = stdinCloseRequested
+            lock.unlock()
+            if closeNow { closeStdinNowOnIOQueue() } else { cancelStdinWriteSource() }
+            return
+        }
+        var offset = 0
+        var wouldBlock = false
+        let bytes = [UInt8](pending)
+        while offset < bytes.count {
+            let n = bytes.withUnsafeBytes { raw -> Int in
+                Darwin.write(fd, raw.baseAddress!.advanced(by: offset), bytes.count - offset)
+            }
+            if n > 0 { offset += n; continue }
+            if n < 0 && errno == EINTR { continue }
+            if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                wouldBlock = true
+                break
+            }
+            // EPIPE or fatal fd error: child is gone; discard remaining bytes.
+            offset = bytes.count
+            break
+        }
+        lock.lock()
+        if fd == stdinWriteFd {
+            if offset >= pending.count {
+                stdinBuffer.removeAll(keepingCapacity: true)
+            } else if offset > 0 {
+                stdinBuffer.removeFirst(offset)
+            }
+        }
+        let remaining = !stdinBuffer.isEmpty && running && stdinWriteFd == fd
+        let closeNow = !remaining && stdinCloseRequested
+        lock.unlock()
+        if closeNow {
+            closeStdinNowOnIOQueue()
+        } else if remaining && wouldBlock {
+            armStdinWriteSource(fd: fd)
+        } else if !remaining {
+            cancelStdinWriteSource()
+        }
+    }
+
+    private func armStdinWriteSource(fd: Int32) {
+        if stdinSource != nil { return }
+        let src = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: ioQueue)
+        src.setEventHandler { [weak self] in
+            self?.flushStdinOnIOQueue()
+        }
+        src.setCancelHandler {}
+        stdinSource = src
+        src.resume()
+    }
+
+    private func cancelStdinWriteSource() {
+        if let src = stdinSource {
+            stdinSource = nil
+            src.cancel()
+        }
+    }
+
+    /// Close stdin immediately, discarding any pending buffered bytes (used on process teardown).
+    private func closeStdinNowOnIOQueue() {
+        cancelStdinWriteSource()
         lock.lock()
         if stdinWriteFd >= 0 {
             close(stdinWriteFd)
             stdinWriteFd = -1
         }
+        stdinBuffer.removeAll(keepingCapacity: false)
+        stdinCloseRequested = false
         lock.unlock()
+    }
+
+    private func requestStdinCloseOnIOQueue() {
+        lock.lock()
+        let open = running && stdinWriteFd >= 0
+        if !open {
+            lock.unlock()
+            closeStdinNowOnIOQueue()
+            return
+        }
+        stdinCloseRequested = true
+        let empty = stdinBuffer.isEmpty
+        lock.unlock()
+        if empty {
+            closeStdinNowOnIOQueue()
+        } else {
+            flushStdinOnIOQueue()
+        }
+    }
+
+    /// Request stdin close after all buffered bytes have been written to the pipe.
+    func closeStdin() {
+        if onIOQueue() {
+            requestStdinCloseOnIOQueue()
+        } else {
+            ioQueue.sync { self.requestStdinCloseOnIOQueue() }
+        }
     }
 
     private func drainFD(_ fd: Int32, isStdout: Bool, handler: @escaping (String) -> Void) {
         var chunk = [UInt8](repeating: 0, count: 4096)
         while true {
+            if isStdout ? stdoutEOF : stderrEOF { return }
             let n = Darwin.read(fd, &chunk, chunk.count)
             if n > 0 {
+                let data = Data(chunk[0..<n])
                 if isStdout {
-                    stdoutBuf.append(contentsOf: chunk[0..<n])
+                    stdoutBuf.append(data)
                     emitLines(&stdoutBuf, handler: handler)
                 } else {
-                    stderrBuf.append(contentsOf: chunk[0..<n])
+                    stderrBuf.append(data)
                     emitLines(&stderrBuf, handler: handler)
                 }
-            } else {
-                break
+                continue
             }
+            if n == 0 {
+                finishReadStream(isStdout: isStdout, handler: handler)
+                return
+            }
+            if errno == EINTR { continue }
+            if errno == EAGAIN || errno == EWOULDBLOCK { return }
+            finishReadStream(isStdout: isStdout, handler: handler)
+            return
+        }
+    }
+
+    /// Final bounded read after the child exited; delivers trailing unterminated data, then EOF.
+    private func finalDrain(_ fd: Int32, isStdout: Bool, handler: @escaping (String) -> Void) {
+        if isStdout ? stdoutEOF : stderrEOF { return }
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        var total = 0
+        while total < 4 * 1024 * 1024 {
+            let n = Darwin.read(fd, &chunk, chunk.count)
+            if n > 0 {
+                total += n
+                let data = Data(chunk[0..<n])
+                if isStdout {
+                    stdoutBuf.append(data)
+                    emitLines(&stdoutBuf, handler: handler)
+                } else {
+                    stderrBuf.append(data)
+                    emitLines(&stderrBuf, handler: handler)
+                }
+                continue
+            }
+            if n < 0 && errno == EINTR { continue }
+            break
+        }
+        finishReadStream(isStdout: isStdout, handler: handler)
+    }
+
+    private func finishReadStream(isStdout: Bool, handler: @escaping (String) -> Void) {
+        if isStdout {
+            if stdoutEOF { return }
+            stdoutEOF = true
+            flushRemainder(&stdoutBuf, handler: handler)
+            let src = stdoutSource
+            stdoutSource = nil
+            src?.cancel()
+        } else {
+            if stderrEOF { return }
+            stderrEOF = true
+            flushRemainder(&stderrBuf, handler: handler)
+            let src = stderrSource
+            stderrSource = nil
+            src?.cancel()
+        }
+    }
+
+    private func flushRemainder(_ buf: inout Data, handler: @escaping (String) -> Void) {
+        guard !buf.isEmpty else { return }
+        let data = buf
+        buf.removeAll(keepingCapacity: false)
+        if let line = String(data: data, encoding: .utf8) {
+            DispatchQueue.main.async { handler(line) }
         }
     }
 
@@ -1049,15 +1348,25 @@ final class DriverProcess {
         lock.lock()
         let target = pid
         let active = running
+        let gen = generation
+        if active && target > 0 { _ = kill(target, SIGINT) }
+        stopEscalation?.cancel()
+        var work: DispatchWorkItem?
+        if active && target > 0 {
+            let item = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                if self.running && self.pid == target && self.generation == gen {
+                    _ = kill(target, SIGTERM)
+                }
+                self.lock.unlock()
+            }
+            work = item
+            stopEscalation = item
+        }
         lock.unlock()
-        guard active, target > 0 else { return }
-        kill(target, SIGINT)
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 4.0) { [weak self] in
-            guard let self else { return }
-            self.lock.lock()
-            let stillSame = self.running && self.pid == target
-            self.lock.unlock()
-            if stillSame { kill(target, SIGTERM) }
+        if let work {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 4.0, execute: work)
         }
     }
 
@@ -1066,31 +1375,38 @@ final class DriverProcess {
         lock.lock()
         let target = pid
         let active = running
+        if active && target > 0 { _ = kill(target, SIGTERM) }
         lock.unlock()
-        guard active, target > 0 else { return }
-        kill(target, SIGTERM)
-        let deadline = Date().addingTimeInterval(Double(max(0, timeoutMs)) / 1000.0)
-        while Date() < deadline {
-            lock.lock()
-            let stillSame = running && pid == target
-            lock.unlock()
-            if !stillSame { return }
-            usleep(20_000)
-        }
-        lock.lock()
-        let stillSame = running && pid == target
-        lock.unlock()
-        if stillSame {
-            kill(target, SIGKILL)
-            let killDeadline = Date().addingTimeInterval(0.2)
-            while Date() < killDeadline {
+        if active && target > 0 {
+            let deadline = Date().addingTimeInterval(Double(max(0, timeoutMs)) / 1000.0)
+            var alive = true
+            while Date() < deadline {
                 lock.lock()
-                let alive = running && pid == target
+                alive = running && pid == target
                 lock.unlock()
-                if !alive { return }
-                usleep(10_000)
+                if !alive { break }
+                usleep(20_000)
+            }
+            if alive {
+                lock.lock()
+                alive = running && pid == target
+                if alive { _ = kill(target, SIGKILL) }
+                lock.unlock()
+                if alive {
+                    let killDeadline = Date().addingTimeInterval(0.2)
+                    while Date() < killDeadline {
+                        lock.lock()
+                        alive = running && pid == target
+                        lock.unlock()
+                        if !alive { break }
+                        usleep(10_000)
+                    }
+                }
             }
         }
+        // If the process exited, its teardown was queued before running became false.
+        // Join it so trailing output is flushed before this synchronous call returns.
+        joinIOQueue()
     }
 }
 
@@ -1275,6 +1591,7 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
     private var dashboardHistory: [String] = []
     private let maxDashboardHistory = 200
     private var shareBroker: ShareBrokerSession?
+    private var keychainPresenceTimer: Timer?
 
     private var adapterPresent = false
     private var userStoppedSession = false
@@ -1363,6 +1680,10 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         loadSavedProfiles()
+        KeychainStore.refreshPresence { [weak self] in self?.rebuildMenu() }
+        keychainPresenceTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { _ in
+            KeychainStore.refreshPresence()
+        }
 
         // Consume launchd com.apple.iokit.matching USB attach events cleanly so launchd
         // auto-starts the app on plug-in without respawning in a loop.
@@ -1412,6 +1733,8 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        keychainPresenceTimer?.invalidate()
+        keychainPresenceTimer = nil
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         cancelCaptivePortalProbe()
         activeProcess?.stopGracefully()
@@ -1791,7 +2114,7 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         if !networks.isEmpty {
             for net in networks.prefix(15) {
                 let band = net.channel <= 14 ? "2.4G" : "5G"
-                let saved = KeychainStore.load(ssid: net.ssid) != nil ? " ★" : ""
+                let saved = KeychainStore.hasSavedSecret(ssid: net.ssid) ? " ★" : ""
                 let title = "\(net.ssid)\(saved)  [\(net.security) • \(band) ch \(net.channel) • \(net.rssi) dBm]"
                 let item = NSMenuItem(title: title, action: #selector(actionJoinScanned(_:)), keyEquivalent: "")
                 item.target = self
@@ -2353,6 +2676,10 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         let ssid = ssidField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !ssid.isEmpty, let ch = Int(chField.stringValue.trimmingCharacters(in: .whitespaces)) else { return }
+        guard !ssid.hasPrefix("-") else {
+            showAlert(title: "Invalid network name", message: "Network names starting with '-' are not supported by the menu bar app; use the t2u CLI with '--'.")
+            return
+        }
         let sec = secPopup.titleOfSelectedItem ?? "WPA2"
         let secret = passField.stringValue
         if securityRequiresPassphrase(security: sec, owe: sec == "OWE") && !secret.isEmpty {
@@ -2725,6 +3052,10 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         let ssid = ssidField.stringValue.trimmingCharacters(in: .whitespaces)
         let ch = Int(chField.stringValue.trimmingCharacters(in: .whitespaces)) ?? 6
         guard !ssid.isEmpty else { return }
+        guard !ssid.hasPrefix("-") else {
+            showAlert(title: "Invalid network name", message: "Network names starting with '-' are not supported by the menu bar app; use the t2u CLI with '--'.")
+            return
+        }
         launchDriver(args: ["ibss", firmwarePath, ssid, String(ch), "0"], newMode: .ibss(ssid: ssid, channel: ch))
     }
 
