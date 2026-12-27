@@ -540,7 +540,8 @@ struct ApSession {
     uint64_t startedAtMs, lastRxMs, nextRetransMs;
     void *wrap;
   } eapStas[AP_MAX_STAS];
-  bool hasPassphrase, open, oweMode, wdsMode, pmfEnabled, extraPmfEnabled, hwCryptoActive, gtkCamDirty;
+  bool hasPassphrase, open, oweMode, wdsMode, pmfEnabled, extraPmfEnabled;
+  bool hwCryptoActive, hwCryptoRetired, hwRxOffPending, gtkCamDirty;
   uint32_t camClearMask;
   uint8_t extraRsn[257];
   size_t extraRsnLen;
@@ -1038,6 +1039,18 @@ static struct wpa_authenticator *apStaAuth(const struct ApSession *s, const stru
   return s ? s->auth : NULL;
 }
 
+static bool apHwCryptoAllowed(const struct ApSession *s) {
+  return s && hwCryptoCfg.enabled && !s->open && !s->pmfEnabled && !s->hwCryptoRetired;
+}
+
+static void apRetireHwCrypto(struct ApSession *s) {
+  if (!s || !s->hwCryptoActive) return;
+  // Queued TX and RX still belong to the old CAM key, so PNs could repeat or poison replay state.
+  // ponytail: software CCMP after the first rekey; drain chip FIFOs before reloading CAM if speed matters.
+  s->hwCryptoActive = false;
+  s->hwCryptoRetired = s->hwRxOffPending = true;
+}
+
 static int apSessionKey(void *ctx, int vlan, enum wpa_alg algorithm,
                         const uint8_t *address, int index, uint8_t *key,
                         size_t length, enum key_flag flags) {
@@ -1100,6 +1113,8 @@ static int apSessionKey(void *ctx, int vlan, enum wpa_alg algorithm,
     }
     if (flags == KEY_FLAG_PAIRWISE_RX_TX) {
       bool sameKey = (sta->pairwise == 2 && !memcmp(sta->ptk, key, 16));
+      bool isRekey = (sta->pairwise == 2 && memcmp(sta->ptk, key, 16)) ||
+                     (sta->pairwise == 1 && sta->prevPtkValid);
       if (sta->pairwise == 2 && memcmp(sta->ptk, key, 16)) {
         memcpy(sta->prevPtk, sta->ptk, 16);
         memcpy(sta->prevRxPn, sta->rxPn, sizeof(sta->rxPn));
@@ -1116,7 +1131,8 @@ static int apSessionKey(void *ctx, int vlan, enum wpa_alg algorithm,
       if (!sameKey) {
         sta->mgmtTxPn = 0;
         sta->mgmtRxPn = 0;
-        sta->camDirty = true;
+        if (isRekey && sta->bssIndex == 0) apRetireHwCrypto(s);
+        if (!s->hwCryptoRetired) sta->camDirty = true;
       }
       return 0;
     }
@@ -1133,11 +1149,13 @@ static int apSessionKey(void *ctx, int vlan, enum wpa_alg algorithm,
       return 0;
     }
     if (s->installed && s->groupIndex == (unsigned)index && !memcmp(s->gtk, key, 16)) return 0;
+    bool isGtkRekey = s->installed > 0;
     memcpy(s->gtk, key, 16);
     s->groupIndex = (unsigned)index;
     s->groupTxPn = 0;
     s->installed++;
-    s->gtkCamDirty = true;
+    if (isGtkRekey) apRetireHwCrypto(s);
+    if (!s->hwCryptoRetired) s->gtkCamDirty = true;
     return 0;
   }
 }
@@ -3945,7 +3963,26 @@ static int flushAllApEapol(libusb_device_handle *usb, struct ApSession *s, uint8
 }
 
 static int apSyncCam(libusb_device_handle *usb, struct ApSession *s) {
+  static bool pmfNoticePrinted;
   if (!usb || !s || !hwCryptoCfg.enabled || s->open) return 0;
+  if (s->hwCryptoRetired) {
+    // RX decrypt off; TXENC stays on so already queued frames still leave encrypted under the old key.
+    if (s->hwRxOffPending) TRY(updateReg(usb, 0x680, 2, 0x08, 0));
+    s->hwRxOffPending = false;
+    return 0;
+  }
+  if (!apHwCryptoAllowed(s)) {
+    if (s->hwCryptoActive) {
+      TRY(camEnableEngine(usb, false));
+      TRY(camClearAll(usb));
+      s->hwCryptoActive = false;
+    }
+    if (s->pmfEnabled && !pmfNoticePrinted) {
+      pmfNoticePrinted = true;
+      fputs("hw-crypto: disabled for PMF AP session (RTL8821AU CAM breaks unicast mgmt nonce); using SW CCMP\n", stderr);
+    }
+    return 0;
+  }
   static const uint8_t bcast[6] = {0xff,0xff,0xff,0xff,0xff,0xff};
   bool needEnable = s->gtkCamDirty && s->installed && (s->groupIndex == 1 || s->groupIndex == 2);
   for (unsigned i = 0; !needEnable && i < AP_MAX_STAS; i++)
@@ -3967,6 +4004,7 @@ static int apSyncCam(libusb_device_handle *usb, struct ApSession *s) {
     }
     if (!anyClear) return 0;
   }
+  if (anyClear) TRY(txAsyncFlush(usb));
   uint32_t cleared = 0;
   for (unsigned i = 0; i < AP_MAX_STAS; i++) {
     if (!(s->camClearMask & (1u << i))) continue;
@@ -4128,7 +4166,7 @@ static int apRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
   printf("AP %s started: SSID=%s channel=%u %s%u+WMM+PS+rekey (%s%s%s%s%s%s%s%s); up to %u clients, %s\n",
          apShareMode ? "share-test" : apLocalMode ? "local" : "test", ssid, channel,
          width == 80 ? "VHT" : "HT", width, secName,
-         hwCryptoCfg.enabled && !s.open ? "+HW-CAM" : "",
+         apHwCryptoAllowed(&s) ? "+HW-CAM" : "",
          s.wdsMode ? "+WDS" : "",
          s.extraSsidLen ? "+MBSSID" : "",
          apHasOweTransBss(&s) ? "+OWE-TRANS" : "",
@@ -4363,7 +4401,7 @@ static int apRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
     }
     (void)apWpa3EntTick(&s, now);
     result = flushAllApEapol(usb, &s, txBuffer);
-    if (!result && usb && s.hwCryptoActive) result = apSyncCam(usb, &s);
+    if (!result && usb && (s.hwCryptoActive || s.hwRxOffPending)) result = apSyncCam(usb, &s);
     if (result) break;
     int received = 0;
     int read = rxRead(usb, &rxBuffer, &received, apShare.fd, apShareMode ? apShare.control : -1, 100);
@@ -4431,7 +4469,7 @@ static int apRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
                    sta->pmfActive ? ", PMF-protected" : "");
             if (apShareMode && sta->shareAdded) (void)apShareControlClient('D', sta->mac);
             apResetSta(&s, sta);
-            if (s.hwCryptoActive && usb) (void)apSyncCam(usb, &s);
+            if ((s.hwCryptoActive || s.hwRxOffPending) && usb) (void)apSyncCam(usb, &s);
             if (!apLocalMode && !apShareMode) { result = SESSION_LINK_LOST; break; }
           }
         }
@@ -4565,7 +4603,7 @@ static int apRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
         seen.auths++;
         size_t length = apManagementReplyEx(txBuffer, &reqAp, reqBssid, sta->mac, false, 0, 0, NULL);
         result = length ? transmitFrame(usb, 0x09, txBuffer, length) : LIBUSB_ERROR_IO;
-        if (!result && usb && s.hwCryptoActive) result = apSyncCam(usb, &s);
+        if (!result && usb && (s.hwCryptoActive || s.hwRxOffPending)) result = apSyncCam(usb, &s);
       } else if (request == 2 || request == 3) {
         if (request == 3 && reqBssIdx == 0 && s.ftMode && elems.mdie && elems.ftie) {
           size_t ftLen = apHandleFtReassoc(&s, frame, rx.length - 4, &elems, txBuffer);
@@ -4731,7 +4769,7 @@ static int apRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
   result = afterCancellation(result, interrupted);
 done:
   txAsyncStop(usb);
-  if (s.hwCryptoActive && usb) {
+  if ((s.hwCryptoActive || s.hwCryptoRetired) && usb) {
     (void)camEnableEngine(usb, false);
     (void)camClearAll(usb);
     s.hwCryptoActive = false;

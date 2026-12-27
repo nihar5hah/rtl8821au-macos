@@ -4642,70 +4642,6 @@ static size_t solicit6Packet(uint8_t packet[80], const struct in6_addr *own,
   return 48 + payload;
 }
 
-enum Nd6State { ND6_INCOMPLETE, ND6_REACHABLE, ND6_STALE, ND6_DELAY, ND6_PROBE, ND6_FAILED };
-struct Nd6Resolution {
-  struct in6_addr target;
-  uint64_t updatedAt, nextProbe;
-  unsigned probes;
-  unsigned reachableMs; // Caller supplies randomized reachability interval.
-  uint8_t mac[6];
-  enum Nd6State state;
-};
-
-// 1=multicast resolution, 2=unicast reachability probe, 0=no transmission due.
-static int nd6Due(struct Nd6Resolution *n, uint64_t now) {
-  if (!nd6Unicast(&n->target) || now == UINT64_MAX || now < n->updatedAt)
-    return LIBUSB_ERROR_IO;
-  n->updatedAt = now;
-  if (n->state == ND6_FAILED) return LIBUSB_ERROR_TIMEOUT;
-  if (n->state == ND6_REACHABLE && now >= n->nextProbe) n->state = ND6_STALE;
-  if (n->state == ND6_DELAY && now >= n->nextProbe) { n->state = ND6_PROBE; n->probes = 0; }
-  if (n->state != ND6_INCOMPLETE && n->state != ND6_PROBE) return 0;
-  if (now < n->nextProbe) return 0;
-  if (n->probes >= 3) { n->state = ND6_FAILED; return LIBUSB_ERROR_TIMEOUT; }
-  return n->state == ND6_PROBE ? 2 : 1;
-}
-
-// Called when data needs this neighbor. Stale use starts DELAY; cached MAC
-// remains usable during DELAY/PROBE, but never after failed reachability.
-static int nd6Use(struct Nd6Resolution *n, uint64_t now) {
-  int due = nd6Due(n, now);
-  if (due < 0) return due;
-  if (n->state == ND6_INCOMPLETE) return 0;
-  if (!unicastMac(n->mac)) return LIBUSB_ERROR_IO;
-  if (n->state == ND6_STALE) {
-    if (now > UINT64_MAX - 5000) return LIBUSB_ERROR_IO;
-    n->state = ND6_DELAY; n->nextProbe = now + 5000;
-  }
-  return 1;
-}
-
-// Arm only after successful USB transmission; a caller must stop on send error.
-static int nd6Sent(struct Nd6Resolution *n, uint64_t now, unsigned retransmitMs) {
-  if (!retransmitMs || now > UINT64_MAX - retransmitMs || nd6Due(n, now) <= 0)
-    return LIBUSB_ERROR_IO;
-  n->probes++; n->updatedAt = now; n->nextProbe = now + retransmitMs;
-  return 0;
-}
-
-// Only use decoded messages from WPA-authenticated frames of this connection.
-static bool nd6Reply(struct Nd6Resolution *n, const struct in6_addr *own,
-                     const struct Nd6Message *message, const uint8_t sourceMac[6], uint64_t now) {
-  if (!n->probes || (n->state != ND6_INCOMPLETE && n->state != ND6_PROBE) ||
-      !n->reachableMs || now > UINT64_MAX - n->reachableMs || now < n->updatedAt ||
-      (n->probes >= 3 && now >= n->nextProbe) || message->type != 136 ||
-      !(message->flags & 0x40) || !nd6Unicast(own) ||
-      memcmp(&message->destination, own, 16) || memcmp(&message->target, &n->target, 16) ||
-      !unicastMac(sourceMac)) return false;
-  // Unicast probes may be answered without TLLA (RFC4861 section 7.2.4).
-  // Initial resolution still needs it; omission cannot replace a cached MAC.
-  if (message->hasMac ? memcmp(message->mac, sourceMac, 6) :
-      (n->state != ND6_PROBE || memcmp(n->mac, sourceMac, 6))) return false;
-  memcpy(n->mac, sourceMac, 6); n->updatedAt = now; n->state = ND6_REACHABLE;
-  n->nextProbe = now + n->reachableMs; n->probes = 0;
-  return true;
-}
-
 static size_t nd6Fixture(uint8_t packet[128], unsigned type, bool dad) {
   memset(packet, 0, 128); memcpy(packet, "\xaa\xaa\x03\0\0\0\x86\xdd", 8);
   uint8_t *ip = packet + 8, *icmp = ip + 40;
@@ -4821,62 +4757,7 @@ static int nd6Selftest(void) {
       !decodeNd6(packet, 72, &n) || n.hasMac || !IN6_IS_ADDR_UNSPECIFIED(&n.source)) return 1;
   if (solicit6Packet(packet, &own, &target, mac, true) != 80 ||
       !decodeNd6(packet, 80, &n) || memcmp(&n.destination, &target, 16)) return 1;
-  struct Nd6Resolution pending = {.target=target, .updatedAt=1000, .reachableMs=30000};
-  nd6Fixture(packet, 136, false);
-  memcpy(packet + 16, &target, 16);
-  memcpy(packet + 32, &own, 16); WPA_PUT_BE16(packet + 50, 0);
-  WPA_PUT_BE16(packet + 50, nd6Checksum(packet + 8, 32));
-  if (!decodeNd6(packet, 80, &n) || nd6Reply(&pending, &own, &n, mac, 1000) ||
-      nd6Due(&pending, 999) != LIBUSB_ERROR_IO) return 1;
-  for (unsigned attempt = 0; attempt < 3; attempt++) {
-    uint64_t now = 1000 + attempt * 2000;
-    if (nd6Due(&pending, now) != 1 || nd6Sent(&pending, now + 1000, 1000) ||
-        nd6Due(&pending, now + 1999)) return 1;
-  }
-  struct Nd6Resolution expired = pending;
-  if (nd6Due(&expired, 7000) != LIBUSB_ERROR_TIMEOUT || expired.state != ND6_FAILED ||
-      nd6Reply(&expired, &own, &n, mac, 7000) ||
-      nd6Sent(&expired, 7000, 1000) != LIBUSB_ERROR_IO) return 1;
-  struct Nd6Message wrong = n; wrong.target.s6_addr[15] ^= 1;
-  if (nd6Reply(&pending, &own, &wrong, mac, 6999)) return 1;
-  wrong = n; wrong.destination.s6_addr[15] ^= 1;
-  if (nd6Reply(&pending, &own, &wrong, mac, 6999)) return 1;
-  wrong = n; wrong.hasMac = false;
-  if (nd6Reply(&pending, &own, &wrong, mac, 6999) ||
-      nd6Reply(&pending, &own, &n, mac, UINT64_MAX) ||
-      nd6Reply(&pending, &own, &n, mac, 5999)) return 1;
-  wrong = n; wrong.flags &= ~0x40;
-  if (nd6Reply(&pending, &own, &wrong, mac, 6999) ||
-      nd6Reply(&pending, &own, &n, (uint8_t[]){2,0,0,0,0,3}, 6999) ||
-      !nd6Reply(&pending, &own, &n, mac, 6999) || nd6Due(&pending, 7000) ||
-      memcmp(pending.mac, mac, 6) || nd6Reply(&pending, &own, &n, mac, 7000)) return 1;
-  if (nd6Due(&pending, 36999) || pending.state != ND6_STALE ||
-      nd6Use(&pending, 37000) != 1 || pending.state != ND6_DELAY ||
-      nd6Due(&pending, 41999) || nd6Due(&pending, 42000) != 2 ||
-      pending.state != ND6_PROBE || nd6Use(&pending, 42000) != 1 ||
-      nd6Sent(&pending, 42001, 1000) || !nd6Reply(&pending, &own, &n, mac, 42002) ||
-      pending.state != ND6_REACHABLE || pending.probes) return 1;
-  struct Nd6Resolution noOption = pending;
-  noOption.state = ND6_PROBE; noOption.probes = 1; noOption.nextProbe = 43002;
-  WPA_PUT_BE16(packet + 12, 24); WPA_PUT_BE16(packet + 50, 0);
-  WPA_PUT_BE16(packet + 50, nd6Checksum(packet + 8, 24));
-  struct Nd6Message withoutMac;
-  if (!decodeNd6(packet, 72, &withoutMac) || withoutMac.hasMac ||
-      nd6Reply(&noOption, &own, &withoutMac, (uint8_t[]){2,0,0,0,0,3}, 42003) ||
-      !nd6Reply(&noOption, &own, &withoutMac, mac, 42003) ||
-      noOption.state != ND6_REACHABLE || memcmp(noOption.mac, mac, 6)) return 1;
-  if (nd6Use(&pending, 72002) != 1 || pending.state != ND6_DELAY) return 1;
-  for (unsigned attempt = 0; attempt < 3; attempt++)
-    if (nd6Due(&pending, 77002 + 1000 * attempt) != 2 ||
-        nd6Sent(&pending, 77002 + 1000 * attempt, 1000)) return 1;
-  if (nd6Use(&pending, 80002) != LIBUSB_ERROR_TIMEOUT ||
-      nd6Use(&pending, 80001) != LIBUSB_ERROR_IO ||
-      nd6Reply(&pending, &own, &n, mac, 80003)) return 1;
-  pending = (struct Nd6Resolution){.target=target, .reachableMs=30000};
-  if (nd6Sent(&pending, UINT64_MAX, 1000) != LIBUSB_ERROR_IO ||
-      nd6Sent(&pending, 1000, 0) != LIBUSB_ERROR_IO) return 1;
-  puts("PASS: IPv6 NS/DAD construction and solicited resolution timing, retry limit, identity and replay gates");
-  puts("PASS: IPv6 reachable/stale/delay/unicast-probe transitions, refreshed reachability and terminal failure");
+  puts("PASS: IPv6 NS/DAD construction");
   return 0;
 }
 

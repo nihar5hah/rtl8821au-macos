@@ -2561,17 +2561,33 @@ static void testApAuditRegressions(void) {
     size_t hwTx = apEncryptEx(&s, bssid, peer, msg, sizeof(msg), tx, false, false, 0);
     assert(hwTx == 40 + 24 + 8 + sizeof(msg) && (WPA_GET_LE32(tx + 4) & (3u << 22)));
 
-    // Reinstalling the exact same PTK preserves mgmtTxPn/mgmtRxPn; new PTK resets them.
+    // Reinstalling the exact same PTK preserves mgmtTxPn/mgmtRxPn; new PTK resets them and retires HW crypto.
     sta->mgmtTxPn = 5; sta->mgmtRxPn = 9; sta->txPn = 12; sta->rxPn[16] = 17; sta->camDirty = false;
     uint8_t sameKey[16], newKey[16];
     memset(sameKey, 0x77, 16);
     memset(newKey, 0xaa, 16);
     assert(!apSessionKey(&s.authCtx[0], 0, WPA_ALG_CCMP, peer, 0, sameKey, 16, KEY_FLAG_PAIRWISE_RX_TX));
     assert(sta->mgmtTxPn == 5 && sta->mgmtRxPn == 9 && sta->txPn == 12 &&
-           sta->rxPn[16] == 17 && !sta->camDirty);
+           sta->rxPn[16] == 17 && !sta->camDirty && s.hwCryptoActive && !s.hwCryptoRetired);
     assert(!apSessionKey(&s.authCtx[0], 0, WPA_ALG_CCMP, peer, 0, newKey, 16, KEY_FLAG_PAIRWISE_RX_TX));
     assert(sta->mgmtTxPn == 0 && sta->mgmtRxPn == 0 && sta->txPn == 0 &&
-           sta->rxPn[16] == 0 && sta->camDirty);
+           sta->rxPn[16] == 0 && !s.hwCryptoActive && s.hwCryptoRetired && s.hwRxOffPending && !sta->camDirty);
+
+    // apHwCryptoAllowed refuses PMF sessions and retired sessions, allows non-PMF WPA2 with --hw-crypto.
+    hwCryptoCfg.enabled = true;
+    assert(!apHwCryptoAllowed(&s)); // PMF enabled and retired.
+    s.hwCryptoRetired = false;
+    assert(!apHwCryptoAllowed(&s)); // PMF still enabled.
+    s.pmfEnabled = false;
+    assert(apHwCryptoAllowed(&s));
+    // Primary GTK rotation while HW crypto is active retires HW crypto.
+    s.hwCryptoActive = true; s.hwRxOffPending = false; s.gtkCamDirty = false;
+    uint8_t nextGtk[16];
+    memset(nextGtk, 0x99, 16);
+    assert(!apSessionKey(&s.authCtx[0], 0, WPA_ALG_CCMP, NULL, 2, nextGtk, 16, KEY_FLAG_GROUP_TX_DEFAULT));
+    assert(!s.hwCryptoActive && s.hwCryptoRetired && s.hwRxOffPending && !s.gtkCamDirty && !apHwCryptoAllowed(&s));
+    hwCryptoCfg.enabled = false;
+    s.pmfEnabled = true; s.hwCryptoRetired = false; s.hwRxOffPending = false;
 
     // HW-decrypted branch of apDecryptWds must refuse non-EAPOL data when !sta->authorized.
     sta->authorized = false;
