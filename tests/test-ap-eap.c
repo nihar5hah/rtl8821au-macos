@@ -8,6 +8,7 @@
 #include "../src/t2u.c"
 #undef main
 #include <assert.h>
+#include <openssl/err.h>
 #include <openssl/sha.h>
 
 #define FIXTURE_DIR "tests/fixtures/wpa3ent/"
@@ -353,10 +354,238 @@ static void checkRejectedAssocRsn(void) {
   apCfg = savedAp;
 }
 
+// Verify server SSL_CTX and created SSL objects enforce minimum TLS 1.2 and that
+// an actual TLS 1.0 / TLS 1.1 client handshake is refused by the server.
+static void checkServerTlsMinVersion(void) {
+  struct ApEapConfig cfg = {.enabled = true, .noVerify = false};
+  snprintf(cfg.certPath, sizeof(cfg.certPath), "%s", SERVER_CERT);
+  snprintf(cfg.keyPath, sizeof(cfg.keyPath), "%s", SERVER_KEY);
+  snprintf(cfg.caPath, sizeof(cfg.caPath), "%s", CA_CERT);
+  assert(!t2uEapServerSetMinTls12(NULL));
+  void *tlsCtx = apEapInitTlsCtx(&cfg);
+  assert(tlsCtx && t2uEapServerSetMinTls12(tlsCtx));
+  SSL_CTX *srvCtx = ((struct apTlsCtxPrefix *)(uintptr_t)tlsCtx)->ssl;
+  assert(srvCtx && SSL_CTX_get_min_proto_version(srvCtx) == TLS1_2_VERSION);
+  // Raw SSL_new() below has no wpa tls_connection app_data; detach wpa's info cb.
+  SSL_CTX_set_info_callback(srvCtx, NULL);
+  SSL *probe = SSL_new(srvCtx);
+  assert(probe && SSL_get_min_proto_version(probe) == TLS1_2_VERSION);
+  SSL_free(probe);
+
+  const int legacyMax[] = {TLS1_1_VERSION, TLS1_VERSION};
+  for (unsigned i = 0; i < 2; i++) {
+    SSL_CTX *cctx = SSL_CTX_new(TLS_method());
+    assert(cctx);
+    assert(SSL_CTX_set_max_proto_version(cctx, legacyMax[i]) == 1);
+    SSL_CTX_set_security_level(cctx, 0);
+    assert(SSL_CTX_set_cipher_list(cctx, "ALL:@SECLEVEL=0") == 1);
+    SSL *srv = SSL_new(srvCtx), *cli = SSL_new(cctx);
+    assert(srv && cli);
+    BIO *sbio = NULL, *cbio = NULL;
+    assert(BIO_new_bio_pair(&sbio, 0, &cbio, 0) == 1);
+    SSL_set_bio(srv, sbio, sbio);
+    SSL_set_bio(cli, cbio, cbio);
+    SSL_set_accept_state(srv);
+    SSL_set_connect_state(cli);
+    bool srvRejected = false, srvDone = false;
+    for (unsigned step = 0; step < 128; step++) {
+      ERR_clear_error();
+      int sr = SSL_do_handshake(srv);
+      if (sr == 1) { srvDone = true; break; }
+      if (sr < 0) {
+        int se = SSL_get_error(srv, sr);
+        if (se != SSL_ERROR_WANT_READ && se != SSL_ERROR_WANT_WRITE) {
+          srvRejected = true; break;
+        }
+      }
+      int cr = SSL_do_handshake(cli);
+      if (cr == 1) break;
+      if (cr < 0) {
+        int ce = SSL_get_error(cli, cr);
+        if (ce != SSL_ERROR_WANT_READ && ce != SSL_ERROR_WANT_WRITE) {
+          // Client saw protocol-version alert; drive server once more if needed.
+          sr = SSL_do_handshake(srv);
+          if (sr != 1) {
+            int se2 = SSL_get_error(srv, sr);
+            if (se2 != SSL_ERROR_WANT_READ && se2 != SSL_ERROR_WANT_WRITE) srvRejected = true;
+          }
+          break;
+        }
+      }
+    }
+    assert(!srvDone && srvRejected);
+    SSL_free(srv);
+    SSL_free(cli);
+    SSL_CTX_free(cctx);
+  }
+  tls_deinit(tlsCtx);
+  puts("PASS: EAP server SSL_CTX enforces minimum TLS 1.2 and rejects TLS 1.0/1.1 handshakes");
+}
+
+static size_t makeStaPlainEapolRx(const uint8_t bssid[6], const uint8_t mac[6], uint8_t eapolType,
+                                  const uint8_t *body, size_t bodyLen, uint8_t frame[512]) {
+  if (bodyLen > 400 || !frame) return 0;
+  uint8_t *p = frame;
+  memset(p, 0, 24);
+  p[0] = 0x08; p[1] = 0x01;
+  memcpy(p + 4, bssid, 6);
+  memcpy(p + 10, mac, 6);
+  memcpy(p + 16, bssid, 6);
+  WPA_PUT_LE16(p + 22, 0x100);
+  p += 24;
+  const uint8_t snap[] = {0xaa, 0xaa, 3, 0, 0, 0, 0x88, 0x8e};
+  memcpy(p, snap, sizeof(snap)); p += 8;
+  p[0] = 2; p[1] = eapolType; WPA_PUT_BE16(p + 2, (uint16_t)bodyLen); p += 4;
+  if (bodyLen) memcpy(p, body, bodyLen);
+  p += bodyLen;
+  memset(p, 0, 4); p += 4; // dummy FCS
+  return (size_t)(p - frame);
+}
+
+// Verify stale PMKSA removal/replacement on EAPOL-Start reconnect, fresh PMK install
+// on EAP success, plaintext EAP/EAPOL-Key injection guard, and Logoff PMKSA cleanup.
+static void checkPmksaReconnectAndPlaintextGuard(void) {
+  struct SecurityConfig savedSec = secCfg;
+  struct ApConfig savedAp = apCfg;
+  apCfg = (struct ApConfig){.width = 20, .wpa3EntMode = true};
+  apCfg.eapServer.enabled = true;
+  snprintf(apCfg.eapServer.certPath, sizeof(apCfg.eapServer.certPath), "%s", SERVER_CERT);
+  snprintf(apCfg.eapServer.keyPath, sizeof(apCfg.eapServer.keyPath), "%s", SERVER_KEY);
+  snprintf(apCfg.eapServer.caPath, sizeof(apCfg.eapServer.caPath), "%s", CA_CERT);
+
+  struct Beacon ap = {0};
+  makeEntBeacon(&ap);
+  struct ApSession s = {0};
+  assert(!startApSession(&s, &ap, NULL));
+
+  secCfg = (struct SecurityConfig){0};
+  secCfg.eapMode = EAP_MODE_TLS;
+  secCfg.eapNoCaVerify = true;
+  snprintf(secCfg.eapIdentity, sizeof(secCfg.eapIdentity), "%s", "client1@t2u.test");
+  snprintf(secCfg.eapClientCert, sizeof(secCfg.eapClientCert), "%s", CLIENT_CERT);
+  snprintf(secCfg.eapPrivateKey, sizeof(secCfg.eapPrivateKey), "%s", CLIENT_KEY);
+
+  const uint8_t clientMac[6] = {2, 0, 0, 0, 0, 0x62};
+  struct WpaSession client;
+  assert(!startWpa(&client, &s.ap, clientMac, NULL, monotonicMs()));
+  struct ieee802_11_elems elems;
+  uint8_t assoc[512];
+  size_t assocLen = managementFrame(assoc, &s.ap, clientMac, 0);
+  assert(assocLen && apManagementRequest(&s.ap, assoc + 40, assocLen - 40, &elems) == 2);
+  const uint8_t *rsn = elems.rsn_ie - 2;
+  size_t rsnLen = elems.rsn_ie_len + 2;
+  struct ApSta *sta = apAllocSta(&s, clientMac, monotonicMs());
+  assert(sta && sta->aid == 1);
+  sta->authenticated = true;
+  assert(!associateApSession(&s, clientMac, rsn, rsnLen));
+
+  struct PumpCtx pc = {.ap = &s, .client = &client};
+  bool done = false;
+  for (unsigned step = 0; step < 400 && !done; step++) {
+    (void)pumpStep(&pc, NULL);
+    (void)apWpa3EntTick(&s, monotonicMs());
+    done = done4wayAndAuth(&pc);
+    if (!done) usleep(1000);
+  }
+  assert(done && sta->sm);
+  uint8_t msk1[64], ptk1[16];
+  memcpy(msk1, sta->eapMsk, 64);
+  memcpy(ptk1, sta->ptk, 16);
+
+  // Plaintext EAP-Response / EAPOL-Key injected while port authorized: dropped, port intact.
+  uint8_t rxFrame[512], ignoredPlain[4096];
+  uint8_t respBody[5] = {EAP_CODE_RESPONSE, 1, 0, 5, 13};
+  size_t fLen = makeStaPlainEapolRx(s.ap.bssid, clientMac, IEEE802_1X_TYPE_EAP_PACKET,
+                                    respBody, sizeof(respBody), rxFrame);
+  assert(fLen && receiveApEapol(&s, rxFrame, fLen) == 0);
+  uint8_t keyBody[4] = {EAPOL_KEY_TYPE_RSN, 0, 0, 0};
+  fLen = makeStaPlainEapolRx(s.ap.bssid, clientMac, IEEE802_1X_TYPE_EAPOL_KEY,
+                             keyBody, sizeof(keyBody), rxFrame);
+  assert(fLen && receiveApEapol(&s, rxFrame, fLen) == 0);
+  // Plaintext Start/Logoff from an authorized PMF client are spoofable and must also be dropped.
+  fLen = makeStaPlainEapolRx(s.ap.bssid, clientMac, IEEE802_1X_TYPE_EAPOL_START, NULL, 0, rxFrame);
+  assert(fLen && receiveApEapol(&s, rxFrame, fLen) == 0);
+  fLen = makeStaPlainEapolRx(s.ap.bssid, clientMac, IEEE802_1X_TYPE_EAPOL_LOGOFF, NULL, 0, rxFrame);
+  assert(fLen && receiveApEapol(&s, rxFrame, fLen) == 0);
+  assert(sta->authorized && sta->pairwise == 2 && sta->queuedLength == 0 && sta->sm);
+
+  // Seed a poison PMKSA cache entry for the same STA and bind it to sta->sm.
+  uint8_t stalePmk[32], poisonPmkid[PMKID_LEN];
+  memset(stalePmk, 0xee, sizeof(stalePmk));
+  rsn_pmkid(stalePmk, 32, s.ap.bssid, clientMac, poisonPmkid,
+            WPA_KEY_MGMT_IEEE8021X_SHA256);
+  assert(!wpa_auth_pmksa_add2(s.auth, clientMac, stalePmk, 32, poisonPmkid, 43200,
+                              WPA_KEY_MGMT_IEEE8021X_SHA256, NULL, false));
+  struct rsn_pmksa_cache_entry *poisonEntry = wpa_auth_pmksa_get(s.auth, clientMac, poisonPmkid);
+  assert(poisonEntry);
+  {
+    uint8_t tmpPmk[PMK_LEN], tmpId[PMKID_LEN];
+    size_t tmpLen = 0;
+    wpa_auth_pmksa_set_to_sm(poisonEntry, sta->sm, s.auth, tmpId, tmpPmk, &tmpLen);
+    forced_memzero(tmpPmk, sizeof(tmpPmk));
+    forced_memzero(tmpId, sizeof(tmpId));
+  }
+  assert(wpa_auth_sta_get_pmksa(sta->sm) == poisonEntry);
+
+  // A properly protected EAPOL-Start must drop the stale PMKSA + PTK state and restart EAP.
+  uint8_t protectedStart[256], startEapol[4] = {2, IEEE802_1X_TYPE_EAPOL_START, 0, 0};
+  size_t protectedLen = buildProtectedEapolToAp(&s, sta, 1, startEapol, sizeof(startEapol), protectedStart);
+  assert(protectedLen > 44);
+  bool startHandled = false;
+  assert(apDecryptSta(&s, protectedStart, protectedLen, ignoredPlain, NULL, &startHandled) == 0 && startHandled);
+  struct ApEapSta *es = &s.eapStas[0];
+  assert(!sta->authorized && sta->pairwise == 0 && !sta->keyAvailable && !sta->keyRun);
+  assert(wpa_auth_pmksa_get(s.auth, clientMac, NULL) == NULL &&
+         wpa_auth_pmksa_get(s.auth, clientMac, poisonPmkid) == NULL);
+  assert(wpa_auth_sta_get_pmksa(sta->sm) == NULL);
+  assert(!es->trigger4WayPending && !es->success && !es->failure && es->active);
+
+  // Fresh EAP-TLS -> 4-way over the SAME association (no Logoff) installs the new MSK/PMK.
+  stopWpa(&client);
+  assert(!startWpa(&client, &s.ap, clientMac, NULL, monotonicMs()));
+  struct PumpCtx pc2 = {.ap = &s, .client = &client};
+  bool done2 = false;
+  for (unsigned step = 0; step < 400 && !done2; step++) {
+    (void)pumpStep(&pc2, NULL);
+    (void)apWpa3EntTick(&s, monotonicMs());
+    done2 = client.state == WPA_COMPLETED && sta->authorized && sta->pairwise == 2;
+    if (!done2) usleep(1000);
+  }
+  assert(done2);
+  assert(!es->trigger4WayPending && es->success);
+  assert(memcmp(sta->eapMsk, msk1, 64) != 0 && memcmp(sta->ptk, ptk1, 16) != 0);
+  assert(!memcmp(sta->ptk, client.keys[4], 16));
+  int smPmkLen = 0;
+  const uint8_t *smPmk = wpa_auth_get_pmk(sta->sm, &smPmkLen);
+  assert(smPmk && smPmkLen == 32 && !memcmp(smPmk, sta->eapMsk, 32) &&
+         memcmp(smPmk, stalePmk, 32) != 0);
+  const uint8_t *cachePmk = NULL, *cachePmkid = NULL;
+  size_t cachePmkLen = 0;
+  assert(wpa_auth_pmksa_get_pmk(s.auth, clientMac, &cachePmk, &cachePmkLen, &cachePmkid) == 0);
+  assert(cachePmk && cachePmkLen == 32 && !memcmp(cachePmk, sta->eapMsk, 32) &&
+         memcmp(cachePmk, stalePmk, 32) != 0);
+
+  // Protected EAPOL-Logoff also removes the PMKSA cache entry and clears EAP session state.
+  uint8_t protectedEnd[256], logoffEapol[4] = {2, IEEE802_1X_TYPE_EAPOL_LOGOFF, 0, 0};
+  protectedLen = buildProtectedEapolToAp(&s, sta, 2, logoffEapol, sizeof(logoffEapol), protectedEnd);
+  assert(protectedLen > 44);
+  bool endHandled = false;
+  assert(apDecryptSta(&s, protectedEnd, protectedLen, ignoredPlain, NULL, &endHandled) == 0 && endHandled);
+  assert(!sta->authorized && !sta->sm && wpa_auth_pmksa_get(s.auth, clientMac, NULL) == NULL);
+
+  stopWpa(&client);
+  stopApSession(&s);
+  secCfg = savedSec;
+  apCfg = savedAp;
+  puts("PASS: WPA3-Enterprise PMKSA replacement/reconnect, fresh PMK install and plaintext EAPOL guard");
+}
+
 int main(void) {
   assert(eloop_init() == 0);
   ensureEapProvidersRegistered();
   checkRejectedAssocRsn();
+
+  checkServerTlsMinVersion();
 
   // 1. Full EAP-TLS handshake verified against CA + 4-way handshake + CCMP + PMF + Logoff.
   assert(runTlsScenario(CA_CERT, false, CLIENT_CERT, CLIENT_KEY, "client1@t2u.test", "client1@t2u.test", true));
@@ -373,6 +602,8 @@ int main(void) {
   // 4. Explicit --eap-server-no-verify permits untrusted client certificate EAP-TLS -> 4-way.
   assert(runTlsScenario(NULL, true, BAD_CERT, BAD_KEY, NULL, NULL, true));
   puts("PASS: WPA3-Enterprise AP --eap-server-no-verify completes EAP-TLS and 4-way handshake");
+
+  checkPmksaReconnectAndPlaintextGuard();
 
   eloop_destroy();
   puts("PASS: test-ap-eap (all WPA3-Enterprise AP offline checks)");

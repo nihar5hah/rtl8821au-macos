@@ -6,6 +6,7 @@
 #include "eap_server/eap.h"
 #include "eap_server/eap_methods.h"
 #include "t2u_eap_server.h"
+#include <openssl/ssl.h>
 
 #define T2U_EAP_WRAP_SLOTS 16
 #define T2U_EAP_WRAP_MAX_PKT 2048
@@ -74,9 +75,20 @@ bool t2uEapServerRegisterMethods(void) {
   return true;
 }
 
+// Layout prefix of private struct tls_data in crypto/tls_openssl.c (SSL_CTX *ssl first).
+struct t2uTlsCtxPrefix { SSL_CTX *ssl; };
+
+bool t2uEapServerSetMinTls12(void *tlsCtx) {
+  if (!tlsCtx) return false;
+  SSL_CTX *ctx = ((struct t2uTlsCtxPrefix *)(uintptr_t)tlsCtx)->ssl;
+  if (!ctx || SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) != 1 ||
+      SSL_CTX_get_min_proto_version(ctx) != TLS1_2_VERSION) return false;
+  return true;
+}
+
 void *t2uEapServerCreate(void *sslCtx, T2uEapUserLookup lookup, void *lookupCtx,
                          const uint8_t peerAddr[6]) {
-  if (!sslCtx || !lookup) return NULL;
+  if (!sslCtx || !lookup || !t2uEapServerSetMinTls12(sslCtx)) return NULL;
   struct T2uEapWrap *w = os_zalloc(sizeof(*w));
   if (!w) return NULL;
   w->lookup = lookup;
