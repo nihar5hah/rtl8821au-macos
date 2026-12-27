@@ -33,6 +33,10 @@ static void makeEntBeacon(struct Beacon *ap) {
   };
 }
 
+static size_t buildProtectedEapolToAp(struct ApSession *s, struct ApSta *sta,
+                                      uint8_t seq, const uint8_t *eapol, size_t eapolLen,
+                                      uint8_t out[256]);
+
 // Deliver queued AP->STA EAPOL frames and STA->AP EAPOL frames until `maxSteps`
 // expire or `done` returns true. Returns true if `done` became true.
 struct PumpCtx {
@@ -109,7 +113,7 @@ static size_t buildProtectedEapolToAp(struct ApSession *s, struct ApSta *sta,
   memcpy(plain, "\xaa\xaa\x03\x00\x00\x00\x88\x8e", 8);
   memcpy(plain + 8, eapol, eapolLen);
   size_t payloadLen = 8 + eapolLen;
-  memset(out, 0, 24 + 8 + sizeof(plain) + 8);
+  memset(out, 0, 24 + 8 + sizeof(plain) + 8 + 4);
   uint8_t *frame = out;
   frame[0] = 0x08; frame[1] = 0x41; // ToDS | Protected
   memcpy(frame + 4, s->ap.bssid, 6);
@@ -125,7 +129,8 @@ static size_t buildProtectedEapolToAp(struct ApSession *s, struct ApSta *sta,
   if (!aadLen || ccm(true, sta->ptk, nonce, aad, aadLen, plain, payloadLen,
                      iv + 8, iv + 8 + payloadLen))
     return 0;
-  return 24 + 8 + payloadLen + 8;
+  // AP RX helpers take the 4-byte FCS as part of the frame length; leave it zeroed.
+  return 24 + 8 + payloadLen + 8 + 4;
 }
 
 static bool runTlsScenario(const char *caPath, bool noVerify,
