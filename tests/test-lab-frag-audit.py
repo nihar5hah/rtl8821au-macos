@@ -221,5 +221,43 @@ class TestAnalyzer(unittest.TestCase):
                     self.assertGreater(fpath.stat().st_size, 10)
 
 
+    def test_file_hardening_and_private_dir_umask(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            regular = td / "in.bin"
+            regular.write_bytes(b"abc")
+            link = td / "link"
+            link.symlink_to(regular)
+            with self.assertRaises(frag.FragError):
+                frag.open_regular_output(str(link))
+            with self.assertRaises(frag.FragError):
+                frag.open_regular_input(str(link))
+
+            fifo = td / "f.fifo"
+            os.mkfifo(str(fifo))
+            code = (
+                "import importlib.util, sys\n"
+                "s = importlib.util.spec_from_file_location('m', sys.argv[1])\n"
+                "m = importlib.util.module_from_spec(s); s.loader.exec_module(m)\n"
+                "for fn in (m.open_regular_input, m.open_regular_output):\n"
+                "    try:\n        f = fn(sys.argv[2]); f.close()\n"
+                "    except m.FragError:\n        continue\n"
+                "    sys.exit(3)\n"
+            )
+            r = subprocess.run([sys.executable, "-c", code, str(TOOL), str(fifo)],
+                               capture_output=True, timeout=5)
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+            out_dir = td / "out"
+            out_dir.mkdir(mode=0o755)
+            os.chmod(out_dir, 0o755)
+            prev = os.umask(0o200)
+            try:
+                frag.build_test_set(str(out_dir), count=1)
+            finally:
+                os.umask(prev)
+            self.assertEqual(stat.S_IMODE(out_dir.stat().st_mode), 0o700)
+
+
 if __name__ == "__main__":
     unittest.main()

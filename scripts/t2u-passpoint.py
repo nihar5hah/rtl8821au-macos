@@ -261,14 +261,19 @@ def _method_name_from_any(value):
 
 def _realm_methods(realm_entry):
     raw_methods = realm_entry.get("eap_methods", [])
-    auth = realm_entry.get("auth") or {}
+    auth = realm_entry.get("auth") if isinstance(realm_entry.get("auth"), dict) else {}
     out = []
     if isinstance(raw_methods, list):
         for m in raw_methods:
             name = _method_name_from_any(m)
             if name and name not in [x[0] for x in out]:
-                params = auth.get(name, []) if isinstance(auth, dict) else []
-                out.append((name, params if isinstance(params, list) else []))
+                eap_id = EAP_NAME_TO_TYPE.get(name)
+                params = []
+                for key in (name, str(eap_id), eap_id):
+                    val = auth.get(key)
+                    if isinstance(val, list):
+                        params.extend(val)
+                out.append((name, params))
     return out
 
 
@@ -354,7 +359,7 @@ def select_credential(anqp_obj, store, want_realm=None, restrict_method=None):
                 if c_best is None or cand[:2] < c_best[:2]:
                     c_best = cand
 
-        if c_best is None and c.get("domain") and domains:
+        if c_best is None and not cred_realm_matched and c.get("domain") and domains:
             dom_ok = any(realm_or_domain_match(d, c["domain"]) for d in domains)
             if dom_ok and want_realm:
                 dom_ok = any(label_suffix_match(d, want_realm) for d in domains) or \

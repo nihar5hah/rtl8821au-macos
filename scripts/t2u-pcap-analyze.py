@@ -9,9 +9,12 @@ completeness counting. Never decrypts, transmits, or extracts password hashes.
 import argparse
 import csv
 from collections import defaultdict
+import errno
+import fcntl
 import io
 import json
 import os
+import stat
 import struct
 import sys
 import zlib
@@ -391,7 +394,7 @@ class Analyzer:
         else:
             bssid, sta = None, None
 
-        if (frame[1] & 0x40) and (flags & FLAG_F_WEP):
+        if (frame[1] & 0x40) or (flags & FLAG_F_WEP):
             self.encrypted_data += 1
             return
 
@@ -621,9 +624,41 @@ def _csv_cell(val):
     return "'" + s if s[:1] in ("=", "+", "-", "@", "\t", "\r") else s
 
 
+def _open_regular_output(path, mode=0o644):
+    flags = os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    fd = os.open(path, flags, mode)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, f"refusing non-regular output path: {path}")
+        cur = fcntl.fcntl(fd, fcntl.F_GETFL)
+        fcntl.fcntl(fd, fcntl.F_SETFL, cur & ~os.O_NONBLOCK)
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _open_regular_input(path):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, f"refusing non-regular input path: {path}")
+        cur = fcntl.fcntl(fd, fcntl.F_GETFL)
+        fcntl.fcntl(fd, fcntl.F_SETFL, cur & ~os.O_NONBLOCK)
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
 def write_csv_devices(path, clients):
     fields = ["mac", "probes", "ssids", "first_ts", "last_ts", "rssi_min", "rssi_avg", "rssi_max"]
-    fd = os.open(path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW, 0o644)
+    fd = _open_regular_output(path)
     try:
         f = os.fdopen(fd, "w", newline="", encoding="utf-8")
     except Exception:
@@ -728,6 +763,13 @@ def run_self_test():
     pkt_bad = pkt[:8] + bytes([pkt[8] | FLAG_F_BADFCS]) + pkt[9:]
     summary2, _ = analyze_stream(io.BytesIO(gh + ph + pkt_bad), opts, "self-test")
     assert summary2["bad_fcs"] == 1 and summary2["client_count"] == 0
+
+    # Protected Frame bit without radiotap WEP flag still counts as encrypted_data.
+    prot = bytes.fromhex("08410000") + b"\x11" * 6 + b"\x22" * 6 + b"\x11" * 6 + b"\x00\x00"
+    prot += b"\x88\x8e" + b"\x00" * 64
+    rt_prot = b"\x00\x00" + struct.pack("<H", 12) + struct.pack("<I", 1 << 1) + b"\x10\x00\x00\x00"  # FLAGS=0x10
+    summary3, _ = analyze_stream(io.BytesIO(gh + struct.pack("<IIII", 101, 0, len(rt_prot + prot), len(rt_prot + prot)) + rt_prot + prot), opts, "self-test")
+    assert summary3["eapol"]["encrypted_data"] == 1 and summary3["eapol"]["m1"] == 0, summary3["eapol"]
     return True
 
 
@@ -735,7 +777,7 @@ def write_devices_json(path, clients):
     fields = ["mac", "vendor", "probes", "data_frames", "frames", "ssids", "ssid_count",
               "first_ts", "last_ts", "rssi_min", "rssi_avg", "rssi_max"]
     out = [{k: c.get(k) for k in fields} for c in clients]
-    fd = os.open(path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW, 0o644)
+    fd = _open_regular_output(path)
     try:
         f = os.fdopen(fd, "w", encoding="utf-8")
     except Exception:
@@ -781,7 +823,8 @@ def main(argv=None):
         if args.pcap == "-":
             summary, anomalies = analyze_stream(sys.stdin.buffer, args, "<stdin>")
         else:
-            with open(args.pcap, "rb") as f:
+            fd = _open_regular_input(args.pcap)
+            with os.fdopen(fd, "rb") as f:
                 summary, anomalies = analyze_stream(f, args, args.pcap)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)

@@ -4,6 +4,7 @@
 import hashlib
 import http.client
 import importlib.util
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,9 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import types
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -725,6 +728,148 @@ class DhcpTests(unittest.TestCase):
         self.assertEqual(lines[1]["result"], "ack")
         self.assertEqual(lines[1]["ip"], offer["yiaddr"])
         self.assertEqual(stat.S_IMODE(os.stat(self.log).st_mode), 0o600)
+
+
+class ClientPolicyAndHardeningTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.dir = Path(self.td.name)
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def test_client_ip_allowed_loopback_vs_wildcard(self):
+        # Default loopback bind stays loopback-only.
+        self.assertTrue(netsim.client_ip_allowed("127.0.0.1", "127.0.0.1"))
+        self.assertTrue(netsim.client_ip_allowed("::1", "::1"))
+        self.assertFalse(netsim.client_ip_allowed("192.168.50.25", "127.0.0.1"))
+        self.assertFalse(netsim.client_ip_allowed("10.0.0.5", "::1"))
+        # Wildcard bind accepts RFC1918 / ULA / link-local and IPv4-mapped LAN, not public IPs.
+        for ip in ("10.1.2.3", "172.16.9.4", "192.168.50.25", "169.254.3.4",
+                   "fd00::1234", "::ffff:192.168.1.8"):
+            self.assertTrue(netsim.client_ip_allowed(ip, "0.0.0.0"), ip)
+            self.assertTrue(netsim.client_ip_allowed(ip, "::"), ip)
+        for ip in ("8.8.8.8", "203.0.113.7", "2001:4860:4860::8888"):
+            self.assertFalse(netsim.client_ip_allowed(ip, "0.0.0.0"), ip)
+            self.assertFalse(netsim.client_ip_allowed(ip, "::"), ip)
+        self.assertFalse(netsim.client_ip_allowed("not-an-ip", "0.0.0.0"))
+        # Local bind-interface subnet (CGNAT 100.64.0.0/10 is outside RFC1918).
+        orig = netsim.local_bind_ips
+        netsim.local_bind_ips = lambda _h: {ipaddress.ip_address("100.64.5.1")}
+        try:
+            self.assertTrue(netsim.client_ip_allowed("100.64.5.200", "0.0.0.0"))
+            self.assertFalse(netsim.client_ip_allowed("100.64.5.200", "127.0.0.1"))
+        finally:
+            netsim.local_bind_ips = orig
+
+    def _inprocess_request(self, client_ip, bind_host="0.0.0.0", path="/upload", body=b"lan-body"):
+        cfg = {
+            "scheme": "http", "captive_portal": True, "portal_url": "/captive",
+            "log_file": None,
+            "allowed_hosts": {bind_host, "localhost", "127.0.0.1", "::1"},
+            "bind_host": bind_host, "wildcard_bind": bind_host in ("0.0.0.0", "::"),
+        }
+        fake_server = types.SimpleNamespace(
+            cfg=cfg, stats_lock=threading.Lock(), log_lock=threading.Lock(),
+            stats={"requests": 0, "bytes_in": 0, "bytes_out": 0, "paths": {}},
+        )
+        c1, c2 = socket.socketpair()
+        try:
+            raw = (f"POST {path} HTTP/1.1\r\nHost: 192.168.50.1:8080\r\n"
+                   f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode() + body
+            c2.sendall(raw)
+            h = netsim.SimHTTPHandler.__new__(netsim.SimHTTPHandler)
+            h.request = c1
+            h.connection = c1
+            h.client_address = (client_ip, 54321)
+            h.server = fake_server
+            h.setup()
+            h.handle_one_request()
+            h.wfile.flush()
+            c1.shutdown(socket.SHUT_WR)
+            out = b""
+            while True:
+                chunk = c2.recv(4096)
+                if not chunk:
+                    break
+                out += chunk
+            h.rfile.close()
+            h.wfile.close()
+            head, _, bdy = out.partition(b"\r\n\r\n")
+            return int(head.split(b" ")[1]), bdy
+        finally:
+            c1.close()
+            c2.close()
+
+    def test_upload_and_echo_source_policy_and_lan_host_header(self):
+        payload = b"hello-lan"
+        # LAN client on wildcard bind: /upload and /echo return 200 (not captive 302, not 403).
+        status, body = self._inprocess_request("192.168.50.25", "0.0.0.0", "/upload", payload)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["sha256"], hashlib.sha256(payload).hexdigest())
+        status, body = self._inprocess_request("192.168.50.25", "0.0.0.0", "/echo", payload)
+        self.assertEqual(status, 200)
+        echo = json.loads(body)
+        self.assertEqual(echo["body"], payload.decode())
+        self.assertEqual(echo["client"], "192.168.50.25")
+        # Loopback client still accepted on wildcard bind.
+        self.assertEqual(self._inprocess_request("127.0.0.1")[0], 200)
+        # Public client on wildcard bind and non-loopback client on loopback bind refused.
+        self.assertEqual(self._inprocess_request("203.0.113.9")[0], 403)
+        self.assertEqual(self._inprocess_request("192.168.50.25", "127.0.0.1")[0], 403)
+
+    def test_live_loopback_client_on_wildcard_bind(self):
+        ready = self.dir / "wildcard.ready"
+        proc, info = start_server(
+            ["http", "--host", "0.0.0.0", "--port", "0", "--captive-portal",
+             "--ready-file", str(ready)], str(ready))
+        try:
+            self.assertEqual(info["host"], "0.0.0.0")
+            conn = http.client.HTTPConnection("127.0.0.1", info["port"], timeout=5)
+            try:
+                conn.request("POST", "/upload", body=b"loop-wild",
+                             headers={"Host": f"127.0.0.1:{info['port']}"})
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(json.loads(resp.read())["bytes"], 9)
+            finally:
+                conn.close()
+        finally:
+            stop_server(proc)
+
+    def test_symlink_and_fifo_file_hardening_no_hang(self):
+        victim = self.dir / "victim.txt"
+        victim.write_text("keep")
+        link = self.dir / "link.log"
+        link.symlink_to(victim)
+        with self.assertRaises(OSError):
+            netsim._open_log(str(link))
+        with self.assertRaises(OSError):
+            netsim._write_ready(str(link), {"port": 1})
+        self.assertEqual(victim.read_text(), "keep")
+        self.assertEqual(stat.S_IMODE(os.stat(victim).st_mode), 0o644)
+
+        fifo = self.dir / "fifo"
+        os.mkfifo(str(fifo))
+        # Subprocess check proves O_NONBLOCK prevents open() hangs on FIFOs.
+        code = (
+            "import importlib.util, sys\n"
+            "spec = importlib.util.spec_from_file_location('ns', sys.argv[1])\n"
+            "ns = importlib.util.module_from_spec(spec); spec.loader.exec_module(ns)\n"
+            "for fn in (lambda p: ns._open_log(p), lambda p: ns._open_regular_input(p).close()):\n"
+            "    try:\n"
+            "        fn(sys.argv[2])\n"
+            "        sys.exit(9)\n"
+            "    except OSError:\n"
+            "        pass\n"
+        )
+        r = subprocess.run([sys.executable, "-c", code, str(TOOL), str(fifo)],
+                           capture_output=True, timeout=5)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # CLI leases on FIFO exits 2 cleanly without blocking.
+        r2 = subprocess.run([sys.executable, str(TOOL), "leases", str(fifo)],
+                            capture_output=True, timeout=5)
+        self.assertEqual(r2.returncode, 2)
 
 
 if __name__ == "__main__":
