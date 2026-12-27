@@ -3195,13 +3195,10 @@ static int receiveApEapol(struct ApSession *s, const uint8_t *frame, size_t leng
   struct ApSta *sta = apFindSta(s, frame + 10);
   if (!sta || !sta->associated) return 0;
   if (frame[1] & 0x40) return 0; // Protected EAPOL is handled after pairwise decryption.
+  if (sta->authorized || sta->pairwise == 2) return 0; // Reject plaintext EAPOL once the port/keys are active.
   const uint8_t *payload;
   size_t size = directionalEapol(frame, length, apStaBssid(s, sta), sta->mac, true, &payload);
   if (size < 4 || size > 2048) return 0;
-  // Reject unprotected EAPOL once the port/keys are active, except EAPOL-Logoff
-  // which is the standard unprotected 802.1X teardown request.
-  if ((sta->authorized || sta->pairwise == 2) &&
-      payload[1] != IEEE802_1X_TYPE_EAPOL_LOGOFF) return 0;
   if (s->wpa3EntMode) {
     uint8_t ebuf[2048];
     memcpy(ebuf, payload, size);
