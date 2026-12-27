@@ -181,7 +181,8 @@ static struct PpSelection ppSelectCredential(const struct AnqpResult *anqp,
   for (unsigned ci = 0; ci < store->count && ci < PP_MAX_CREDENTIALS; ci++) {
     const struct PpCredential *c = &store->creds[ci];
     if (!c->realm[0]) continue;
-    if (wantRealm && *wantRealm && !ppRealmOrDomainMatch(c->realm, wantRealm))
+    if (wantRealm && *wantRealm && !ppRealmOrDomainMatch(c->realm, wantRealm) &&
+        !ppRealmOrDomainMatch(wantRealm, c->realm))
       continue;
 
     bool credRealmMatched = false;

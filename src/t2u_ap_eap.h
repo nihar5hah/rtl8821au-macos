@@ -225,12 +225,21 @@ static bool apEapDrainOne(struct ApSta *sta, struct ApEapSta *es) {
   return true;
 }
 
+static void apEapTrigger4Way(struct ApSession *s, struct ApSta *sta);
+
 // Pop a single outgoing 802.11 EAPOL frame for STA (for offline tests).
 __attribute__((unused))
 static size_t apEapPopFrame(struct ApSession *s, struct ApSta *sta, uint8_t buffer[4096]) {
   if (!s || !sta) return 0;
   struct ApEapSta *es = apEapStaFor(s, sta);
-  if (!sta->queuedLength && es) (void)apEapDrainOne(sta, es);
+  if (!sta->queuedLength && es) {
+    // Mirror flushAllApEapol: trigger the 4-way only after EAP-Success has been popped.
+    if (s->wpa3EntMode && es->trigger4WayPending) {
+      es->trigger4WayPending = false;
+      apEapTrigger4Way(s, sta);
+    }
+    if (!sta->queuedLength) (void)apEapDrainOne(sta, es);
+  }
   size_t len = apStaEapolFrame(s, sta, buffer);
   if (len) {
     forced_memzero(sta->queued, sta->queuedLength);
