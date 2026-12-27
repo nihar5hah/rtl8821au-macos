@@ -42,6 +42,7 @@ forwarded to every child, then escalated to SIGKILL after a grace period).
 
 import argparse
 import errno
+import fcntl
 import ipaddress
 import json
 import os
@@ -384,7 +385,7 @@ class EventLog:
     def _open(self, path):
         if not path or path == "-":
             raise LureError("--log must be a regular file path (never '-')")
-        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
         if hasattr(os, "O_CLOEXEC"):
             flags |= os.O_CLOEXEC
         try:
@@ -398,6 +399,8 @@ class EventLog:
             if not stat.S_ISREG(st.st_mode):
                 raise LureError(f"refusing non-regular log path: {path}")
             os.fchmod(fd, 0o600)
+            cur = fcntl.fcntl(fd, fcntl.F_GETFL)
+            fcntl.fcntl(fd, fcntl.F_SETFL, cur & ~os.O_NONBLOCK)
             self.fp = os.fdopen(fd, "a", encoding="utf-8")
         except Exception:
             try:
@@ -496,6 +499,22 @@ class ChildManager:
         self.reap()
 
 
+def _open_regular_input(path):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, f"refusing non-regular input path: {path}")
+        cur = fcntl.fcntl(fd, fcntl.F_GETFL)
+        fcntl.fcntl(fd, fcntl.F_SETFL, cur & ~os.O_NONBLOCK)
+        return os.fdopen(fd, "r", encoding="utf-8")
+    except Exception:
+        os.close(fd)
+        raise
+
+
 def wait_ready(manager, child, path, timeout):
     """Wait for a netsim --ready-file JSON document. Returns (info, error)."""
     deadline = time.monotonic() + timeout
@@ -505,7 +524,7 @@ def wait_ready(manager, child, path, timeout):
         if manager.stop_signal is not None:
             return None, "interrupted"
         try:
-            with open(path, "r", encoding="utf-8") as fh:
+            with _open_regular_input(path) as fh:
                 info = json.load(fh)
             if isinstance(info, dict) and isinstance(info.get("port"), int):
                 return info, None
@@ -620,6 +639,11 @@ class Runner:
             self._announce("portal-dns", url)
 
         if self.info["mode"] == "lure-only":
+            delay = max(0, self.args.lure_delay_ms) / 1000.0
+            if delay > 0 and not self._sleep_interruptible(delay):
+                return self._stop_from_signal()
+            if self.manager.stop_signal is not None:
+                return self._stop_from_signal()
             child = self.manager.spawn(by_name["lure"])
             return self._wait_single(child)
 
@@ -788,6 +812,7 @@ def main(argv=None):
         try:
             if args.captive_portal:
                 tmpdir = tempfile.mkdtemp(prefix="t2u-lure-")
+                os.chmod(tmpdir, 0o700)
             plans, info = prepare(args, tmpdir)
             log = EventLog(args.log)
             try:

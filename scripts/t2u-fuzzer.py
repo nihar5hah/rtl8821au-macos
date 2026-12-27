@@ -92,6 +92,27 @@ def open_regular_output(path, mode=0o644, binary=False):
         raise
 
 
+def open_regular_input(path):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise FuzzerError(f"refusing symlink input path: {path}") from None
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise FuzzerError(f"refusing non-regular input path: {path}")
+        cur = fcntl.fcntl(fd, fcntl.F_GETFL)
+        fcntl.fcntl(fd, fcntl.F_SETFL, cur & ~os.O_NONBLOCK)
+        return os.fdopen(fd, "rb")
+    except Exception:
+        os.close(fd)
+        raise
+
+
 def write_json(path, obj, mode=0o644):
     with open_regular_output(path, mode=mode, binary=False) as fh:
         json.dump(obj, fh, indent=2)
@@ -799,9 +820,9 @@ def parse_feedback_pcap(path, window_seconds=None):
     }
     timestamps = []
     try:
-        fh = open(path, "rb")
-    except OSError as exc:
-        result["parse_error"] = f"capture unreadable: {exc.strerror or exc}"
+        fh = open_regular_input(path)
+    except (OSError, FuzzerError) as exc:
+        result["parse_error"] = f"capture unreadable: {getattr(exc, 'strerror', None) or exc}"
         result["anomalies"].append("capture_unreadable")
         return result
     with fh:

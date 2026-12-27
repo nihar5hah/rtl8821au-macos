@@ -243,6 +243,75 @@ class PasspointHelperTests(unittest.TestCase):
         bad_json.write_text("{not json")
         run_helper("match", "--anqp-json", bad_json, "--cred", store, expect_rc=2)
 
+    def test_domain_fallback_skipped_when_cred_realm_matched(self):
+        store = {"version": 1, "credentials": [{
+            "id": "dom-cred", "realm": "other.org", "domain": "wifi.corp.example",
+            "eap_methods": ["peap"], "identity": "u@other.org",
+        }]}
+        # Advertised realm matches cred realm (cred_realm_matched=True) but only offers
+        # an EAP method the credential does not support; domain matches cred domain.
+        # Domain fallback must NOT rescue this credential.
+        anqp = {
+            "nai_realms": [{"realm": "other.org", "eap_methods": ["tls"]}],
+            "domains": ["wifi.corp.example"],
+        }
+        sel = pp.select_credential(anqp, store)
+        self.assertFalse(sel["matched"], sel)
+
+        # Also via CLI store file (cred-add --domain sets domain field).
+        cred_path = self.tmp / "dom.json"
+        run_helper("cred-add", cred_path, "--id", "dom-cred", "--realm", "other.org",
+                   "--domain", "wifi.corp.example", "--method", "peap", "--identity", "u")
+        anqp_file = self.tmp / "anqp-dom.json"
+        anqp_file.write_text(json.dumps(anqp))
+        out = json.loads(run_helper("match", "--anqp-json", anqp_file, "--cred", cred_path,
+                                    "--json").stdout)
+        self.assertFalse(out["matched"])
+
+        # When the NAI realm does NOT match cred_realm, domain fallback still works.
+        anqp2 = {
+            "nai_realms": [{"realm": "unrelated.example", "eap_methods": ["peap"]}],
+            "domains": ["wifi.corp.example"],
+        }
+        sel2 = pp.select_credential(anqp2, store)
+        self.assertTrue(sel2["matched"], sel2)
+        self.assertEqual(sel2["credential_id"], "dom-cred")
+        self.assertEqual(sel2["method"], "peap")
+
+    def test_numeric_auth_keys_from_anqp_json(self):
+        # Numeric-string auth key "25" maps to EAP method peap (25).
+        methods = pp._realm_methods({"eap_methods": [25], "auth": {"25": [{"type": 3, "value": 26}]}})
+        self.assertEqual(methods, [("peap", [{"type": 3, "value": 26}])])
+        # Integer dict keys (Python callers) also resolve.
+        methods_int = pp._realm_methods({"eap_methods": ["peap"], "auth": {25: [{"type": 3, "value": 26}]}})
+        self.assertEqual(methods_int, [("peap", [{"type": 3, "value": 26}])])
+        # Name-keyed auth unchanged.
+        methods_name = pp._realm_methods({"eap_methods": ["peap"], "auth": {"peap": [{"type": 3, "value": 26}]}})
+        self.assertEqual(methods_name, [("peap", [{"type": 3, "value": 26}])])
+
+        creds = {"version": 1, "credentials": [{
+            "id": "peap-1", "realm": "corp.example", "domain": "corp.example",
+            "eap_methods": ["peap"], "identity": "u@corp.example",
+        }]}
+        # SIM-only auth tuple under numeric key "25" rejects PEAP; cred_realm_matched
+        # is True so domain fallback must not bypass the auth-param rejection either.
+        sim_anqp = {
+            "nai_realms": [{"realm": "corp.example", "eap_methods": ["peap"],
+                            "auth": {"25": [{"type": 5, "value": 1}]}}],
+            "domains": ["corp.example"],
+        }
+        self.assertFalse(pp.select_credential(sim_anqp, creds)["matched"])
+
+        # Non-SIM numeric auth tuple allows matching.
+        ok_anqp = {
+            "nai_realms": [{"realm": "corp.example", "eap_methods": [25],
+                            "auth": {"25": [{"type": 3, "value": 26}]}}],
+            "domains": [],
+        }
+        sel = pp.select_credential(ok_anqp, creds)
+        self.assertTrue(sel["matched"], sel)
+        self.assertEqual(sel["method"], "peap")
+
     def test_c_cli_passpoint_cred_validation_and_unavailable_adapter(self):
         store = self.tmp / "valid-cred.json"
         run_helper("cred-add", store, "--id", "c1", "--realm", "corp.example",

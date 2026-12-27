@@ -449,5 +449,47 @@ class TestFuzzerFeedback(unittest.TestCase):
             self.assertEqual(res.returncode, 2, (args, res.stdout, res.stderr))
 
 
+class TestFuzzerFileHardening(unittest.TestCase):
+    def test_file_hardening_feedback_pcap_and_private_dir_umask(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            regular = td / "in.pcap"
+            regular.write_bytes(b"abc")
+            link = td / "link"
+            link.symlink_to(regular)
+            with self.assertRaises(fz.FuzzerError):
+                fz.open_regular_output(str(link))
+            with self.assertRaises(fz.FuzzerError):
+                fz.open_regular_input(str(link))
+            # parse_feedback_pcap reports symlink/unreadable cleanly rather than following.
+            res = fz.parse_feedback_pcap(str(link))
+            self.assertIsNotNone(res["parse_error"])
+
+            fifo = td / "f.fifo"
+            os.mkfifo(str(fifo))
+            code = (
+                "import importlib.util, sys\n"
+                "s = importlib.util.spec_from_file_location('m', sys.argv[1])\n"
+                "m = importlib.util.module_from_spec(s); s.loader.exec_module(m)\n"
+                "for fn in (m.open_regular_input, m.open_regular_output):\n"
+                "    try:\n        f = fn(sys.argv[2]); f.close()\n"
+                "    except m.FuzzerError:\n        continue\n"
+                "    sys.exit(3)\n"
+            )
+            r = subprocess.run([sys.executable, "-c", code, str(TOOL), str(fifo)],
+                               capture_output=True, timeout=5)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            fb = fz.parse_feedback_pcap(str(fifo))
+            self.assertIsNotNone(fb["parse_error"])
+
+            out_dir = td / "corpus"
+            prev = os.umask(0o200)
+            try:
+                fz.generate_corpus(str(out_dir), iterations=2)
+            finally:
+                os.umask(prev)
+            self.assertEqual(stat.S_IMODE(out_dir.stat().st_mode), 0o700)
+
+
 if __name__ == "__main__":
     unittest.main()

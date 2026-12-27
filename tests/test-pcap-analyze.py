@@ -423,7 +423,10 @@ def test_eapol_sessions():
     # Protected bit + radiotap WEP flag -> encrypted_data only, not EAPOL
     enc_data = data_hdr(1, 0, ap_a, sta_a, ap_a, protected=True) + b"\x88\x8e\x00\x00" + b"\x00" * 60
     pkts.append(make_rt(present, flags=0x04 | 0x10, freq=2412) + with_fcs(enc_data))
-
+    # Protected bit WITHOUT radiotap WEP flag (and FCS flag set) -> still encrypted_data, not M1.
+    pkts.append(make_rt(present, flags=0x10, freq=2412) + with_fcs(enc_data))
+    # Protected bit with no radiotap FLAGS field at all -> still encrypted_data.
+    pkts.append(make_rt(0, flags=None) + enc_data)
 
     with tempfile.TemporaryDirectory() as td:
         p = Path(td) / "eapol.pcap"
@@ -433,9 +436,58 @@ def test_eapol_sessions():
         assert e["complete_4way"] == 1, e
         assert e["partial_4way"] == 2 and e["two_way_pair"] == 2, e  # session A also contains M1&M2; session C has M1 only
         assert e["group_key_frames"] == 1, e
-        assert e["encrypted_data"] == 1, e
+        assert e["encrypted_data"] == 3, e
         assert e["m1"] == 3 and e["m2"] == 2 and e["m3"] == 1 and e["m4"] == 1, e
         assert s["complete_4way"] == 1 and s["group_key_frames"] == 1
+
+
+def test_protected_data_radiotap_wep_only():
+    # Radiotap WEP flag alone (Protected Frame bit clear) still counts as encrypted_data.
+    ap = bytes.fromhex("0011223344a0")
+    sta = bytes.fromhex("02000000c0a1")
+    plaintext_m1 = eapol_frame(0, 1, ap, sta, 0x0080 | 0x0008)
+    present = (1 << 1) | (1 << 3)
+    pk = make_rt(present, flags=0x04 | 0x10, freq=2412) + with_fcs(plaintext_m1)
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "wep-rt.pcap"
+        p.write_bytes(GLOBAL_LE_US + rec(pk))
+        e = run_json(p)["eapol"]
+        assert e["encrypted_data"] == 1 and e["m1"] == 0, e
+
+
+def test_regular_file_hardening():
+    ap = bytes.fromhex("0011223344a0")
+    sta = bytes.fromhex("02000000c0a1")
+    pk = make_rt((1 << 3), flags=None) + with_fcs(mgmt_probe(sta, b"Net"))
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        pcap = td / "in.pcap"
+        pcap.write_bytes(GLOBAL_LE_US + rec(pk))
+        victim = td / "victim"
+        victim.write_bytes(b"keep")
+        link = td / "out.csv"
+        link.symlink_to(victim)
+        for out_arg in ("--csv-devices", "--devices-json"):
+            r = run_cli([str(pcap), out_arg, str(link)])
+            assert r.returncode == 2, (out_arg, r.returncode, r.stderr)
+        assert victim.read_bytes() == b"keep"
+
+        # Symlink and FIFO inputs refused without hanging.
+        in_link = td / "in-link.pcap"
+        in_link.symlink_to(pcap)
+        r = run_cli([str(in_link)])
+        assert r.returncode == 2 and b"cannot read pcap" in r.stderr, (r.returncode, r.stderr)
+        fifo = td / "in.fifo"
+        os.mkfifo(str(fifo))
+        r = subprocess.run([sys.executable, str(TOOL), str(fifo)],
+                           capture_output=True, timeout=5)
+        assert r.returncode == 2 and b"cannot read pcap" in r.stderr, (r.returncode, r.stderr)
+        # FIFO output also refused without hanging.
+        out_fifo = td / "out.fifo"
+        os.mkfifo(str(out_fifo))
+        r = subprocess.run([sys.executable, str(TOOL), str(pcap), "--devices-json", str(out_fifo)],
+                           capture_output=True, timeout=5)
+        assert r.returncode == 2, (r.returncode, r.stderr)
 
 
 def test_truncated_linktype_empty_and_bigendian():
@@ -496,6 +548,8 @@ def main():
     test_deauth_bursts()
     test_beacon_anomalies_and_bad_fcs()
     test_eapol_sessions()
+    test_protected_data_radiotap_wep_only()
+    test_regular_file_hardening()
     test_truncated_linktype_empty_and_bigendian()
     print("All test-pcap-analyze tests passed.")
 

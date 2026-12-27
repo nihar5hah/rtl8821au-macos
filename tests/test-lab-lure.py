@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline tests for scripts/t2u-lure.py (stdlib only, loopback fakes, no hardware)."""
 
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -14,12 +15,16 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 LURE = ROOT / "scripts" / "t2u-lure.py"
 NETSIM = ROOT / "scripts" / "t2u-netsim.py"
+_spec = importlib.util.spec_from_file_location("t2u_lure", LURE)
+lure_mod = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(lure_mod)
 BCAST = "ff:ff:ff:ff:ff:ff"
 AP_BSSID = "02:aa:bb:cc:dd:ee"
 STA_MAC = "02:aa:bb:cc:dd:02"
@@ -677,6 +682,94 @@ sys.exit(2)
         self.assertEqual([e["child"] for e in evs if e["event"] == "exit"],
                          ["ap", "portal-http"])
         self.assertEqual([e["exit_code"] for e in evs if e["event"] == "exit"], [0, -signal.SIGTERM])
+
+
+class LureOnlyDelayAndHardeningTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.dir = Path(self.td.name)
+        self.fw = self.dir / "fw.bin"
+        self.fw.write_bytes(b"firmware")
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def test_lure_only_delay_unit_before_spawn_and_interrupt(self):
+        argv = ["--binary", str(self.dir / "fake-t2u"), "--firmware", str(self.fw),
+                "--bssid", AP_BSSID, "--channel", "6", "--lure-only", "--lure-delay-ms", "275"]
+        args = lure_mod.build_parser().parse_args(argv)
+        plans, info = lure_mod.prepare(args, None)
+        self.assertEqual(info["lure_delay_ms"], 275)
+        self.assertEqual(info["mode"], "lure-only")
+
+        def run_with_sleep(sleep_result):
+            sleeps, spawned = [], []
+            runner = lure_mod.Runner(args, plans, info, types.SimpleNamespace(event=lambda *a, **k: None))
+            runner.manager = types.SimpleNamespace(stop_signal=None, children=[])
+            runner._sleep_interruptible = lambda sec: sleeps.append(sec) or sleep_result
+            runner.manager.spawn = lambda plan: spawned.append(plan.name) or types.SimpleNamespace(proc=None)
+            runner._stop_from_signal = lambda: 143
+            runner._wait_single = lambda child: 0
+            return runner._execute(), sleeps, spawned
+
+        rc, sleeps, spawned = run_with_sleep(True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(sleeps, [0.275])
+        self.assertEqual(spawned, ["lure"])  # spawned only after delay finished
+
+        # Interrupted delay never spawns the lure.
+        rc2, sleeps2, spawned2 = run_with_sleep(False)
+        self.assertEqual(rc2, 143)
+        self.assertEqual(sleeps2, [0.275])
+        self.assertEqual(spawned2, [])
+
+    def test_lure_only_wall_clock_delay(self):
+        env = self._env(FAKE_DEAUTH_RC="0")
+        t0 = time.monotonic()
+        r = run_lure(["--binary", str(self.fake_script()), "--firmware", str(self.fw),
+                      "--bssid", AP_BSSID, "--channel", "6", "--lure-only",
+                      "--lure-delay-ms", "250"], env=env)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertGreaterEqual(elapsed, 0.23, f"lure-only ignored --lure-delay-ms (elapsed={elapsed:.3f}s)")
+
+    def fake_script(self):
+        path = self.dir / "fake-t2u"
+        path.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n")
+        path.chmod(0o755)
+        return path
+
+    def _env(self, **extra):
+        env = os.environ.copy()
+        env.update({k: str(v) for k, v in extra.items()})
+        return env
+
+    def test_eventlog_and_wait_ready_fifo_and_symlink_hardening(self):
+        # EventLog refuses FIFO without hanging (O_NONBLOCK before fstat).
+        fifo = self.dir / "events.fifo"
+        os.mkfifo(str(fifo))
+        r = run_lure(["--binary", str(self.fake_script()), "--firmware", str(self.fw),
+                      "--bssid", AP_BSSID, "--channel", "6", "--lure-only", "--log", str(fifo)],
+                     timeout=5)
+        self.assertEqual(r.returncode, 2, (r.returncode, r.stderr))
+
+        # _open_regular_input refuses symlinks and FIFOs (raises OSError, never blocks).
+        target = self.dir / "ready.json"
+        target.write_text('{"port": 1234}')
+        link = self.dir / "ready-link.json"
+        link.symlink_to(target)
+        with self.assertRaises(OSError):
+            lure_mod._open_regular_input(str(link))
+        r_in = subprocess.run(
+            [sys.executable, "-c",
+             "import importlib.util, sys\n"
+             "s = importlib.util.spec_from_file_location('l', sys.argv[1])\n"
+             "m = importlib.util.module_from_spec(s); s.loader.exec_module(m)\n"
+             "try:\n    m._open_regular_input(sys.argv[2]).close(); sys.exit(1)\n"
+             "except OSError:\n    sys.exit(0)\n",
+             str(LURE), str(fifo)],
+            capture_output=True, timeout=5)
+        self.assertEqual(r_in.returncode, 0, r_in.stderr)
 
 
 if __name__ == "__main__":

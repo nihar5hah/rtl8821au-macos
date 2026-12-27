@@ -259,5 +259,52 @@ class TestActiveProbeEmissionAndRunner(unittest.TestCase):
             self.assertNotEqual(bad.returncode, 0)
 
 
+    def test_file_hardening_and_private_dir_umask(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            regular = td / "in.bin"
+            regular.write_bytes(b"abc")
+            link = td / "link"
+            link.symlink_to(regular)
+            with self.assertRaises(pmf.ProbeError):
+                pmf.open_regular_output(str(link))
+            with self.assertRaises(pmf.ProbeError):
+                pmf.open_regular_input(str(link))
+
+            fifo = td / "f.fifo"
+            os.mkfifo(str(fifo))
+            code = (
+                "import importlib.util, sys\n"
+                "s = importlib.util.spec_from_file_location('m', sys.argv[1])\n"
+                "m = importlib.util.module_from_spec(s); s.loader.exec_module(m)\n"
+                "for fn in (m.open_regular_input, m.open_regular_output):\n"
+                "    try:\n        f = fn(sys.argv[2]); f.close()\n"
+                "    except m.ProbeError:\n        continue\n"
+                "    sys.exit(3)\n"
+            )
+            r = subprocess.run([sys.executable, "-c", code, str(TOOL), str(fifo)],
+                               capture_output=True, timeout=5)
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+            # umask 0o200 would strip owner write from 0o700 if chmod-after-makedirs were missing.
+            emit_dir = td / "emit-umask"
+            res = subprocess.run(
+                [sys.executable, str(TOOL), "--active", "--dry-run", "--emit-dir", str(emit_dir),
+                 "--channel", "6", "--bssid", pmf.mac_str(AP), "--client", pmf.mac_str(STA),
+                 "--inject-cmd", "/usr/bin/true {file}"],
+                capture_output=True, text=True, timeout=10, umask=0o200)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(stat.S_IMODE(emit_dir.stat().st_mode), 0o700)
+            # Pre-existing group/world-accessible private dir is tightened to 0o700.
+            os.chmod(emit_dir, 0o755)
+            res2 = subprocess.run(
+                [sys.executable, str(TOOL), "--active", "--dry-run", "--emit-dir", str(emit_dir),
+                 "--channel", "6", "--bssid", pmf.mac_str(AP), "--client", pmf.mac_str(STA),
+                 "--inject-cmd", "/usr/bin/true {file}"],
+                capture_output=True, text=True, timeout=10)
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertEqual(stat.S_IMODE(emit_dir.stat().st_mode), 0o700)
+
+
 if __name__ == "__main__":
     unittest.main()

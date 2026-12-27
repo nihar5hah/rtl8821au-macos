@@ -15,6 +15,8 @@ port. The chosen endpoint is printed on stdout and optionally written to
 
 import argparse
 from collections import defaultdict
+import errno
+import fcntl
 import hashlib
 import http.server
 import ipaddress
@@ -24,6 +26,7 @@ import re
 import signal
 import socket
 import ssl
+import stat
 import struct
 import sys
 import threading
@@ -36,17 +39,45 @@ MAC_RE = re.compile(r"^[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}$")
 # Shared helpers
 
 
+def _open_regular_fd(path, flags, mode=0o600):
+    flags |= os.O_NONBLOCK | os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    fd = os.open(path, flags, mode)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"refusing non-regular file path: {path}")
+        if flags & os.O_WRONLY:
+            os.fchmod(fd, mode)
+        cur = fcntl.fcntl(fd, fcntl.F_GETFL)
+        fcntl.fcntl(fd, fcntl.F_SETFL, cur & ~os.O_NONBLOCK)
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _open_regular_input(path, encoding="utf-8"):
+    fd = _open_regular_fd(path, os.O_RDONLY)
+    try:
+        return os.fdopen(fd, "r", encoding=encoding, errors="replace")
+    except Exception:
+        os.close(fd)
+        raise
+
+
 def _open_log(path):
     if not path:
         return None
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    fd = _open_regular_fd(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     return os.fdopen(fd, "a", encoding="utf-8")
 
 
 def _write_ready(path, info):
     if not path:
         return
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    fd = _open_regular_fd(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(info, f)
         f.write("\n")
@@ -173,10 +204,23 @@ class SimHTTPHandler(http.server.BaseHTTPRequestHandler):
             h = h[1:end] if end != -1 else h
         elif h.count(":") == 1:
             h = h.split(":", 1)[0]
-        return h in self.server.cfg["allowed_hosts"]
+        if h in self.server.cfg["allowed_hosts"]:
+            return True
+        if self.server.cfg.get("wildcard_bind"):
+            try:
+                ip = ipaddress.ip_address(h.split("%", 1)[0])
+            except ValueError:
+                return False
+            return ip.is_loopback or is_lan_ip(ip)
+        return False
 
     def _dispatch(self):
         cfg = self.server.cfg
+        if not client_ip_allowed(self.client_address[0], cfg.get("bind_host", "")):
+            self._body_len = 0
+            self.close_connection = True
+            self._respond(403, b'{"error":"client address not allowed"}', "application/json", {})
+            return
         parsed = urlsplit(self.path)
         path = parsed.path or "/"
         host = self.headers.get("Host", "")
@@ -312,6 +356,80 @@ class SimHTTPHandler(http.server.BaseHTTPRequestHandler):
                     pass
 
 
+WILDCARD_HOSTS = ("0.0.0.0", "::", "*", "")
+LAN_CLIENT_NETWORKS = tuple(ipaddress.ip_network(n) for n in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+    "169.254.0.0/16", "fc00::/7", "fe80::/10",
+))
+
+
+def is_lan_ip(ip):
+    return ip.is_loopback or any(
+        ip.version == net.version and ip in net for net in LAN_CLIENT_NETWORKS
+    )
+
+
+def local_bind_ips(bind_host):
+    """Local interface IPs (stdlib only) for same-subnet client checks on wildcard binds."""
+    ips = set()
+    try:
+        infos = socket.getaddrinfo(socket.gethostname(), None, type=socket.SOCK_DGRAM)
+    except OSError:
+        infos = []
+    for info in infos:
+        try:
+            ips.add(ipaddress.ip_address(info[4][0].split("%", 1)[0]))
+        except (ValueError, IndexError):
+            pass
+    for fam, target in ((socket.AF_INET, "192.0.2.1"), (socket.AF_INET6, "2001:db8::1")):
+        try:
+            with socket.socket(fam, socket.SOCK_DGRAM) as s:
+                s.connect((target, 9))  # UDP connect sends no packets
+                ips.add(ipaddress.ip_address(s.getsockname()[0].split("%", 1)[0]))
+        except (OSError, ValueError):
+            pass
+    try:
+        b = ipaddress.ip_address(str(bind_host).split("%", 1)[0])
+        if not b.is_unspecified and not b.is_loopback:
+            ips.add(b)
+    except ValueError:
+        pass
+    return ips
+
+
+def _on_local_interface_subnet(client_ip, local_ips):
+    for lip in local_ips:
+        if lip.version != client_ip.version or lip.is_loopback:
+            continue
+        prefix = 24 if lip.version == 4 else 64
+        if client_ip in ipaddress.ip_network(f"{lip}/{prefix}", strict=False):
+            return True
+    return False
+
+
+def client_ip_allowed(client_ip, bind_host):
+    """Loopback binds allow loopback only; wildcard/LAN binds also allow RFC1918
+    LAN and local interface subnets (never arbitrary public source IPs)."""
+    try:
+        ip = ipaddress.ip_address(str(client_ip).split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.is_loopback:
+        return True
+    bind = (bind_host or "").strip().strip("[]").lower()
+    try:
+        b = ipaddress.ip_address(bind.split("%", 1)[0])
+    except ValueError:
+        b = None
+    if bind not in WILDCARD_HOSTS and (b is None or b.is_loopback):
+        return False
+    if is_lan_ip(ip):
+        return True
+    return _on_local_interface_subnet(ip, local_bind_ips(bind))
+
+
 def main_http(args):
     if bool(args.tls_cert) != bool(args.tls_key):
         print("error: --tls-cert and --tls-key must be given together", file=sys.stderr)
@@ -323,12 +441,15 @@ def main_http(args):
         return 2
     scheme = "https" if args.tls_cert else "http"
     allowed = {args.host.lower(), "localhost", "127.0.0.1", "::1"}
+    allowed |= {str(ip) for ip in local_bind_ips(args.host)}
     cfg = {
         "scheme": scheme,
         "captive_portal": args.captive_portal,
         "portal_url": args.portal_url,
         "log_file": log_file,
         "allowed_hosts": allowed,
+        "bind_host": args.host,
+        "wildcard_bind": args.host.lower() in WILDCARD_HOSTS,
     }
     try:
         server = SimHTTPServer((args.host, args.port), SimHTTPHandler, cfg)
@@ -829,7 +950,7 @@ def main_leases(args):
         text = sys.stdin.read()
     else:
         try:
-            with open(args.input, "r", encoding="utf-8", errors="replace") as f:
+            with _open_regular_input(args.input) as f:
                 text = f.read()
         except OSError as exc:
             print(f"error: cannot read {args.input}: {exc}", file=sys.stderr)
