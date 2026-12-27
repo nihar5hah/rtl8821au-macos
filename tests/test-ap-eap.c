@@ -68,15 +68,11 @@ static bool pumpStep(struct PumpCtx *p, bool (*done)(struct PumpCtx *)) {
 
   if (p->injectLogoff && !p->logoffSent && w->state == WPA_COMPLETED) {
     uint8_t logoff[4] = {2, IEEE802_1X_TYPE_EAPOL_LOGOFF, 0, 0};
-    uint8_t frame[128] = {0x08, 0x01};
-    memcpy(frame + 4, s->ap.bssid, 6);
-    memcpy(frame + 10, w->own, 6);
-    memcpy(frame + 16, s->ap.bssid, 6);
-    uint8_t payload[12] = {0xaa, 0xaa, 3, 0, 0, 0, 0x88, 0x8e, 2, 2, 0, 0};
-    memcpy(payload + 8, logoff, 4);
-    memcpy(frame + 24, payload, 12);
-    WPA_PUT_LE16(frame + 22, 0x100);
-    assert(receiveApEapol(s, frame, 24 + 12 + 4) == 1);
+    uint8_t frame[256];
+    size_t flen = buildProtectedEapolToAp(s, &s->stas[0], 1, logoff, sizeof(logoff), frame);
+    assert(flen > 44);
+    bool handled = false;
+    assert(apDecryptSta(s, frame, flen, plain, NULL, &handled) == 0 && handled);
     p->logoffSent = true;
   }
 
@@ -102,6 +98,34 @@ static bool done4wayAndAuth(struct PumpCtx *p) {
   struct ApSession *s = p->ap;
   struct WpaSession *w = p->client;
   return w->state == WPA_COMPLETED && s->stas[0].authorized && s->stas[0].pairwise == 2;
+}
+
+// Build a CCMP-protected ToDS EAPOL frame from the authorized client to the AP.
+static size_t buildProtectedEapolToAp(struct ApSession *s, struct ApSta *sta,
+                                      uint8_t seq, const uint8_t *eapol, size_t eapolLen,
+                                      uint8_t out[256]) {
+  uint8_t plain[8 + 64];
+  if (eapolLen > 64) return 0;
+  memcpy(plain, "\xaa\xaa\x03\x00\x00\x00\x88\x8e", 8);
+  memcpy(plain + 8, eapol, eapolLen);
+  size_t payloadLen = 8 + eapolLen;
+  memset(out, 0, 24 + 8 + sizeof(plain) + 8);
+  uint8_t *frame = out;
+  frame[0] = 0x08; frame[1] = 0x41; // ToDS | Protected
+  memcpy(frame + 4, s->ap.bssid, 6);
+  memcpy(frame + 10, sta->mac, 6);
+  memcpy(frame + 16, s->ap.bssid, 6);
+  WPA_PUT_LE16(frame + 22, seq << 4);
+  uint64_t pn = ++sta->txPn;
+  uint8_t *iv = frame + 24;
+  iv[0] = (uint8_t)pn; iv[1] = (uint8_t)(pn >> 8); iv[3] = 0x20;
+  for (unsigned i = 2; i < 6; i++) iv[i + 2] = (uint8_t)(pn >> (8 * i));
+  uint8_t aad[24], nonce[13];
+  size_t aadLen = ccmpHeader(frame, 24, pn, aad, nonce);
+  if (!aadLen || ccm(true, sta->ptk, nonce, aad, aadLen, plain, payloadLen,
+                     iv + 8, iv + 8 + payloadLen))
+    return 0;
+  return 24 + 8 + payloadLen + 8;
 }
 
 static bool runTlsScenario(const char *caPath, bool noVerify,
@@ -231,14 +255,24 @@ static bool runTlsScenario(const char *caPath, bool noVerify,
     fprintf(stderr, "dr=%d saqLen=%zu discPend=%d reason=%u\n", dr, saqLen, s.stas[0].disconnectPending, s.stas[0].disconnectReason);
   assert(dr == AP_DISCONNECT_SA_QUERY && saqLen > 0 && !s.stas[0].disconnectPending);
 
-  // EAPOL-Logoff tears down port authorization, EAP session and PTK/PMK.
+  // Plaintext EAPOL-Logoff from an authorized PMF client must be rejected (spoof bypass).
   uint8_t logoffFrame[64] = {0x08, 0x01};
   memcpy(logoffFrame + 4, s.ap.bssid, 6);
   memcpy(logoffFrame + 10, clientMac, 6);
   memcpy(logoffFrame + 16, s.ap.bssid, 6);
   uint8_t logoffBody[12] = {0xaa, 0xaa, 3, 0, 0, 0, 0x88, 0x8e, 2, 2, 0, 0};
   memcpy(logoffFrame + 24, logoffBody, 12);
-  assert(receiveApEapol(&s, logoffFrame, 40) == 1);
+  assert(receiveApEapol(&s, logoffFrame, 40) == 0);
+  assert(s.stas[0].authorized && s.stas[0].pairwise == 2 && s.stas[0].sm != NULL);
+  // Protected EAPOL-Logoff tears down port authorization, EAP session and PTK/PMK.
+  uint8_t logoffEapol[4] = {2, IEEE802_1X_TYPE_EAPOL_LOGOFF, 0, 0};
+  uint8_t protectedLogoff[256];
+  size_t protectedLen = buildProtectedEapolToAp(&s, &s.stas[0], 1, logoffEapol, sizeof(logoffEapol),
+                                                protectedLogoff);
+  assert(protectedLen > 44);
+  bool handled = false;
+  uint8_t ignoredPlain[4096];
+  assert(apDecryptSta(&s, protectedLogoff, protectedLen, ignoredPlain, NULL, &handled) == 0 && handled);
   assert(!s.stas[0].authorized && s.stas[0].pairwise == 0 && !s.stas[0].sm);
   assert(!s.stas[0].keyRun && !s.stas[0].keyAvailable && s.stas[0].eapMskLen == 0);
   assert(!apEncrypt(&s, s.ap.bssid, clientMac, ipPayload, sizeof(ipPayload), dataTx));

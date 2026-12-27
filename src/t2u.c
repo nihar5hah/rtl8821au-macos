@@ -7477,6 +7477,7 @@ done:
 static int securitySelftest(void);
 static int tkipSelftest(void);
 static int monTxSelftest(void);
+static int labFileSelftest(void);
 static int responderSelftest(void);
 static int programChannelTxPower(libusb_device_handle *usb, const uint8_t efuse[512],
                                  unsigned channel, unsigned width, int secondaryDir);
@@ -8564,7 +8565,7 @@ static int selftest(void) {
     (void)decodeBeacon(record, length, &beacon);
   }
   puts("PASS: conditional radio tables, RX descriptor bounds and beacon IE bounds");
-  return phyDmSelftest() || hwAccelSelftest() || ipv6Selftest() || modesSelftest() || monitorSelftest() || monTxSelftest() || securitySelftest() || tkipSelftest() || ccmpSelftest() || psDefragSelftest() || throughputSelftest() || nd6Selftest() || dhcpSelftest() || leaseSelftest() || ipSelftest() || benchSelftest() || blockAckSelftest() || txBlockAckSelftest() || wpaSelftest() || kvrSelftest() || kvrPmfSelftest() || ftSelftest() || sidecarSelftest() || tdlsAnqpSelftest() || repeaterSelftest() || meshSelftest() || wpsDppSelftest() || labSelftest() || responderSelftest() || (wpa3EntSelftest() ? 0 : 1);
+  return phyDmSelftest() || hwAccelSelftest() || ipv6Selftest() || modesSelftest() || monitorSelftest() || monTxSelftest() || securitySelftest() || tkipSelftest() || ccmpSelftest() || psDefragSelftest() || throughputSelftest() || nd6Selftest() || dhcpSelftest() || leaseSelftest() || ipSelftest() || benchSelftest() || blockAckSelftest() || txBlockAckSelftest() || wpaSelftest() || kvrSelftest() || kvrPmfSelftest() || ftSelftest() || sidecarSelftest() || tdlsAnqpSelftest() || repeaterSelftest() || meshSelftest() || wpsDppSelftest() || labSelftest() || labFileSelftest() || responderSelftest() || (wpa3EntSelftest() ? 0 : 1);
 }
 
 static bool removed; // Set by rxFailure; cleared by any register success or a reopen.
@@ -12799,7 +12800,7 @@ static void printUsage(FILE *stream, const char *program) {
   fputs("monitor-inject FILE CHANNELS OUT.pcap|'none' ['FILTER'] [--tx PCAP|'-'] [--width 20|40|40+|40-|80] [--hop MS] [--seconds S] [--rate R] [--ack]: simultaneous RX+TX with live hopping and Radiotap-in PCAP\n", stream);
   fputs("monitor output '-' streams PCAP to a pipe; keep stderr separate from the capture stream\n", stream);
   fputs("karma FILE CHANNEL [SECONDS]: Probe Request responder (Karma/MANA-style); SECONDS 0=until Ctrl-C; replies with Probe Responses and optional beacons (NDJSON with --json)\n", stream);
-  fputs("karma flags: --ssid NAME (override; required to answer wildcard probes), --bssid MAC, --privacy, --beacon [--beacon-interval MS], --max-ssids N (default 32), --rate-limit MS per client+SSID (default 1000), --rate R, --width 20\n", stream);
+  fputs("karma flags: --ssid NAME (override; required to answer wildcard probes), --bssid MAC, --privacy, --beacon [--beacon-interval MS], --max-ssids N (default 32; once N SSIDs are tracked, new SSIDs are dropped without reply or beacon), --rate-limit MS per client+SSID (default 1000), --rate R, --width 20\n", stream);
   fputs("lookalike-ap FILE PCAP [SSID] [CHANNEL]: clone the first Beacon/Probe Response (PCAP DLT 127 radiotap or DLT 105 raw 802.11) and run ap-local with the cloned BSSID/SSID/channel/security\n", stream);
   fputs("Lookalike/AP clone flags: --ap-bssid MAC (unicast, non-zero, not the adapter MAC), --clone-pcap FILE | --clone-hex HEX, --clone-ssid, --clone-bssid, --clone-security, --clone-channel CHANNEL; positional SSID/CHANNEL override cloned values\n", stream);
   fputs("power-off verifies the adapter and runs radio/firmware shutdown without starting a session\n", stream);
@@ -12812,7 +12813,7 @@ static void printUsage(FILE *stream, const char *program) {
   fputs("nav-test FILE CHANNEL DURATION_US [COUNT [INTERVAL_MS]] [--type rts|cts|cts2self] [--ra MAC] [--ta MAC] [--rate R] [--width W]: virtual carrier-sense NAV tester\n", stream);
   fputs("beacon-gen FILE SSID CHANNEL [COUNT [INTERVAL_MS]] [--probe-resp] [--bssid MAC] [--ssid-list FILE] [--sweep] [--hidden] [--privacy] [--rsn] [--channel-ie] [--rate R] [--width W]: beacon/probe-response generator (COUNT 0=until Ctrl-C)\n", stream);
   fputs("auth-stress FILE BSSID CHANNEL [COUNT [INTERVAL_MS]] [--assoc|--both] [--src MAC] [--rotate-mac] [--ssid SSID] [--rate R] [--width W]: auth/association request generator\n", stream);
-  fputs("btm-steer FILE CHANNEL CLIENT_MAC AP_BSSID [COUNT [INTERVAL_MS]] [--disassoc-imminent] [--disassoc-timer N] [--valid-interval N] [--candidate BSSID,CHANNEL[,PHY]]...: 802.11v BTM Request steering tester\n", stream);
+  fputs("btm-steer FILE CHANNEL CLIENT_MAC AP_BSSID [COUNT [INTERVAL_MS]] [--disassoc-imminent] [--disassoc-timer N] [--valid-interval N] [--candidate BSSID,CHANNEL[,PHY[,OPCLASS]]]...: 802.11v BTM Request steering tester (operating class derives from channel unless OPCLASS is given)\n", stream);
   fputs("eapol-logoff FILE CHANNEL AP_BSSID CLIENT_MAC [COUNT [INTERVAL_MS]] [--src MAC] [--eapol-version N] [--rate R] [--width W]: EAPOL-Logoff frame generator\n", stream);
   fputs("qos-test FILE SSID CHANNEL runs the bounded IP test with negotiated WMM/TID0; no HT rates\n", stream);
   fputs("qos-report-test FILE SSID CHANNEL adds firmware data ACK reports to the legacy-rate QoS test\n", stream);

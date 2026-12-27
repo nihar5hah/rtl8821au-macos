@@ -3196,10 +3196,10 @@ static int receiveApEapol(struct ApSession *s, const uint8_t *frame, size_t leng
   if (!sta || !sta->associated) return 0;
   if (frame[1] & 0x40) return 0; // Protected EAPOL is handled after pairwise decryption.
   if (sta->authorized || sta->pairwise == 2) return 0; // Reject plaintext EAPOL once the port/keys are active.
+  const uint8_t *payload;
+  size_t size = directionalEapol(frame, length, apStaBssid(s, sta), sta->mac, true, &payload);
+  if (size < 4 || size > 2048) return 0;
   if (s->wpa3EntMode) {
-    const uint8_t *payload;
-    size_t size = directionalEapol(frame, length, apStaBssid(s, sta), sta->mac, true, &payload);
-    if (size < 4 || size > 2048) return 0;
     uint8_t ebuf[2048];
     memcpy(ebuf, payload, size);
     int er = apWpa3EntHandleEapol(s, sta, ebuf, size);
@@ -3207,9 +3207,6 @@ static int receiveApEapol(struct ApSession *s, const uint8_t *frame, size_t leng
     return er < 0 ? s->failure : er;
   }
   if (!sta->sm || !apStaAuth(s, sta)) return 0;
-  const uint8_t *payload;
-  size_t size = directionalEapol(frame, length, apStaBssid(s, sta), sta->mac, true, &payload);
-  if (size < 4 || size > 2048) return 0;
   uint8_t message[2048];
   memcpy(message, payload, size);
   wpa_receive(apStaAuth(s, sta), sta->sm, message, size);

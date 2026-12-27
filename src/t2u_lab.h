@@ -5,15 +5,22 @@
 #if !defined(T2U_LAB_RADIO) && !defined(T2U_LAB_H)
 #define T2U_LAB_H
 
+#include <errno.h>
+#include <fcntl.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #define LAB_MAX_FRAME 4056
 #define LAB_MAX_CANDIDATES 64
 #define LAB_MAX_SSIDS 256
+// 32-byte SSID plus CRLF/newline slack; rejects oversized list files before reading.
+#define LAB_SSID_LIST_MAX_BYTES (LAB_MAX_SSIDS * 64)
 
 static void labPutLe16(uint8_t *p, uint16_t v) {
   p[0] = (uint8_t)(v & 0xff); p[1] = (uint8_t)(v >> 8);
@@ -221,7 +228,68 @@ static size_t labBuildAssocReq(uint8_t *out, size_t cap, const uint8_t bssid[6],
   return (size_t)(ie - out);
 }
 
-struct LabCandidate { uint8_t bssid[6]; unsigned channel, phy; };
+struct LabCandidate { uint8_t bssid[6]; unsigned channel, phy, opClass; };
+
+// Default IEEE 802.11 operating class for a channel; 0 when no class maps it.
+static unsigned labBtmOpClassForChannel(unsigned channel) {
+  if (channel >= 1 && channel <= 13) return 81;
+  if (channel == 14) return 82;
+  if (channel >= 36 && channel <= 48) return 115;
+  if (channel >= 52 && channel <= 64) return 118;
+  if (channel >= 100 && channel <= 144) return 120;
+  if (channel >= 149 && channel <= 161) return 124;
+  if (channel == 165) return 125;
+  return 0;
+}
+
+// Parse SSID list text into bounded lines: one SSID per non-empty line, <=32
+// bytes, at most LAB_MAX_SSIDS entries. Embedded NUL and overlong lines fail.
+static bool labParseSsidList(char out[LAB_MAX_SSIDS][33], unsigned *outCount,
+                             const char *data, size_t length) {
+  if (!out || !outCount || !data || !length || length > LAB_SSID_LIST_MAX_BYTES)
+    return false;
+  unsigned count = 0;
+  size_t pos = 0;
+  while (pos < length) {
+    size_t end = pos;
+    while (end < length && data[end] != '\n') end++;
+    size_t lineLen = end - pos;
+    while (lineLen && data[pos + lineLen - 1] == '\r') lineLen--;
+    if (memchr(data + pos, '\0', lineLen)) return false;
+    if (lineLen) {
+      if (lineLen > 32 || count >= LAB_MAX_SSIDS) return false;
+      memcpy(out[count], data + pos, lineLen);
+      out[count][lineLen] = 0;
+      count++;
+    }
+    pos = end < length ? end + 1 : length;
+  }
+  if (!count) return false;
+  *outCount = count;
+  return true;
+}
+
+// One injected frame result: only a whole exchange success counts as sent and
+// an acknowledged token exchange as acked. A bulk-OUT token timeout means the
+// frame left the adapter without a firmware ACK report; count it separately
+// and keep the loop alive unless interrupted.
+struct LabTxCounters { unsigned sent, acked, noAck; };
+static bool labAccountExchange(int rc, bool token, bool wasInterrupted,
+                               struct LabTxCounters *counters, int *result) {
+  if (!counters || !result) return false;
+  if (rc == 0) {
+    counters->sent++;
+    if (token) counters->acked++;
+    return true;
+  }
+  if (token && rc == LIBUSB_ERROR_TIMEOUT && !wasInterrupted) {
+    counters->noAck++;
+    return true;
+  }
+  if (rc == LIBUSB_ERROR_INTERRUPTED || wasInterrupted) return false;
+  *result = rc;
+  return false;
+}
 
 struct LabBtmParams {
   uint8_t clientMac[6], apBssid[6];
@@ -234,33 +302,46 @@ struct LabBtmParams {
   unsigned candidateCount;
 };
 
-// Parse BSSID,CHANNEL[,PHY] candidate spec (PHY defaults to 0x00).
+// Parse BSSID,CHANNEL[,PHY[,OPCLASS]] candidate spec. PHY defaults to 0x00;
+// OPCLASS 0/omitted derives from the channel, a nonzero value is preserved.
 static bool labParseCandidate(const char *spec, struct LabCandidate *cand) {
   if (!spec || !cand) return false;
   const char *c1 = strchr(spec, ',');
   if (!c1) return false;
   const char *c2 = strchr(c1 + 1, ',');
-  if (c2 && strchr(c2 + 1, ',')) return false;
+  const char *c3 = c2 ? strchr(c2 + 1, ',') : NULL;
+  if (c3 && strchr(c3 + 1, ',')) return false;
   char macBuf[18];
   size_t macLen = (size_t)(c1 - spec);
   if (macLen != 17) return false;
   memcpy(macBuf, spec, macLen); macBuf[macLen] = 0;
   if (!labParseMac(macBuf, cand->bssid) || (cand->bssid[0] & 1) || labMacZero(cand->bssid))
     return false;
-  unsigned long ch = 0, phy = 0;
+  unsigned long ch = 0, phy = 0, opClass = 0;
+  const char *chStart = c1 + 1;
+  const char *chEnd = c2 ? c2 : NULL;
+  size_t chLen = chEnd ? (size_t)(chEnd - chStart) : strlen(chStart);
+  if (chLen == 0 || chLen >= 8) return false;
+  char chBuf[8];
+  memcpy(chBuf, chStart, chLen); chBuf[chLen] = 0;
+  if (!labParseUint(chBuf, 165, &ch)) return false;
   if (c2) {
-    if (c1[1] == ',' || c2 == c1 + 1 || !labParseUint(c2 + 1, 255, &phy)) return false;
-    char chBuf[8];
-    size_t chLen = (size_t)(c2 - (c1 + 1));
-    if (chLen == 0 || chLen >= sizeof(chBuf)) return false;
-    memcpy(chBuf, c1 + 1, chLen); chBuf[chLen] = 0;
-    if (!labParseUint(chBuf, 165, &ch)) return false;
-  } else {
-    if (!labParseUint(c1 + 1, 165, &ch)) return false;
+    const char *phyStart = c2 + 1;
+    const char *phyEnd = c3 ? c3 : spec + strlen(spec);
+    size_t phyLen = (size_t)(phyEnd - phyStart);
+    if (phyLen == 0 || phyLen >= 8) return false;
+    char phyBuf[8];
+    memcpy(phyBuf, phyStart, phyLen); phyBuf[phyLen] = 0;
+    if (!labParseUint(phyBuf, 255, &phy)) return false;
   }
-  if (ch < 1 || ch > 255) return false;
+  if (c3) {
+    if (!labParseUint(c3 + 1, 255, &opClass) || opClass == 0) return false;
+  }
+  if (ch < 1 || ch > 165) return false;
+  if (!opClass && !labBtmOpClassForChannel((unsigned)ch)) return false;
   cand->channel = (unsigned)ch;
   cand->phy = (unsigned)phy;
+  cand->opClass = (unsigned)opClass;
   return true;
 }
 
@@ -283,7 +364,8 @@ static size_t labBuildBtmReq(uint8_t *out, size_t cap, const struct LabBtmParams
     *pos++ = 13;   // BSSID(6) + BSSID Info(4) + OpClass(1) + Channel(1) + PHY(1)
     memcpy(pos, c->bssid, 6); pos += 6;
     labPutLe32(pos, 0x03u); pos += 4; // BSSID info: AP reachable
-    unsigned opClass = c->channel <= 13 ? 81 : (c->channel >= 149 ? 124 : 115);
+    unsigned opClass = c->opClass ? c->opClass : labBtmOpClassForChannel(c->channel);
+    if (!opClass || c->channel > 255) return 0;
     *pos++ = (uint8_t)opClass;
     *pos++ = (uint8_t)c->channel;
     *pos++ = (uint8_t)c->phy;
@@ -447,6 +529,7 @@ static int labSelftest(void) {
 
   // 6. BTM Request exact bytes with 0, 1 and 2 candidates and flags.
   struct LabCandidate cands[2];
+  memset(cands, 0, sizeof(cands));
   memcpy(cands[0].bssid, macC, 6); cands[0].channel = 36; cands[0].phy = 0;
   memcpy(cands[1].bssid, macA, 6); cands[1].channel = 6; cands[1].phy = 0;
   struct LabBtmParams bt;
@@ -468,11 +551,57 @@ static int labSelftest(void) {
   bt.candidateCount = 2;
   if (labBuildBtmReq(buf, sizeof(buf), &bt) != 31 + 30) return 1;
   if (!labParseCandidate("02:11:22:33:44:55,36,9", &cands[0]) ||
-      cands[0].channel != 36 || cands[0].phy != 9 ||
-      !labParseCandidate("02:11:22:33:44:55,6", &cands[0]) || cands[0].phy != 0 ||
+      cands[0].channel != 36 || cands[0].phy != 9 || cands[0].opClass != 0 ||
+      !labParseCandidate("02:11:22:33:44:55,6", &cands[0]) ||
+      cands[0].phy != 0 || cands[0].opClass != 0 ||
+      !labParseCandidate("02:11:22:33:44:55,36,0,121", &cands[0]) ||
+      cands[0].opClass != 121 || cands[0].phy != 0 ||
       labParseCandidate("bad,6", &cands[0]) || labParseCandidate("02:11:22:33:44:55,0", &cands[0]) ||
       labParseCandidate("02:11:22:33:44:55,256", &cands[0]) ||
-      labParseCandidate("02:11:22:33:44:55,6,", &cands[0])) return 1;
+      labParseCandidate("02:11:22:33:44:55,6,", &cands[0]) ||
+      labParseCandidate("02:11:22:33:44:55,6,9,", &cands[0]) ||
+      labParseCandidate("02:11:22:33:44:55,6,9,0", &cands[0]) ||
+      labParseCandidate("02:11:22:33:44:55,6,9,121,1", &cands[0]) ||
+      labParseCandidate("02:11:22:33:44:55,49", &cands[0])) return 1;
+  // Operating class mapping across every supported band and explicit override.
+  static const struct { unsigned ch, opClass; } classCases[] = {
+    {1, 81}, {6, 81}, {13, 81}, {14, 82}, {36, 115}, {48, 115},
+    {52, 118}, {64, 118}, {100, 120}, {144, 120}, {149, 124}, {161, 124},
+    {165, 125}, {49, 0}, {96, 0}, {166, 0}
+  };
+  for (unsigned i = 0; i < sizeof(classCases) / sizeof(classCases[0]); i++)
+    if (labBtmOpClassForChannel(classCases[i].ch) != classCases[i].opClass) return 1;
+  static const unsigned mappedChannels[] = {1, 14, 36, 52, 100, 144, 149, 161, 165};
+  bt.candidateCount = 1;
+  for (unsigned i = 0; i < sizeof(mappedChannels) / sizeof(mappedChannels[0]); i++) {
+    cands[0].channel = mappedChannels[i]; cands[0].phy = 0; cands[0].opClass = 0;
+    n = labBuildBtmReq(buf, sizeof(buf), &bt);
+    if (n != 31 + 15 || buf[43] != (uint8_t)labBtmOpClassForChannel(mappedChannels[i]) ||
+        buf[44] != (uint8_t)mappedChannels[i] || buf[45] != 0) return 1;
+  }
+  cands[0].channel = 36; cands[0].phy = 9; cands[0].opClass = 121;
+  n = labBuildBtmReq(buf, sizeof(buf), &bt);
+  if (n != 31 + 15 || buf[43] != 121 || buf[44] != 36 || buf[45] != 9) return 1;
+  // Unmapped channel without explicit opClass fails closed.
+  cands[0].channel = 49; cands[0].opClass = 0;
+  if (labBuildBtmReq(buf, sizeof(buf), &bt) != 0) return 1;
+  cands[0].channel = 36; cands[0].phy = 0; cands[0].opClass = 0;
+  bt.candidateCount = 1;
+  // Exchange accounting: timeout with token is unacked, not sent; success counts.
+  struct LabTxCounters counters = {0};
+  int txResult = 0;
+  if (!labAccountExchange(0, true, false, &counters, &txResult) ||
+      counters.sent != 1 || counters.acked != 1 || counters.noAck != 0) return 1;
+  if (!labAccountExchange(LIBUSB_ERROR_TIMEOUT, true, false, &counters, &txResult) ||
+      counters.sent != 1 || counters.acked != 1 || counters.noAck != 1) return 1;
+  if (!labAccountExchange(0, false, false, &counters, &txResult) ||
+      counters.sent != 2 || counters.acked != 1) return 1;
+  txResult = 0;
+  if (labAccountExchange(LIBUSB_ERROR_IO, false, false, &counters, &txResult) ||
+      txResult != LIBUSB_ERROR_IO || counters.sent != 2) return 1;
+  txResult = 0;
+  if (labAccountExchange(LIBUSB_ERROR_TIMEOUT, true, true, &counters, &txResult) ||
+      txResult != 0 || counters.noAck != 1) return 1;
 
   // 7. EAPOL-Logoff exact 36 bytes.
   n = labBuildEapolLogoff(buf, sizeof(buf), macC, macA, NULL, 1, 0, 123, 0);
@@ -539,25 +668,99 @@ static bool labIsCommand(const char *cmd) {
 }
 
 static bool labReadSsidList(struct LabConfig *cfg, const char *path) {
-  FILE *f = fopen(path, "r");
-  if (!f) return false;
-  char line[256];
-  unsigned count = 0;
-  bool ok = true;
-  while (fgets(line, sizeof(line), f)) {
-    size_t len = strlen(line);
-    while (len && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = 0;
-    if (!len) continue;
-    if (len > 32 || count >= LAB_MAX_SSIDS) { ok = false; break; }
-    memcpy(cfg->ssidList[count], line, len);
-    cfg->ssidList[count][len] = 0;
-    count++;
+  if (!cfg || !path || !*path) return false;
+  // O_NOFOLLOW refuses symlinks; O_NONBLOCK prevents FIFO open from blocking.
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0) return false;
+  struct stat st;
+  if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+      st.st_size > (off_t)LAB_SSID_LIST_MAX_BYTES) {
+    close(fd);
+    return false;
   }
-  if (ferror(f)) ok = false;
-  fclose(f);
-  if (!ok || !count) return false;
+  size_t cap = LAB_SSID_LIST_MAX_BYTES + 1;
+  char *buffer = malloc(cap);
+  if (!buffer) { close(fd); return false; }
+  size_t total = 0;
+  bool readOk = true;
+  for (;;) {
+    if (total >= cap) { readOk = false; break; }
+    ssize_t got = read(fd, buffer + total, cap - total);
+    if (got < 0) {
+      if (errno == EINTR) continue;
+      readOk = false;
+      break;
+    }
+    if (got == 0) break;
+    total += (size_t)got;
+  }
+  close(fd);
+  unsigned count = 0;
+  bool ok = readOk && total <= LAB_SSID_LIST_MAX_BYTES &&
+            labParseSsidList(cfg->ssidList, &count, buffer, total);
+  free(buffer);
+  if (!ok) return false;
   cfg->ssidListCount = count;
   return true;
+}
+
+// Selftest for safe SSID list loading (regular file accepted; symlink, FIFO,
+// directory, empty and oversized files refused). Called from the main selftest.
+static int labFileSelftest(void) {
+  static const char sample[] = "Alpha\nBeta Wi-Fi\r\n\nGamma-3";
+  char tmpl[] = "/tmp/t2u-lab-ssids-XXXXXX";
+  int fd = mkstemp(tmpl);
+  if (fd < 0) return 1;
+  size_t written = 0;
+  bool writeOk = true;
+  while (written < sizeof(sample) - 1) {
+    ssize_t n = write(fd, sample + written, sizeof(sample) - 1 - written);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) { writeOk = false; break; }
+    written += (size_t)n;
+  }
+  if (close(fd) || !writeOk) { unlink(tmpl); return 1; }
+  struct LabConfig cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  bool ok = labReadSsidList(&cfg, tmpl) && cfg.ssidListCount == 3 &&
+            !strcmp(cfg.ssidList[0], "Alpha") && !strcmp(cfg.ssidList[1], "Beta Wi-Fi") &&
+            !strcmp(cfg.ssidList[2], "Gamma-3");
+  char linkPath[64];
+  snprintf(linkPath, sizeof(linkPath), "%s.link", tmpl);
+  if (ok && symlink(tmpl, linkPath) == 0) {
+    memset(&cfg, 0, sizeof(cfg));
+    if (labReadSsidList(&cfg, linkPath) || cfg.ssidListCount) ok = false;
+    unlink(linkPath);
+  } else if (ok) {
+    ok = false;
+  }
+  char fifoPath[64];
+  snprintf(fifoPath, sizeof(fifoPath), "%s.fifo", tmpl);
+  if (ok && mkfifo(fifoPath, 0600) == 0) {
+    memset(&cfg, 0, sizeof(cfg));
+    if (labReadSsidList(&cfg, fifoPath) || cfg.ssidListCount) ok = false;
+    unlink(fifoPath);
+  } else if (ok) {
+    ok = false;
+  }
+  // Oversized list must be refused before parsing; directory is not regular.
+  if (ok) {
+    fd = open(tmpl, O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0 || ftruncate(fd, LAB_SSID_LIST_MAX_BYTES + 1)) {
+      if (fd >= 0) close(fd);
+      ok = false;
+    } else if (close(fd)) {
+      ok = false;
+    } else {
+      memset(&cfg, 0, sizeof(cfg));
+      if (labReadSsidList(&cfg, tmpl)) ok = false;
+    }
+  }
+  if (ok && labReadSsidList(&cfg, "/tmp")) ok = false;
+  unlink(tmpl);
+  if (!ok) return 1;
+  puts("PASS: SSID list loader refuses symlink/FIFO/non-regular/oversized files and parses bounded lines");
+  return 0;
 }
 
 static bool labParseOptMac(const char *arg, uint8_t mac[6], bool allowZero) {
@@ -972,7 +1175,7 @@ static int labRadio(libusb_device_handle *usb, const uint8_t efuse[512],
   };
   static const char sweepChars[] = "0123456789abcdefghijklmnopqrstuv";
   int result = 0;
-  unsigned sent = 0, acknowledged = 0;
+  struct LabTxCounters counters = {0};
   uint8_t macCurrent[6];
   memcpy(macCurrent, cfg->src, 6);
   for (unsigned i = 0; (!cfg->count || i < cfg->count) && !interrupted; i++) {
@@ -1061,17 +1264,8 @@ static int labRadio(libusb_device_handle *usb, const uint8_t efuse[512],
     bool wantToken = cfg->ack && !(frame[4] & 1) && (frame[0] & 0x0c) != 0x04;
     uint8_t token = wantToken ? (uint8_t)(((i % 63) + 1) << 2) : 0;
     int rc = injectionExchange(usb, frame, len, channel, width, cfg->rate, token);
-    if (rc == 0) {
-      sent++;
-      if (token) acknowledged++;
-    } else if (token && rc == LIBUSB_ERROR_TIMEOUT && !interrupted) {
-      sent++; // Bulk OUT completed; firmware saw no peer ACK before timeout.
-    } else if (rc == LIBUSB_ERROR_INTERRUPTED || interrupted) {
+    if (!labAccountExchange(rc, token != 0, interrupted != 0, &counters, &result))
       break;
-    } else {
-      result = rc;
-      break;
-    }
     if (cfg->intervalMs && (!cfg->count || i + 1 < cfg->count) && !interrupted) {
       struct timespec remaining = {.tv_sec=(time_t)(cfg->intervalMs / 1000),
                                    .tv_nsec=(long)(cfg->intervalMs % 1000) * 1000000L};
@@ -1081,9 +1275,13 @@ static int labRadio(libusb_device_handle *usb, const uint8_t efuse[512],
     }
   }
   result = afterCleanup(result, writeReg(usb, 0x522, 1, 0xff));
-  printf("%s summary: requested=%u sent=%u acked=%u channel=%u width=%u rate=%u\n",
-         names[cfg->kind], cfg->count, sent, acknowledged, channel, width, cfg->rate);
-  return interrupted ? 0 : result;
+  printf("%s summary: requested=%u sent=%u acked=%u no_ack=%u channel=%u width=%u rate=%u\n",
+         names[cfg->kind], cfg->count, counters.sent, counters.acked, counters.noAck,
+         channel, width, cfg->rate);
+  // Ctrl-C with a clean radio restore remains exit 0; cleanup failures propagate.
+  if (result == SESSION_CLEANUP_FAILED)
+    fputs("lab: radio cleanup failed; radio state is unconfirmed\n", stderr);
+  return result;
 }
 
 #endif // T2U_LAB_RADIO && !T2U_LAB_RADIO_H

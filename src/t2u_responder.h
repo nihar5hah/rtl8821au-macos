@@ -82,7 +82,7 @@ struct KarmaState {
   struct KarmaRateEntry rates[KARMA_MAX_RATE_ENTRIES];
   unsigned rateCount;
   uint16_t seq;
-  uint64_t probes, replies, beacons, rateLimited, malformed;
+  uint64_t probes, replies, beacons, rateLimited, malformed, ssidsDropped;
 };
 
 struct ResponderCloneInfo {
@@ -118,6 +118,8 @@ enum ResponderCloneSecurity {
 static const uint8_t karmaRsnIe[22] = {
   48, 20, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 2, 0, 0
 };
+// Canonical 4-byte TIM: ID 5, length 4, DTIM count 0, period 1, bitmap ctrl 0, partial bitmap 0.
+static const uint8_t karmaTimIe[6] = {5, 4, 0, 1, 0, 0};
 
 static void karmaDefaultBssid(unsigned channel, uint8_t bssid[6]) {
   // Locally administered "KARM" prefix plus the channel byte.
@@ -132,9 +134,12 @@ static int karmaParseProbeRequest(const uint8_t *frame, size_t length,
                                   struct KarmaProbeRequest *out) {
   if (!frame || !out) return -1;
   memset(out, 0, sizeof(*out));
-  if (length >= 8 && frame[0] == 0) {
-    size_t rtLen = WPA_GET_LE16(frame + 2);
-    if (rtLen >= 8 && rtLen <= length) { frame += rtLen; length -= rtLen; }
+  // Strip Radiotap only when the header fully validates (version 0, length,
+  // present-field bitmap and field bounds). Raw MPDUs stay untouched.
+  struct RadiotapTx rt;
+  if (length >= 8 && frame[0] == 0 && parseRadiotapTx(frame, length, &rt)) {
+    frame = rt.mpdu;
+    length = rt.length;
   }
   if (length < 24) return 0;
   if (frame[0] != 0x40 || (frame[1] & 0xc7) != 0 || (frame[22] & 15) != 0) return 0;
@@ -191,8 +196,8 @@ static size_t karmaBuildProbeResponse(const struct KarmaProbeResponseSpec *spec,
   memcpy(frame + offset, rates, 8); offset += 8;
   frame[offset++] = 3; frame[offset++] = 1; frame[offset++] = spec->channel;
   if (spec->includeTim) {
-    frame[offset++] = 5; frame[offset++] = 4;
-    frame[offset++] = 0; frame[offset++] = 1; frame[offset++] = 0; frame[offset++] = 0;
+    memcpy(frame + offset, karmaTimIe, sizeof(karmaTimIe));
+    offset += sizeof(karmaTimIe);
   }
   if (spec->privacy && spec->includeRsn) {
     memcpy(frame + offset, karmaRsnIe, sizeof(karmaRsnIe));
@@ -258,7 +263,10 @@ static struct KarmaSeenSsid *karmaRecordSsid(struct KarmaState *st, const uint8_
       return s;
     }
   }
-  if (st->ssidCount >= st->maxSsids || st->ssidCount >= KARMA_MAX_SSIDS) return NULL;
+  if (st->ssidCount >= st->maxSsids || st->ssidCount >= KARMA_MAX_SSIDS) {
+    st->ssidsDropped++;
+    return NULL;
+  }
   struct KarmaSeenSsid *s = &st->ssids[st->ssidCount++];
   s->used = true;
   memcpy(s->ssid, ssid, ssidLen);
@@ -476,8 +484,10 @@ static int karmaRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
         karmaEmitProbeEvent(&req, channel, rx.hasSignal, rx.signalDbm);
         continue;
       }
-      (void)karmaRecordSsid(&st, ssid, ssidLen, nowMs);
       karmaEmitProbeEvent(&req, channel, rx.hasSignal, rx.signalDbm);
+      // Once the SSID table reaches --max-ssids, unknown SSIDs are dropped:
+      // no reply, no rate entry and no beacon; tracked SSIDs keep answering.
+      if (!karmaRecordSsid(&st, ssid, ssidLen, nowMs)) continue;
       if (!karmaRateAllowed(&st, req.requester, ssid, ssidLen, nowMs)) {
         st.rateLimited++;
         continue;
@@ -504,9 +514,10 @@ static int karmaRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
   result = afterCleanup(result, rxStop());
   result = afterCleanup(result, writeReg(usb, 0x522, 1, 0xff));
   if (result == 0 && interrupted) result = 0; // Ctrl-C is a clean exit for the responder.
-  fprintf(stderr, "karma summary: probes=%llu replies=%llu beacons=%llu ssids=%u rate_limited=%llu malformed=%llu\n",
+  fprintf(stderr, "karma summary: probes=%llu replies=%llu beacons=%llu ssids=%u ssids_dropped=%llu rate_limited=%llu malformed=%llu\n",
           (unsigned long long)st.probes, (unsigned long long)st.replies,
           (unsigned long long)st.beacons, st.ssidCount,
+          (unsigned long long)st.ssidsDropped,
           (unsigned long long)st.rateLimited, (unsigned long long)st.malformed);
   return result;
 }
@@ -683,7 +694,8 @@ static int responderLoadClonePcap(const char *path, struct ResponderCloneInfo *o
     if (err && errCap) snprintf(err, errCap, "clone: missing PCAP path");
     return -1;
   }
-  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  // O_NOFOLLOW refuses symlinks; O_NONBLOCK prevents FIFO open from blocking.
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
   if (fd < 0) {
     if (err && errCap) snprintf(err, errCap, "clone: cannot open %s: %s", path, strerror(errno));
     return -1;
@@ -850,10 +862,34 @@ static int karmaSelftest(void) {
   binary[24] = 0; binary[25] = 3; binary[26] = 0; binary[27] = 'x'; binary[28] = 0xff;
   if (karmaParseProbeRequest(binary, 29, &req) != 1 || req.wildcard ||
       req.ssidLen != 3 || req.ssid[0] != 0 || req.ssid[1] != 'x' || req.ssid[2] != 0xff) return 1;
-  // Radiotap-wrapped Probe Request.
+  // Raw Probe Request with first byte 0x40 and a plausible length in bytes 2..3
+  // must never be treated as Radiotap.
+  uint8_t rawWithLen[64] = {0};
+  memcpy(rawWithLen, probe, p);
+  rawWithLen[2] = 8; rawWithLen[3] = 0;
+  if (karmaParseProbeRequest(rawWithLen, p, &req) != 1 || req.ssidLen != 7 ||
+      memcmp(req.ssid, "HomeNet", 7) || req.wildcard) return 1;
+  // Radiotap-wrapped Probe Request (minimal header).
   uint8_t rtProbe[128] = {0};
   rtProbe[0] = 0; rtProbe[2] = 8; memcpy(rtProbe + 8, probe, p);
   if (karmaParseProbeRequest(rtProbe, 8 + p, &req) != 1 || req.ssidLen != 7) return 1;
+  // Radiotap-wrapped Probe Request with FLAGS+RATE+CHANNEL present fields.
+  uint8_t rtFull[160] = {0};
+  rtFull[0] = 0; rtFull[2] = 14;
+  WPA_PUT_LE32(rtFull + 4, 0x0eu); // bits 1,2,3: FLAGS, RATE, CHANNEL
+  rtFull[8] = 0;                   // FLAGS: no FCS
+  rtFull[9] = 12;                  // RATE: 6 Mbps
+  WPA_PUT_LE16(rtFull + 10, 2437); // CHANNEL frequency
+  WPA_PUT_LE16(rtFull + 12, 0x00a0);
+  memcpy(rtFull + 14, probe, p);
+  if (karmaParseProbeRequest(rtFull, 14 + p, &req) != 1 || req.ssidLen != 7 ||
+      memcmp(req.ssid, "HomeNet", 7) || req.seq != 0x2a5) return 1;
+  // A version-0 buffer with invalid present extension (not a valid Radiotap
+  // header) is left as a raw MPDU and rejected as a non-Probe frame.
+  uint8_t badRt[64] = {0};
+  badRt[0] = 0; badRt[2] = 8;
+  WPA_PUT_LE32(badRt + 4, 0x80000000u);
+  if (karmaParseProbeRequest(badRt, 40, &req) != 0) return 1;
   // Malformed IE length (claims 20 bytes, only 2 remain) is rejected.
   uint8_t bad[40] = {0};
   bad[0] = 0x40; memset(bad + 4, 0xff, 6); memcpy(bad + 10, client, 6);
@@ -881,30 +917,39 @@ static int karmaSelftest(void) {
       memcmp(response + 10, bssid, 6) || memcmp(response + 16, bssid, 6) ||
       WPA_GET_LE16(response + 22) != (uint16_t)(0x123u << 4) ||
       WPA_GET_LE16(response + 32) != 100 || WPA_GET_LE16(response + 34) != 0x0011) return 1;
-  static const uint8_t expectedIds[] = {0, 1, 3, 5, 48};
-  size_t off = 36;
-  unsigned ieIndex = 0;
-  while (off < n) {
-    if (n - off < 2 || response[off + 1] > n - off - 2) return 1;
-    if (ieIndex >= sizeof(expectedIds) || response[off] != expectedIds[ieIndex]) return 1;
-    if (response[off] == 0) {
-      if (response[off + 1] != 7 || memcmp(response + off + 2, "HomeNet", 7)) return 1;
-    } else if (response[off] == 3) {
-      if (response[off + 1] != 1 || response[off + 2] != 6) return 1;
-    } else if (response[off] == 48) {
-      if (response[off + 1] != 20 || memcmp(response + off, karmaRsnIe, sizeof(karmaRsnIe))) return 1;
-    }
-    off += 2 + response[off + 1];
-    ieIndex++;
-  }
-  if (ieIndex != sizeof(expectedIds)) return 1;
+  // Exact byte-for-byte IE stream in canonical ascending order:
+  // SSID(0), Supported Rates(1), DS(3), TIM(5), RSN(48).
+  static const uint8_t expectedIes[] = {
+    0, 7, 'H', 'o', 'm', 'e', 'N', 'e', 't',
+    1, 8, 0x82, 0x84, 0x8b, 0x96, 12, 24, 48, 108,
+    3, 1, 6,
+    5, 4, 0, 1, 0, 0,
+    48, 20, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 2, 0, 0
+  };
+  if (n != 36 + sizeof(expectedIes) || memcmp(response + 36, expectedIes, sizeof(expectedIes)))
+    return 1;
+  if (memcmp(response + 36 + 9 + 10 + 3, karmaTimIe, sizeof(karmaTimIe)) != 0)
+    return 1;
+  // Include-TIM-off variant omits only the TIM IE.
+  struct KarmaProbeResponseSpec noTimSpec = spec;
+  noTimSpec.includeTim = false;
+  n = karmaBuildProbeResponse(&noTimSpec, response);
+  static const uint8_t expectedNoTim[] = {
+    0, 7, 'H', 'o', 'm', 'e', 'N', 'e', 't',
+    1, 8, 0x82, 0x84, 0x8b, 0x96, 12, 24, 48, 108,
+    3, 1, 6,
+    48, 20, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 2, 0, 0
+  };
+  if (n != 36 + sizeof(expectedNoTim) || memcmp(response + 36, expectedNoTim, sizeof(expectedNoTim)))
+    return 1;
   // Open variant has no RSN and capability 0x0001.
   struct KarmaProbeResponseSpec openSpec = spec;
   openSpec.privacy = false; openSpec.includeRsn = false;
   n = karmaBuildProbeResponse(&openSpec, response);
   if (!n || WPA_GET_LE16(response + 34) != 0x0001) return 1;
-  for (off = 36; off < n; off += 2 + response[off + 1])
+  for (size_t off = 36; off < n; off += 2 + response[off + 1])
     if (response[off] == 48) return 1;
+  if (n != 36 + 9 + 10 + 3 + 6) return 1;
 
   // --ssid override / wildcard policy.
   uint8_t chosen[32], chosenLen = 0;
@@ -925,8 +970,12 @@ static int karmaSelftest(void) {
   karmaStateInit(&st, 2, 1000);
   if (!karmaRecordSsid(&st, (const uint8_t *)"A", 1, 100) ||
       !karmaRecordSsid(&st, (const uint8_t *)"B", 1, 100) ||
-      karmaRecordSsid(&st, (const uint8_t *)"C", 1, 100) || st.ssidCount != 2) return 1;
-  if (!karmaRecordSsid(&st, (const uint8_t *)"A", 1, 200) || st.ssidCount != 2) return 1;
+      karmaRecordSsid(&st, (const uint8_t *)"C", 1, 100) || st.ssidCount != 2 ||
+      st.ssidsDropped != 1) return 1;
+  if (!karmaRecordSsid(&st, (const uint8_t *)"A", 1, 200) || st.ssidCount != 2 ||
+      st.ssidsDropped != 1) return 1;
+  if (karmaRecordSsid(&st, (const uint8_t *)"D", 1, 200) || st.ssidCount != 2 ||
+      st.ssidsDropped != 2) return 1;
   uint8_t otherClient[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x66};
   if (!karmaRateAllowed(&st, client, (const uint8_t *)"A", 1, 100)) return 1;
   if (karmaRateAllowed(&st, client, (const uint8_t *)"A", 1, 599)) return 1;
@@ -944,7 +993,7 @@ static int karmaSelftest(void) {
   if (!n || response[0] != 0x80 || memcmp(response + 10, defBssid, 6) ||
       WPA_GET_LE16(response + 22) != (uint16_t)(9u << 4) ||
       WPA_GET_LE16(response + 34) != 0x0001) return 1;
-  puts("PASS: karma probe parser, probe-response IEs, override, dedupe and rate-limit state");
+  puts("PASS: karma probe parser, canonical probe-response IEs, override, max-ssids drop and rate-limit state");
   return 0;
 }
 
@@ -1000,6 +1049,57 @@ static int responderSelftest(void) {
       info.htCapLen != 28 || info.htOpLen != 24 || info.vhtCapLen != 14 || info.vhtOpLen != 7) return 1;
   if (responderCloneSecurity(&info) != RESPONDER_SEC_WPA2_PSK) return 1;
 
+  // PCAP file loader: regular heap-bounded file accepted; symlink, FIFO and
+  // oversized files refused without blocking.
+  {
+    char tmpl[] = "/tmp/t2u-clone-pcap-XXXXXX";
+    char err[160];
+    int tfd = mkstemp(tmpl);
+    if (tfd < 0) return 1;
+    size_t wrote = 0;
+    bool writeOk = true;
+    while (wrote < pcapLen) {
+      ssize_t w = write(tfd, pcap + wrote, pcapLen - wrote);
+      if (w < 0 && errno == EINTR) continue;
+      if (w <= 0) { writeOk = false; break; }
+      wrote += (size_t)w;
+    }
+    if (close(tfd) || !writeOk) { unlink(tmpl); return 1; }
+    bool ok = true;
+    struct ResponderCloneInfo loaded;
+    if (responderLoadClonePcap(tmpl, &loaded, err, sizeof(err)) != 0 ||
+        !loaded.valid || loaded.ssidLen != 8 || memcmp(loaded.ssid, "CloneNet", 8)) ok = false;
+    char linkPath[96];
+    snprintf(linkPath, sizeof(linkPath), "%s.link", tmpl);
+    if (ok && symlink(tmpl, linkPath) == 0) {
+      if (responderLoadClonePcap(linkPath, &loaded, err, sizeof(err)) != -1) ok = false;
+      unlink(linkPath);
+    } else if (ok) {
+      ok = false;
+    }
+    char fifoPath[96];
+    snprintf(fifoPath, sizeof(fifoPath), "%s.fifo", tmpl);
+    if (ok && mkfifo(fifoPath, 0600) == 0) {
+      if (responderLoadClonePcap(fifoPath, &loaded, err, sizeof(err)) != -1) ok = false;
+      unlink(fifoPath);
+    } else if (ok) {
+      ok = false;
+    }
+    if (ok) {
+      tfd = open(tmpl, O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC);
+      if (tfd < 0 || ftruncate(tfd, 4 * 1024 * 1024 + 1)) {
+        if (tfd >= 0) close(tfd);
+        ok = false;
+      } else if (close(tfd)) {
+        ok = false;
+      } else if (responderLoadClonePcap(tmpl, &loaded, err, sizeof(err)) != -1) {
+        ok = false;
+      }
+    }
+    unlink(tmpl);
+    if (!ok) return 1;
+  }
+
   // Big-endian DLT 105 raw 802.11 PCAP.
   uint8_t bePcap[512] = {0};
   WPA_PUT_BE32(bePcap, 0xa1b2c3d4u);
@@ -1046,8 +1146,8 @@ static int responderSelftest(void) {
   if (responderCloneSecurity(&secInfo) != RESPONDER_SEC_OWE) return 1;
   secInfo.rsnLen = 0;
   if (responderCloneSecurity(&secInfo) != RESPONDER_SEC_OPEN) return 1;
-  secInfo.rsnLen = 0; secInfo.wpaIeLen = 8;
-  if (responderCloneSecurity(&secInfo) != RESPONDER_SEC_OPEN) return 1;
+  secInfo.rsnLen = 0; secInfo.wpaIeLen = 8; // Legacy WPA1 IE is rejected, not treated as open.
+  if (responderCloneSecurity(&secInfo) != -1) return 1;
 
   // Clone mapping into ApConfig.
   struct ApConfig cfg;
