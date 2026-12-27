@@ -285,7 +285,7 @@ class SweepTests(unittest.TestCase):
     def test_invalid_plan_before_files_or_hardware(self):
         for channels, seconds, cycles, expression in (
             ([], 1, 1, "x"), ([1, 1], 1, 1, "x"), ([1, 2], 1, 1, "x"),
-            ([1], 0, 1, "x"), ([1], 1, 0, "x")):
+            ([1], 0, 1, "x"), ([1], 1, 0, "x"), ([1], 1, 1, "-x"), ([1], 1, 1, " -bad")):
             with patch.object(sweep, "run_capture") as run, self.assertRaises(ValueError):
                 sweep.sweep(channels, seconds, cycles, self.output, expression)
             run.assert_not_called()

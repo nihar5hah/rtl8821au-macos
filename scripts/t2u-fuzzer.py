@@ -61,7 +61,7 @@ class FuzzerError(Exception):
     pass
 
 
-def open_regular_output(path, mode=0o644, binary=False):
+def open_regular_output(path, mode=0o600, binary=False):
     if not path or path == "-":
         raise FuzzerError("invalid output file path")
     flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -113,10 +113,25 @@ def open_regular_input(path):
         raise
 
 
-def write_json(path, obj, mode=0o644):
+def write_json(path, obj, mode=0o600):
     with open_regular_output(path, mode=mode, binary=False) as fh:
         json.dump(obj, fh, indent=2)
         fh.write("\n")
+
+
+def _validate_output_path(path):
+    if not path or path == "-":
+        raise FuzzerError("invalid output file path")
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise FuzzerError(f"cannot stat output path {path}: {exc.strerror or exc}") from None
+    if stat.S_ISLNK(st.st_mode):
+        raise FuzzerError(f"refusing symlink output path: {path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise FuzzerError(f"refusing non-regular output path: {path}")
 
 
 # ---------------------------------------------------------------------------
@@ -230,8 +245,12 @@ def build_action(kind="sa_query_req"):
 
 
 def build_qos_eapol(msg="m1", bssid=BSSID_LAB, sta=STA_A):
-    # FromDS QoS Data: addr1=DA=STA, addr2=SA=BSSID/AP, addr3=BSSID
-    hdr = mgmt_header(0x88, sta, bssid, bssid, fc1=0x02) + b"\x00\x00"
+    if msg == "m2":
+        # ToDS QoS Data (STA -> AP): addr1=RA=BSSID, addr2=TA=STA, addr3=DA=BSSID
+        hdr = mgmt_header(0x88, bssid, sta, bssid, fc1=0x01) + b"\x00\x00"
+    else:
+        # FromDS QoS Data (AP -> STA): addr1=DA=STA, addr2=SA=BSSID/AP, addr3=BSSID
+        hdr = mgmt_header(0x88, sta, bssid, bssid, fc1=0x02) + b"\x00\x00"
     key_info = 0x008A if msg == "m1" else (0x010A if msg == "m2" else 0x13CA)
     key_len = 16 if msg != "m2" else 16
     # EAPOL-Key fixed body: descriptor type(1), key info(2), key length(2),
@@ -543,8 +562,8 @@ def generate_corpus(out_dir, iterations=50, seed=DEFAULT_SEED):
         raise ValueError("iterations must be between 1 and 100000")
     try:
         os.makedirs(out_dir, mode=0o700, exist_ok=True)
-        st = os.stat(out_dir)
-        if not stat.S_ISDIR(st.st_mode):
+        st = os.lstat(out_dir)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
             raise FuzzerError(f"--out is not a directory: {out_dir}")
         os.chmod(out_dir, 0o700)
     except OSError as exc:
@@ -592,7 +611,7 @@ def generate_corpus(out_dir, iterations=50, seed=DEFAULT_SEED):
             "length": len(body),
             "sha256": hashlib.sha256(body).hexdigest(),
         }
-        write_json(meta_path, meta, mode=0o644)
+        write_json(meta_path, meta, mode=0o600)
         cases.append(meta)
 
     manifest = {
@@ -605,7 +624,7 @@ def generate_corpus(out_dir, iterations=50, seed=DEFAULT_SEED):
         "frame_types": sorted({c["frame_type"] for c in cases}),
         "cases": cases,
     }
-    write_json(os.path.join(out_dir, "manifest.json"), manifest, mode=0o644)
+    write_json(os.path.join(out_dir, "manifest.json"), manifest, mode=0o600)
     return manifest
 
 
@@ -614,7 +633,10 @@ def generate_corpus(out_dir, iterations=50, seed=DEFAULT_SEED):
 # ---------------------------------------------------------------------------
 
 def make_inject_argv(template, file_path, channel):
-    tokens = shlex.split(template)
+    try:
+        tokens = shlex.split(template)
+    except ValueError as exc:
+        raise FuzzerError(f"cannot parse --inject-cmd: {exc}") from None
     if not tokens:
         raise FuzzerError("empty --inject-cmd template")
     has_file = any("{file}" in t for t in tokens)
@@ -666,7 +688,10 @@ def format_feedback_seconds(seconds):
 
 
 def make_monitor_argv(template, out_path, seconds, channel):
-    tokens = shlex.split(template)
+    try:
+        tokens = shlex.split(template)
+    except ValueError as exc:
+        raise FuzzerError(f"cannot parse --monitor-cmd: {exc}") from None
     if not tokens:
         raise FuzzerError("empty --monitor-cmd template")
     if not any("{out}" in t for t in tokens):
@@ -922,19 +947,24 @@ def signal_name(sig_num):
 
 
 def run_corpus(manifest, out_dir, inject_cmd, channel=6, timeout=2.0, dry_run=True, report_path=None,
-               monitor_cmd=None, feedback_seconds=1.0, feedback_timeout=10.0, feedback_pcap_dir=None):
+               monitor_cmd=None, monitor_script=None, feedback_seconds=1.0, feedback_timeout=10.0,
+               feedback_pcap_dir=None):
     if timeout <= 0:
         raise FuzzerError("timeout must be > 0")
     if channel < 1 or channel > 233:
         raise FuzzerError("channel out of range (1..233)")
-    feedback_enabled = monitor_cmd is not None
+    if report_path is not None:
+        _validate_output_path(report_path)
+        _validate_output_path(str(report_path) + ".jsonl")
+    feedback_enabled = monitor_cmd is not None or monitor_script is not None
     if feedback_enabled:
         if not (FEEDBACK_MIN_SECONDS <= feedback_seconds <= FEEDBACK_MAX_SECONDS):
             raise FuzzerError("feedback-seconds must be between 0.2 and 10")
         if feedback_timeout <= 0:
             raise FuzzerError("feedback-timeout must be > 0")
-        # Validate template/placeholders before running any case.
-        make_monitor_argv(monitor_cmd, "capture.pcap", feedback_seconds, channel)
+        if monitor_cmd is not None:
+            # Validate template/placeholders before running any case.
+            make_monitor_argv(monitor_cmd, "capture.pcap", feedback_seconds, channel)
 
     kept_dir = None
     tmp_dir = None
@@ -942,8 +972,8 @@ def run_corpus(manifest, out_dir, inject_cmd, channel=6, timeout=2.0, dry_run=Tr
         if feedback_pcap_dir:
             try:
                 os.makedirs(feedback_pcap_dir, mode=0o700, exist_ok=True)
-                st = os.stat(feedback_pcap_dir)
-                if not stat.S_ISDIR(st.st_mode):
+                st = os.lstat(feedback_pcap_dir)
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
                     raise FuzzerError(f"--feedback-pcap-dir is not a directory: {feedback_pcap_dir}")
                 os.chmod(feedback_pcap_dir, 0o700)
             except OSError as exc:
@@ -1043,7 +1073,11 @@ def run_corpus(manifest, out_dir, inject_cmd, channel=6, timeout=2.0, dry_run=Tr
                     out_path = os.path.join(tmp_dir, f"case-{index:05d}.pcap")
                 else:
                     out_path = os.path.join(planned_dir, f"case-{index:05d}.pcap")
-                mon_argv = make_monitor_argv(monitor_cmd, out_path, feedback_seconds, channel)
+                if monitor_script is not None:
+                    mon_argv = [sys.executable, monitor_script, str(channel),
+                                format_feedback_seconds(feedback_seconds), str(out_path)]
+                else:
+                    mon_argv = make_monitor_argv(monitor_cmd, out_path, feedback_seconds, channel)
                 fb = {"monitor_command": mon_argv, "pcap_out": out_path if kept_dir else None}
                 if dry_run:
                     fb["dry_run"] = True
@@ -1134,7 +1168,7 @@ def run_corpus(manifest, out_dir, inject_cmd, channel=6, timeout=2.0, dry_run=Tr
     jsonl_path = None
     if report_path:
         jsonl_path = str(report_path) + ".jsonl"
-        with open_regular_output(jsonl_path, mode=0o644, binary=False) as jf:
+        with open_regular_output(jsonl_path, mode=0o600, binary=False) as jf:
             for r in results:
                 jf.write(json.dumps(r, sort_keys=True) + "\n")
 
@@ -1147,6 +1181,7 @@ def run_corpus(manifest, out_dir, inject_cmd, channel=6, timeout=2.0, dry_run=Tr
         "timeout_s": timeout,
         "feedback_enabled": feedback_enabled,
         "monitor_cmd": monitor_cmd,
+        "monitor_script": monitor_script,
         "feedback_seconds": feedback_seconds if feedback_enabled else None,
         "feedback_timeout": feedback_timeout if feedback_enabled else None,
         "feedback_pcap_dir": feedback_pcap_dir if feedback_enabled else None,
@@ -1157,12 +1192,12 @@ def run_corpus(manifest, out_dir, inject_cmd, channel=6, timeout=2.0, dry_run=Tr
         "results": results,
     }
     if report_path:
-        write_json(report_path, report, mode=0o644)
+        write_json(report_path, report, mode=0o600)
     return report
 
 
 def valid_tx_channel(ch):
-    return 1 <= ch <= 13 or 36 <= ch <= 48 or 149 <= ch <= 165
+    return (1 <= ch <= 13) or (36 <= ch <= 48 and ch % 4 == 0) or (149 <= ch <= 165 and ch % 4 == 1)
 
 
 def build_parser():
@@ -1211,9 +1246,7 @@ def main(argv=None):
     if args.feedback_timeout <= 0:
         p.error("--feedback-timeout must be > 0")
     monitor_cmd = args.monitor_cmd
-    if args.monitor_script:
-        monitor_cmd = shlex.join([sys.executable, args.monitor_script, "{channel}", "{seconds}", "{out}"])
-    if args.feedback_pcap_dir and monitor_cmd is None:
+    if args.feedback_pcap_dir and monitor_cmd is None and not args.monitor_script:
         p.error("--feedback-pcap-dir requires --monitor-cmd or --monitor-script")
     if monitor_cmd is not None:
         try:
@@ -1227,7 +1260,8 @@ def main(argv=None):
         report = run_corpus(
             manifest, args.out, inject_cmd=args.inject_cmd, channel=args.channel,
             timeout=args.timeout, dry_run=dry_run, report_path=args.report,
-            monitor_cmd=monitor_cmd, feedback_seconds=args.feedback_seconds,
+            monitor_cmd=monitor_cmd, monitor_script=args.monitor_script,
+            feedback_seconds=args.feedback_seconds,
             feedback_timeout=args.feedback_timeout, feedback_pcap_dir=args.feedback_pcap_dir,
         )
         print(

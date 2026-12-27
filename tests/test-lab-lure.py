@@ -771,6 +771,54 @@ class LureOnlyDelayAndHardeningTests(unittest.TestCase):
             capture_output=True, timeout=5)
         self.assertEqual(r_in.returncode, 0, r_in.stderr)
 
+    def test_arg_injection_portal_url_and_stale_ready_file(self):
+        fw = ["--firmware", str(self.fw)]
+        # Leading '-' rejected on SSID, firmware, pcap, clone-pcap, and portal flags.
+        bad_cases = [
+            ["--dry-run", "--firmware", "-bad", "--bssid", AP_BSSID, "--ssid", "Net", "--channel", "6"],
+            ["--dry-run"] + fw + ["--bssid", AP_BSSID, "--ssid", "--open", "--channel", "6"],
+            ["--dry-run"] + fw + ["--pcap", "-bad.pcap"],
+            ["--dry-run"] + fw + ["--clone-pcap", "-bad.pcap"],
+            ["--dry-run"] + fw + ["--bssid", AP_BSSID, "--ssid", "Net", "--channel", "6",
+                                  "--captive-portal", "--portal-url", "javascript:alert(1)"],
+            ["--dry-run"] + fw + ["--bssid", AP_BSSID, "--ssid", "Net", "--channel", "6",
+                                  "--captive-portal", "--portal-url", "ftp://evil.example/p"],
+            ["--dry-run"] + fw + ["--bssid", AP_BSSID, "--ssid", "Net", "--channel", "6",
+                                  "--captive-portal", "--portal-url", "http://evil.example\r\nX-A: 1"],
+            ["--dry-run"] + fw + ["--bssid", AP_BSSID, "--ssid", "Net", "--channel", "6",
+                                  "--captive-portal", "--portal-url", "-bad"],
+            ["--dry-run"] + fw + ["--bssid", AP_BSSID, "--ssid", "Net", "--channel", "6",
+                                  "--captive-portal", "--portal-ready-file", "-bad"],
+            ["--dry-run"] + fw + ["--bssid", AP_BSSID, "--ssid", "Net", "--channel", "6",
+                                  "--captive-portal", "--dns", "--dns-records", "-bad=1.2.3.4"],
+        ]
+        for args in bad_cases:
+            r = run_lure(args)
+            self.assertEqual(r.returncode, 2, (args, r.stdout, r.stderr))
+
+        with self.assertRaises(lure_mod.LureError):
+            lure_mod.render_portal_url({"scheme": "http", "host": "127.0.0.1", "port": 8080},
+                                       "javascript:alert(1)")
+        with self.assertRaises(lure_mod.LureError):
+            lure_mod.render_portal_url({"scheme": "http", "host": "127.0.0.1", "port": 8080},
+                                       "http://example.com/\r\nBad: 1")
+        with self.assertRaises(lure_mod.LureError):
+            lure_mod.render_portal_url({"scheme": "ftp", "host": "127.0.0.1", "port": 8080}, "/ok")
+
+        # Stale ready file is unlinked before spawning portal-http; symlink ready file is refused.
+        stale = self.dir / "stale-ready.json"
+        stale.write_text('{"port": 11111}')
+        lure_mod._clear_ready_file(str(stale))
+        self.assertFalse(stale.exists())
+        victim = self.dir / "keep.json"
+        victim.write_text('{"port": 22222}')
+        link = self.dir / "link-ready.json"
+        link.symlink_to(victim)
+        with self.assertRaises(lure_mod.LureError):
+            lure_mod._clear_ready_file(str(link))
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(victim.read_text(), '{"port": 22222}')
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

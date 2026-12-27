@@ -17,6 +17,7 @@ Everything after the subcommand is passed verbatim to the underlying tool.
 """
 
 import errno
+import fcntl
 import json
 import os
 import shlex
@@ -29,19 +30,19 @@ DEFAULT_BINARY = "./build/t2u"
 
 # Order matches the capability roadmap section 4.
 COMMANDS = [
-    ("inject", "binary", None, "raw 802.11 frame injection (t2u inject IFACE CHANNEL FRAME ...)"),
-    ("monitor", "binary", None, "monitor-mode capture to PCAP (t2u monitor IFACE CHANNELS SECONDS OUT ...)"),
-    ("deauth", "binary", None, "management-frame deauth/disassoc teardown tester (t2u deauth IFACE CHANNEL BSSID TARGET ...)"),
+    ("inject", "binary", None, "raw 802.11 frame injection (t2u inject FIRMWARE CHANNEL FRAME ...)"),
+    ("monitor", "binary", None, "monitor-mode capture to PCAP (t2u monitor FIRMWARE CHANNELS SECONDS OUT ...)"),
+    ("deauth", "binary", None, "management-frame deauth/disassoc teardown tester (t2u deauth FIRMWARE CHANNEL BSSID TARGET ...)"),
     ("teardown", "binary", None, "alias of deauth"),
-    ("nav", "binary", None, "virtual carrier-sense (NAV) tester (t2u nav-test IFACE CHANNEL DURATION_US ...)"),
-    ("beacon-gen", "binary", None, "beacon / probe-response generator (t2u beacon-gen IFACE SSID CHANNEL ...)"),
+    ("nav", "binary", None, "virtual carrier-sense (NAV) tester (t2u nav-test FIRMWARE CHANNEL DURATION_US ...)"),
+    ("beacon-gen", "binary", None, "beacon / probe-response generator (t2u beacon-gen FIRMWARE SSID CHANNEL ...)"),
     ("auth-stress", "binary", None, "authentication/association stress generator"),
     ("btm-steer", "binary", None, "802.11v BSS-transition steering"),
     ("eapol-logoff", "binary", None, "EAPOL-Logoff generator"),
     ("karma", "binary", None, "probe-request responder (Karma)"),
-    ("lookalike-ap", "binary", None, "lookalike AP builder (t2u lookalike-ap IFACE PCAP [SSID] [CHANNEL])"),
+    ("lookalike-ap", "binary", None, "lookalike AP builder (t2u lookalike-ap FIRMWARE PCAP [SSID] [CHANNEL])"),
     ("lure", "script", "t2u-lure.py", "lookalike AP orchestrator (captive portal/lure/relay)"),
-    ("ap-local", "binary", None, "local AP/hotspot (t2u ap-local IFACE SSID CHANNEL [flags])"),
+    ("ap-local", "binary", None, "local AP/hotspot (t2u ap-local FIRMWARE SSID CHANNEL [flags])"),
     ("eapol", "script", "t2u-eapol-tool.py", "EAPOL 4-way handshake / PMKID capture and export"),
     ("wps", "script", "t2u-wps-toolkit.py", "WPS test toolkit"),
     ("krack", "script", "t2u-krack-test.py", "key-reinstallation conformance tests"),
@@ -72,7 +73,7 @@ def _open_log_file(path):
     """Open a JSONL session log (append, 0600, O_NOFOLLOW, regular files only)."""
     if not path or path == "-":
         raise LabError("log path must be a regular file (never '-')")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
     if hasattr(os, "O_CLOEXEC"):
         flags |= os.O_CLOEXEC
     try:
@@ -88,6 +89,8 @@ def _open_log_file(path):
         if not stat.S_ISREG(st.st_mode):
             raise LabError(f"refusing non-regular log path: {path}")
         os.fchmod(fd, 0o600)
+        cur = fcntl.fcntl(fd, fcntl.F_GETFL)
+        fcntl.fcntl(fd, fcntl.F_SETFL, cur & ~os.O_NONBLOCK)
         return os.fdopen(fd, "a", encoding="utf-8")
     except Exception:
         try:
@@ -97,7 +100,8 @@ def _open_log_file(path):
         raise
 
 
-SECRET_ARG_FLAGS = {"--passphrase", "--password", "--dpp-uri"}
+SECRET_ARG_FLAGS = {"--passphrase", "--password", "--dpp-uri", "--pin",
+                    "--device-password", "--dh-private"}
 FD_ARG_FLAGS = {"--passphrase-fd", "--wps-pin-fd", "--ap-passphrase-fd"}
 
 
@@ -110,6 +114,11 @@ def redact_argv(argv):
             out.append("[redacted]")
             hide_next = False
             continue
+        if "=" in tok:
+            flag = tok.split("=", 1)[0]
+            if flag in SECRET_ARG_FLAGS:
+                out.append(f"{flag}=[redacted]")
+                continue
         out.append(tok)
         if tok in SECRET_ARG_FLAGS:
             hide_next = True
@@ -119,14 +128,22 @@ def redact_argv(argv):
 def inherited_fds(argv):
     """Collect explicit fd-number arguments that the child must inherit."""
     fds = []
-    for i, tok in enumerate(argv[:-1]):
-        if tok in FD_ARG_FLAGS:
-            try:
-                fd = int(argv[i + 1])
-            except ValueError:
-                continue
-            if fd >= 3 and fd not in fds:
-                fds.append(fd)
+    for i, tok in enumerate(argv):
+        raw = None
+        if tok in FD_ARG_FLAGS and i + 1 < len(argv):
+            raw = argv[i + 1]
+        elif "=" in tok:
+            flag, val = tok.split("=", 1)
+            if flag in FD_ARG_FLAGS:
+                raw = val
+        if raw is None:
+            continue
+        try:
+            fd = int(raw)
+        except ValueError:
+            continue
+        if fd >= 3 and fd not in fds:
+            fds.append(fd)
     return tuple(fds)
 
 
@@ -212,13 +229,6 @@ def build_argv(entry, args, binary, scripts_dir):
     return [sys.executable, os.path.join(scripts_dir, script)] + list(args)
 
 
-def tool_location(entry, binary, scripts_dir):
-    name, kind, script, _desc = entry
-    if kind == "binary":
-        return binary
-    return os.path.join(scripts_dir, script)
-
-
 def print_usage(stream):
     stream.write("usage: t2u-lab.py [--dry-run] [--binary PATH] [--scripts-dir PATH] [--json] "
                  "[--log PATH] <command> [args...]\n")
@@ -270,13 +280,14 @@ def run_argv(argv, opts, entry, env_extra=None, echo_stream=None):
 
 
 def _run_argv_inner(argv, opts, entry, env_extra=None, echo_stream=None):
+    safe_argv = redact_argv(argv)
     if echo_stream is not None:
-        print("+ " + shlex.join(argv), file=echo_stream, flush=True)
+        print("+ " + shlex.join(safe_argv), file=echo_stream, flush=True)
     if opts["dry_run"]:
         if opts["json"]:
-            print(json.dumps({"argv": argv, "dry_run": True}))
+            print(json.dumps({"argv": safe_argv, "dry_run": True}))
         elif echo_stream is None:
-            print(shlex.join(argv))
+            print(shlex.join(safe_argv))
         return 0
 
     name, kind = entry[0], entry[1]
@@ -313,7 +324,7 @@ def _run_argv_inner(argv, opts, entry, env_extra=None, echo_stream=None):
                     proc.kill()
                     proc.wait()
                 rc = 130
-            print(json.dumps({"argv": argv, "dry_run": False, "exit_code": rc}), flush=True)
+            print(json.dumps({"argv": safe_argv, "dry_run": False, "exit_code": rc}), flush=True)
             return rc
         return subprocess.call(argv, env=env, pass_fds=pass_fds)
     except FileNotFoundError as exc:

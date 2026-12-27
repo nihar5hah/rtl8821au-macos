@@ -192,7 +192,11 @@ static int pcapTxNext(struct PcapTxReader *r, uint8_t out[4200], size_t *outLen)
     if (r->used == sizeof(r->buf)) { r->error = true; return -1; }
     ssize_t got = read(r->fd, r->buf + r->used, sizeof(r->buf) - r->used);
     if (got > 0) { r->used += (size_t)got; continue; }
-    if (got == 0) { r->eof = true; return -1; }
+    if (got == 0) {
+      r->eof = true;
+      if (r->used > 0) r->error = true;
+      return -1;
+    }
     if (errno == EINTR) continue;
     if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
     r->error = true;
@@ -253,12 +257,13 @@ static int programChannelTxPower(libusb_device_handle *usb, const uint8_t efuse[
   unsigned htPowerCh = (width == 40 && band24(channel)) ? center : channel;
   int cck = band24(channel) ? txPower(efuse, channel, POWER_CCK) : 0;
   int ofdm = txPower(efuse, channel, POWER_OFDM);
-  int ht = txPower(efuse, htPowerCh, width == 40 ? POWER_HT40 : POWER_HT20);
+  int ht = txPower(efuse, htPowerCh, width >= 40 ? POWER_HT40 : POWER_HT20);
   int vht = width == 80 ? txPower(efuse, channel, POWER_VHT80) : ht;
   if (cck < 0 || ofdm < 0 || ht < 0 || vht < 0) {
     fputs("programChannelTxPower: no valid TX power index for channel/width; refusing transmit\n", stderr);
     return LIBUSB_ERROR_NOT_SUPPORTED;
   }
+  if (width == 80 && ht > vht) ht = vht;
   struct Beacon profile = {.channel=(uint8_t)channel, .ht40=width >= 40,
                            .vht=width >= 40 && !band24(channel), .vht80=width == 80};
   if (width == 40 && band24(channel)) profile.htOperation[1] = subchannel == 2 ? 5 : 7;
@@ -489,7 +494,6 @@ static int monTxSelftest(void) {
   rtLegacy[8] = 0x10; // F_FCS present
   rtLegacy[9] = 24;   // 12 Mbps -> descriptor rate 6
   WPA_PUT_LE16(rtLegacy + 10, 0x0008); // TX_NOACK
-  // Wait: align 2 at pos 10 -> bytes 10..11; pad 12..17 unused, MPDU starts at 18.
   rtLegacy[18] = 0x80; // Beacon
   size_t totalLegacy = 18 + 30 + 4; // 30B MPDU + 4B FCS
   struct RadiotapTx parsed;
@@ -565,7 +569,26 @@ static int monTxSelftest(void) {
     int got = pcapTxNext(&r, out, &outLen);
     int eof = pcapTxNext(&r, out, &outLen);
     pcapTxClose(&r);
-    if (got != 1 || outLen != 11 + 24 || memcmp(out, rtHt, outLen) || eof != -1 || !r.eof) return 1;
+    if (got != 1 || outLen != 11 + 24 || memcmp(out, rtHt, outLen) || eof != -1 || !r.eof || r.error) return 1;
+  }
+  // Truncated trailing bytes at EOF must set r.error.
+  {
+    int fds[2];
+    if (pipe(fds)) return 1;
+    uint8_t hdr[24] = {0};
+    WPA_PUT_LE32(hdr, 0xa1b2c3d4u); WPA_PUT_LE16(hdr + 4, 2); WPA_PUT_LE16(hdr + 6, 4);
+    WPA_PUT_LE32(hdr + 16, 65535); WPA_PUT_LE32(hdr + 20, DLT_IEEE802_11_RADIO);
+    if (write(fds[1], hdr, 24) != 24 || write(fds[1], "short", 5) != 5) {
+      close(fds[0]); close(fds[1]); return 1;
+    }
+    close(fds[1]);
+    struct PcapTxReader r = {.fd = fds[0]};
+    int fl = fcntl(fds[0], F_GETFL);
+    if (fl < 0 || fcntl(fds[0], F_SETFL, fl | O_NONBLOCK)) { close(fds[0]); return 1; }
+    uint8_t out[4200]; size_t outLen = 0;
+    int eof = pcapTxNext(&r, out, &outLen);
+    pcapTxClose(&r);
+    if (eof != -1 || !r.eof || !r.error) return 1;
   }
   puts("PASS: Radiotap-in TX parser, 2.4G 40+/40- channel-spec lists and streaming PCAP reader");
   return 0;

@@ -311,7 +311,7 @@ static bool phyTuneParseObssCoexFrame(const uint8_t *frame, size_t lenWithFcs,
                                       const uint8_t own[6], const uint8_t bssid[6],
                                       struct ObssCoexInfo *out) {
   if (!frame || !out || lenWithFcs < 24 + 2 + 3 + 4) return false;
-  if (frame[0] != 0xd0 || (frame[1] & 0x40)) return false;
+  if (frame[0] != 0xd0 || (frame[1] & 0xc7) != 0 || (frame[22] & 15) != 0) return false;
   static const uint8_t bcast[6] = {255, 255, 255, 255, 255, 255};
   if (own && memcmp(frame + 4, own, 6) && memcmp(frame + 4, bcast, 6)) return false;
   if (bssid && (memcmp(frame + 10, bssid, 6) || memcmp(frame + 16, bssid, 6))) return false;
@@ -461,7 +461,7 @@ static int phyStatsFormatSummary(const struct PhyFrameStats *s, bool json,
 }
 
 static void phyStatsPrintSummary(const struct PhyFrameStats *s, bool json) {
-  char line[640];
+  char line[1024];
   int n = phyStatsFormatSummary(s, json, line, sizeof(line));
   if (n > 0) puts(line);
 }
@@ -648,6 +648,19 @@ static int phyTuneSelftest(void) {
       coexInfo.coexFlags != (PHY_OBSS_FLAG_40_INTOL | PHY_OBSS_FLAG_20_WIDTH_REQ) ||
       !coexInfo.hasIntolerantReport || coexInfo.opClass != 81 ||
       coexInfo.channelCount != 2 || coexInfo.channels[0] != 1 || coexInfo.channels[1] != 6) PT_FAIL();
+  // Retry allowed; DS/MoreFrag/Protected/Order and non-zero fragNum rejected.
+  coexFrame[1] = 0x08; phyTuneAppendFcs(coexFrame, coexLen);
+  if (!phyTuneParseObssCoexFrame(coexFrame, coexLen + 4, own, bssid, &coexInfo)) PT_FAIL();
+  {
+    static const uint8_t badFc1[] = {0x01, 0x02, 0x04, 0x40, 0x80};
+    for (unsigned i = 0; i < sizeof(badFc1); i++) {
+      coexFrame[1] = badFc1[i]; phyTuneAppendFcs(coexFrame, coexLen);
+      if (phyTuneParseObssCoexFrame(coexFrame, coexLen + 4, own, bssid, &coexInfo)) PT_FAIL();
+    }
+    coexFrame[1] = 0; coexFrame[22] = 0x01; phyTuneAppendFcs(coexFrame, coexLen);
+    if (phyTuneParseObssCoexFrame(coexFrame, coexLen + 4, own, bssid, &coexInfo)) PT_FAIL();
+    coexFrame[22] = 0;
+  }
   coexFrame[27] = 9; phyTuneAppendFcs(coexFrame, coexLen); // Truncated IE 72 length.
   if (phyTuneParseObssCoexFrame(coexFrame, coexLen + 4, own, bssid, &coexInfo)) PT_FAIL();
 
@@ -737,13 +750,19 @@ static int phyTuneSelftest(void) {
       st.txRetries != 5 || st.rxTotal != 4 || st.rxMgmt != 1 || st.rxCtrl != 1 ||
       st.rxData != 2 || st.rxLegacy != 2 || st.rxHt != 1 || st.rxVht != 1 ||
       st.rxBw20 != 2 || st.rxBw40 != 1 || st.rxBw80 != 1) PT_FAIL();
-  char jsonBuf[640], txtBuf[640];
+  char jsonBuf[1024], txtBuf[1024];
   int jn = phyStatsFormatSummary(&st, true, jsonBuf, sizeof(jsonBuf));
   int tn = phyStatsFormatSummary(&st, false, txtBuf, sizeof(txtBuf));
   if (jn <= 0 || (size_t)jn >= sizeof(jsonBuf) || tn <= 0 || (size_t)tn >= sizeof(txtBuf)) PT_FAIL();
   if (!strstr(jsonBuf, "\"type\":\"phy_stats\"") || !strstr(jsonBuf, "\"tx_ack_pct\":66.7") ||
       !strstr(jsonBuf, "\"tx_retries\":5") || !strstr(jsonBuf, "\"rx_vht\":1") ||
       !strstr(jsonBuf, "\"rx_bw80\":1") || !strstr(txtBuf, "PHY stats: tx=3")) PT_FAIL();
+  // Worst-case 64-bit counter values must fit without truncating in 1024-byte summary buffer.
+  struct PhyFrameStats maxSt;
+  memset(&maxSt, 0xff, sizeof(maxSt));
+  jn = phyStatsFormatSummary(&maxSt, true, jsonBuf, sizeof(jsonBuf));
+  tn = phyStatsFormatSummary(&maxSt, false, txtBuf, sizeof(txtBuf));
+  if (jn <= 0 || (size_t)jn >= sizeof(jsonBuf) || tn <= 0 || (size_t)tn >= sizeof(txtBuf)) PT_FAIL();
 
   // 8. receiveWpa TPC Request queuing (unprotected accepted when non-PMF, dropped on PMF).
   struct Beacon tpcAp = {.channel = 36, .open = true};

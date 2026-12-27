@@ -15,13 +15,8 @@
 
 enum {
   AP_EAP_TIMEOUT_MS = 120000,
-  AP_EAP_RETRANS_MS = 3000,
-  AP_EAP_FIFO_SLOTS = 8
+  AP_EAP_RETRANS_MS = 3000
 };
-
-#include <openssl/ssl.h>
-#include <openssl/x509.h>
-#include <openssl/x509_vfy.h>
 
 // ---------------------------------------------------------------------------
 // Pure frame builders/parsers (no heap, no side effects)
@@ -85,10 +80,14 @@ static size_t apWpa3EntBuildRsnIe(uint8_t out[64], size_t cap) {
 
 static bool apEapPathReadable(const char *path) {
   if (!path || !path[0] || !strcmp(path, "-") || !strncmp(path, "blob://", 7)) return false;
-  struct stat st;
-  if (stat(path, &st) || !S_ISREG(st.st_mode)) return false;
-  if (access(path, R_OK) != 0) return false;
-  return st.st_size > 0 && st.st_size <= 1024 * 1024;
+  struct stat lst, st;
+  if (lstat(path, &lst) != 0 || !S_ISREG(lst.st_mode)) return false;
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  if (fd < 0) return false;
+  bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+            st.st_size > 0 && st.st_size <= 1024 * 1024;
+  close(fd);
+  return ok;
 }
 
 // Pure config validation used by CLI and wpa3EntSelftest (never touches USB/files).
@@ -130,6 +129,7 @@ static void apEapClearKeys(struct ApSta *sta) {
   sta->txPn = 0;
   sta->authorized = false;
   sta->pmfActive = false;
+  sta->camDirty = true;
   sta->queuedLength = 0;
   sta->queuedEncrypted = false;
   forced_memzero(sta->queued, sizeof(sta->queued));
@@ -365,7 +365,10 @@ static int apEapStartSession(struct ApSession *s, struct ApSta *sta) {
 }
 
 static bool apEapEnsureStaSm(struct ApSession *s, struct ApSta *sta) {
-  if (sta->sm) return true;
+  if (sta->sm) {
+    if (s->wpa3EntMode && s->pmfEnabled && wpa_auth_uses_mfp(sta->sm)) sta->pmfActive = true;
+    return true;
+  }
   struct wpa_authenticator *auth = apStaAuth(s, sta);
   if (!auth) return false;
   sta->sm = wpa_auth_sta_init(auth, sta->mac, NULL);
@@ -380,6 +383,7 @@ static bool apEapEnsureStaSm(struct ApSession *s, struct ApSta *sta) {
   }
   wpa_auth_set_auth_alg(sta->sm, WLAN_AUTH_OPEN);
   (void)wpa_auth_sta_associated(auth, sta->sm);
+  if (s->wpa3EntMode && s->pmfEnabled) sta->pmfActive = wpa_auth_uses_mfp(sta->sm);
   return true;
 }
 
@@ -403,6 +407,8 @@ static int apWpa3EntHandleEapol(struct ApSession *s, struct ApSta *sta,
     }
     apEapDropPmksa(s, sta);
     apEapStopSm(apEapStaFor(s, sta));
+    if (sta->aid >= 1 && sta->aid <= AP_MAX_STAS)
+      s->camClearMask |= (1u << (sta->aid - 1));
     apEapClearKeys(sta);
     return 1;
   }
@@ -410,12 +416,21 @@ static int apWpa3EntHandleEapol(struct ApSession *s, struct ApSta *sta,
     struct ApEapSta *es = apEapStaFor(s, sta);
     if (!es) return 1;
     if (es->active && !es->success && !es->failure) return 1; // ignore duplicate Start mid-EAP
-    if (!sta->associated) { sta->eapPendingStart = true; return 1; }
+    if (!sta->associated) return 1;
     // Fresh EAPOL-Start closes the 802.1X data port until EAP and 4-way succeed again.
     sta->authorized = false;
     sta->pairwise = 0;
     sta->prevPtkValid = false;
+    forced_memzero(sta->ptk, sizeof(sta->ptk));
     forced_memzero(sta->prevPtk, sizeof(sta->prevPtk));
+    forced_memzero(sta->rxPn, sizeof(sta->rxPn));
+    forced_memzero(sta->prevRxPn, sizeof(sta->prevRxPn));
+    sta->txPn = 0;
+    sta->mgmtTxPn = 0;
+    sta->mgmtRxPn = 0;
+    sta->camDirty = true;
+    if (sta->aid >= 1 && sta->aid <= AP_MAX_STAS)
+      s->camClearMask |= (1u << (sta->aid - 1));
     sta->keyRun = false;
     sta->keyAvailable = false;
     forced_memzero(sta->eapMsk, sizeof(sta->eapMsk));
@@ -424,7 +439,6 @@ static int apWpa3EntHandleEapol(struct ApSession *s, struct ApSta *sta,
     // cannot mark the fresh handshake's M1 as encrypted under non-existent keys.
     if (sta->sm) { wpa_auth_sta_deinit(sta->sm); sta->sm = NULL; }
     if (!apEapEnsureStaSm(s, sta)) return -1;
-    sta->eapPendingStart = false;
     return apEapStartSession(s, sta) < 0 ? -1 : 1;
   }
   if (type == IEEE802_1X_TYPE_EAPOL_KEY) {
@@ -439,7 +453,7 @@ static int apWpa3EntHandleEapol(struct ApSession *s, struct ApSta *sta,
   }
   if (type == IEEE802_1X_TYPE_EAP_PACKET) {
     struct ApEapSta *es = apEapStaFor(s, sta);
-    if (!es || !es->wrap || es->success || es->failure || bodyLen < 5 || bodyLen > 2040)
+    if (!es || !es->wrap || es->success || es->failure || bodyLen < 5 || bodyLen > 2032)
       return 1;
     if (body[0] != EAP_CODE_RESPONSE || WPA_GET_BE16(body + 2) != bodyLen) return 1;
     es->lastRxMs = now;
@@ -470,7 +484,6 @@ static void apWpa3EntOnAssociated(struct ApSession *s, struct ApSta *sta) {
       sta->disconnectPending = true;
       sta->disconnectReason = 2;
     }
-    sta->eapPendingStart = false;
   }
 }
 
@@ -480,7 +493,14 @@ static int apWpa3EntTick(struct ApSession *s, uint64_t nowMs) {
     struct ApSta *sta = &s->stas[i];
     if (!sta->inUse || !sta->associated || sta->authorized) continue;
     struct ApEapSta *es = apEapStaFor(s, sta);
-    if (!es || !es->wrap || !es->active || es->success || es->failure) continue;
+    if (!es || !es->wrap || !es->active || es->success) continue;
+    if (es->failure) {
+      if (!sta->queuedLength && !apEapDrainOne(sta, es) && !sta->disconnectPending) {
+        sta->disconnectPending = true;
+        sta->disconnectReason = 23;
+      }
+      continue;
+    }
     uint64_t last = es->lastRxMs ? es->lastRxMs : es->startedAtMs;
     if (nowMs == UINT64_MAX || (nowMs >= last && nowMs - last > AP_EAP_TIMEOUT_MS)) {
       printf("AP 802.1X EAP timeout: sta=%02x:%02x:%02x:%02x:%02x:%02x\n",

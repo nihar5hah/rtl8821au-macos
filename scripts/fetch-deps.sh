@@ -30,6 +30,16 @@ verify_sha() {
   fi
 }
 
+TMP_FILE=""
+EXTRACT_DIR=""
+cleanup() {
+  if [ -n "$TMP_FILE" ]; then rm -f "$TMP_FILE"; fi
+  if [ -n "$EXTRACT_DIR" ]; then rm -rf "$EXTRACT_DIR"; fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 fetch_pinned() {
   url="$1"
   dest="$2"
@@ -38,13 +48,12 @@ fetch_pinned() {
     echo "OK (cached): $dest"
     return 0
   fi
-  tmp="$(mktemp "$dest.XXXXXX")"
-  trap 'rm -f "$tmp"' EXIT
+  TMP_FILE="$(mktemp "$dest.XXXXXX")"
   echo "Downloading $url ..."
-  curl -fsSL --retry 3 "$url" -o "$tmp"
-  verify_sha "$tmp" "$sha"
-  mv -f "$tmp" "$dest"
-  trap - EXIT
+  curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 120 --retry 3 "$url" -o "$TMP_FILE"
+  verify_sha "$TMP_FILE" "$sha"
+  mv -f "$TMP_FILE" "$dest"
+  TMP_FILE=""
   echo "OK (verified): $dest"
 }
 
@@ -52,14 +61,22 @@ fetch_pinned "$TBL_URL" "$REF_DIR/rtw88/rtw8821a_table.c" "$TBL_SHA"
 fetch_pinned "$FW_URL" "$REF_DIR/rtw88/firmware/rtw8821a_fw.bin" "$FW_SHA"
 
 if [ ! -d "$REF_DIR/wpa_supplicant-2.12/src" ]; then
-  TAR_TMP="$(mktemp /tmp/wpa_supplicant-2.12.XXXXXX.tar.gz)"
-  trap 'rm -f "$TAR_TMP"' EXIT
+  TMP_FILE="$(mktemp "$REF_DIR/wpa_supplicant-2.12.tar.gz.XXXXXX")"
   echo "Downloading $WPA_URL ..."
-  curl -fsSL --retry 3 "$WPA_URL" -o "$TAR_TMP"
-  verify_sha "$TAR_TMP" "$WPA_SHA"
-  tar -xzf "$TAR_TMP" -C "$REF_DIR"
-  rm -f "$TAR_TMP"
-  trap - EXIT
+  curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 120 --retry 3 "$WPA_URL" -o "$TMP_FILE"
+  verify_sha "$TMP_FILE" "$WPA_SHA"
+  EXTRACT_DIR="$(mktemp -d "$REF_DIR/wpa_supplicant-2.12.extract.XXXXXX")"
+  tar -xzf "$TMP_FILE" -C "$EXTRACT_DIR"
+  if [ ! -d "$EXTRACT_DIR/wpa_supplicant-2.12/src" ]; then
+    echo "Extraction missing wpa_supplicant-2.12/src" >&2
+    exit 1
+  fi
+  rm -rf "$REF_DIR/wpa_supplicant-2.12"
+  mv "$EXTRACT_DIR/wpa_supplicant-2.12" "$REF_DIR/wpa_supplicant-2.12"
+  rm -rf "$EXTRACT_DIR"
+  EXTRACT_DIR=""
+  rm -f "$TMP_FILE"
+  TMP_FILE=""
   echo "OK (extracted): $REF_DIR/wpa_supplicant-2.12"
 else
   echo "OK (cached): $REF_DIR/wpa_supplicant-2.12"

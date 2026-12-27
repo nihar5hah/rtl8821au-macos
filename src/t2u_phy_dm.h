@@ -53,6 +53,7 @@ struct PhyDmState {
   bool thermalTriggered;
   uint8_t defaultOfdmIdx;
   uint8_t curOfdmIdx;
+  // Tracked for telemetry/pending HW TXAGC/IQK hookup; phyDmTick currently updates BB swing only.
   int8_t remnantOfdm;
   int8_t remnantCck;
   bool needIqk;
@@ -206,7 +207,7 @@ static bool phyDmComputeThermal(struct PhyDmState *dm, unsigned channel, uint8_t
   int remOfdm = 0, remCck = 0;
   if (ofdmIdx > (int)pwrLimitIdx) {
     remOfdm = ofdmIdx - (int)pwrLimitIdx;
-    remCck = deltaPwr - (int)pwrLimitIdx;
+    remCck = ofdmIdx - (int)pwrLimitIdx;
     ofdmIdx = (int)pwrLimitIdx;
   } else if (ofdmIdx < 0) {
     remOfdm = ofdmIdx;
@@ -264,12 +265,12 @@ static int phyDmSelftest(void) {
   // 3. Thermal tracking: hotter chip increases BB swing index & overflows cleanly to TXAGC remnant.
   phyDmInit(&dm, efuse, 36, 1000);
   DM_CHECK(phyDmComputeThermal(&dm, 36, 0x2a, 28)); // diff=+10 -> 5G delta=7 -> 24+7=31 > 28 => idx=28, rem=+3
-  DM_CHECK(dm.curOfdmIdx == 28 && dm.remnantOfdm == 3 && dm.needIqk);
+  DM_CHECK(dm.curOfdmIdx == 28 && dm.remnantOfdm == 3 && dm.remnantCck == 3 && dm.needIqk);
   // Cooler chip lowers swing safely without u8 wraparound.
   phyDmInit(&dm, efuse, 6, 1000);
   dm.defaultOfdmIdx = 6;
   DM_CHECK(phyDmComputeThermal(&dm, 6, 0x06, 28)); // diff=-26 -> 2G_n[26]=9 -> 6-9=-3 => idx=0, rem=-3
-  DM_CHECK(dm.curOfdmIdx == 0 && dm.remnantOfdm == -3);
+  DM_CHECK(dm.curOfdmIdx == 0 && dm.remnantOfdm == -3 && dm.remnantCck == -3);
 
   // 4. Custom MAC parser validation (reject multicast/zero, accept valid unicast & random).
   DM_CHECK(!parseMacOption("01:00:00:00:00:01"));

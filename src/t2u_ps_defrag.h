@@ -726,6 +726,9 @@ static size_t ccmpEncryptOneFrag(struct WpaSession *w, const uint8_t dest[6],
     WPA_PUT_LE32(buffer + 4, (WPA_GET_LE32(buffer + 4) & ~(31u << 16)) | (rateId << 16));
     if (w->ap->htFirmware)
       WPA_PUT_LE32(buffer + 12, WPA_GET_LE32(buffer + 12) & ~0x500u); // Clear USE_RATE | DISDATAFB.
+    if (w->ap->ht40)
+      WPA_PUT_LE32(buffer + 20, WPA_GET_LE32(buffer + 20) |
+                   ((w->ap->vht && !band24(w->ap->channel) && w->ap->vht80) ? 2u : 1u) << 5); // rtw88 DATA_BW.
     WPA_PUT_LE32(buffer + 16, 0x1f00u | ((w->ap->vht && !band24(w->ap->channel) ? 44u : 12u) + mcs));
     WPA_PUT_LE32(buffer + 8, WPA_GET_LE32(buffer + 8) & ~(1u << 12)); // Ensure AGG_EN=0.
   }
@@ -1233,6 +1236,8 @@ static int serviceBgScan(libusb_device_handle *usb, const uint8_t efuse[512],
     uint8_t scanCh = bgScanNextChannel(w->ap->channel, &bg->nextIndex);
     if (!scanCh) return 0;
 
+    // Flush async TX before entering PS / pausing queues for off-channel retune.
+    TRY(txAsyncFlush(usb));
     // 1. Inform AP we are entering PS before going off-channel.
     uint8_t nullBuf[64];
     if (!staBuildNullData(w->ap->bssid, w->own, w->ap->channel, true, nullBuf))

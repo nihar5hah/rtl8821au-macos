@@ -61,6 +61,33 @@ vmnet_return_t fakeVmnetRead(interface_ref interface, struct vmpktdesc *packets,
 
 int main(void) {
   assert(!selftest());
+  // Verify helper socket validation rejects traversal, extra slashes, trailing slash,
+  // non-t2u prefixes, and bad SUDO_UID values directly.
+  {
+    uid_t owner = 0, parsed = 0;
+    assert(!validSocketPath("/tmp/t2u-broker-abc/sub/control", &owner));
+    assert(!validSocketPath("/tmp/t2u-broker-abc/", &owner));
+    assert(!validSocketPath("/tmp/t2u-broker-abc//control", &owner));
+    assert(!validSocketPath("/tmp/t2u-broker-abc/../t2u-other/control", &owner));
+    assert(!validSocketPath("/tmp/t2u-/control", &owner));
+    assert(!validSocketPath("/tmp/t2u-broker-abc/. ", &owner));
+    assert(!validSocketPath("/var/tmp/t2u-broker-abc/control", &owner));
+    assert(!parseSudoUid("42", &parsed) && parsed == 42);
+    assert(parseSudoUid("0", &parsed) != 0);
+    assert(parseSudoUid("", &parsed) != 0);
+    assert(parseSudoUid(" 42", &parsed) != 0);
+    assert(parseSudoUid("42abc", &parsed) != 0);
+    assert(parseSudoUid("4294967296", &parsed) != 0);
+    // Verify sigaction installed without SA_RESTART for SIGINT/SIGTERM/SIGHUP.
+    struct sigaction sa;
+    int sigs[3] = {SIGINT, SIGTERM, SIGHUP};
+    for (unsigned i = 0; i < 3; i++) {
+      assert(!sigaction(sigs[i], NULL, &sa));
+      assert(sa.sa_handler == cancel && !(sa.sa_flags & SA_RESTART));
+    }
+    char *selfArgs[] = {"t2u-share-test", "selftest", NULL};
+    assert(geteuid() != 0 && !helperMain(2, selfArgs));
+  }
   // 0: clean EOF; 1: oversized frame dropped (broker stays alive); 2: unlisted source dropped (stays alive);
   // 3: valid client1 duplex; 4: batched vmnet_read (3 pkts); 5: events fallback; 6: dynamic 'A' add + 'D' remove client2.
   for (unsigned scenario = 0; scenario < 7; scenario++) {

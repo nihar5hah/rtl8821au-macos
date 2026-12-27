@@ -662,9 +662,32 @@ def test_pixie_weak_patterns_and_dh_private():
                     ["pixie", str(Path(td) / "missing.pcap")],
                     ["pixie"],
                     ["parse", "--hex", "zz"],
-                    ["parse", str(Path(td) / "missing.pcap")]):
+                    ["parse", str(Path(td) / "missing.pcap")],
+                    ["build", "M7", "--ssid", "x" * 33],
+                    ["build", "M1", "--attr", "notanint=01"]):
             r = run_cli(*bad)
             assert r.returncode == 2, (bad, r.returncode, r.stderr)
+
+        # assoc-req capability & listen interval are little-endian.
+        r_ar = run_cli("build", "M4", "--transport", "assoc-req", "--ssid", "WPSLab")
+        assert r_ar.returncode == 0, r_ar.stderr
+        assoc = bytes.fromhex(r_ar.stdout.decode().strip())
+        assert struct.unpack_from("<HH", assoc, 24) == (0x0411, 10)
+        # --opcode frag-ack maps to WSC_FRAG_ACK (6).
+        r_fa = run_cli("build", "M1", "--opcode", "frag-ack")
+        assert r_fa.returncode == 0
+        assert bytes.fromhex(r_fa.stdout.decode().strip())[16] == mod.OP_FRAG_ACK
+        # Symlink/FIFO PCAP input refused without hanging.
+        link = Path(td) / "link.pcap"
+        link.symlink_to(pcap)
+        assert run_cli("parse", str(link)).returncode == 2
+        fifo = Path(td) / "in.fifo"
+        os.mkfifo(str(fifo))
+        r_fifo = subprocess.run([sys.executable, str(TOOL), "parse", str(fifo)],
+                                capture_output=True, timeout=5)
+        assert r_fifo.returncode == 2
+        # Build rejects 190-byte DH public key (aligned with DH_LEN = 192).
+        assert run_cli("build", "M1", "--public-key", "00" * 190).returncode == 2
 
 
 def main():

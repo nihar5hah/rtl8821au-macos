@@ -216,6 +216,143 @@ do {
     expect(pump(timeout: 3.0) { exitCount == 2 }, "escalation: second stop failed")
 }
 
+// 8. Oversized or newline-containing passphrases are rejected without blocking.
+do {
+    let p = DriverProcess()
+    let big = String(repeating: "a", count: 70 * 1024)
+    let t0 = Date()
+    expect(!p.start(
+        executable: "/bin/sh",
+        args: ["-c", "exit 0"],
+        passphrase: big,
+        onStdoutLine: { _ in },
+        onStderrLine: { _ in },
+        onExit: { _ in }
+    ), "passphrase: >64KB unexpectedly succeeded")
+    expect(Date().timeIntervalSince(t0) < 0.5, "passphrase: >64KB blocked")
+    expect(!p.start(
+        executable: "/bin/sh",
+        args: ["-c", "exit 0"],
+        passphrase: String(repeating: "b", count: 256),
+        onStdoutLine: { _ in },
+        onStderrLine: { _ in },
+        onExit: { _ in }
+    ), "passphrase: 256B unexpectedly succeeded")
+    expect(!p.start(
+        executable: "/bin/sh",
+        args: ["-c", "exit 0"],
+        passphrase: "line1\nline2",
+        onStdoutLine: { _ in },
+        onStderrLine: { _ in },
+        onExit: { _ in }
+    ), "passphrase: newline unexpectedly succeeded")
+}
+
+// 9. Valid passphrase succeeds via non-blocking --passphrase-fd pipe.
+do {
+    let helperURL = URL(fileURLWithPath: NSTemporaryDirectory())
+        .appendingPathComponent("t2u-pass-reader-\(UUID().uuidString).py")
+    let helperSrc = "#!/usr/bin/python3\nimport os, sys\nassert sys.argv[1] == '--passphrase-fd'\nprint(os.read(int(sys.argv[2]), 512).decode().strip())\n"
+    try! helperSrc.write(to: helperURL, atomically: true, encoding: .utf8)
+    _ = chmod(helperURL.path, 0o755)
+    defer { try? FileManager.default.removeItem(at: helperURL) }
+    var lines: [String] = []
+    var exited = false
+    var exitCode: Int32 = -1
+    let p = DriverProcess()
+    let ok = p.start(
+        executable: helperURL.path,
+        args: [],
+        passphrase: "correct-horse-battery",
+        onStdoutLine: { lines.append($0) },
+        onStderrLine: { _ in },
+        onExit: { code in exitCode = code; exited = true }
+    )
+    expect(ok, "passphrase: valid start failed")
+    expect(pump { exited }, "passphrase: no exit")
+    expect(exitCode == 0 && lines == ["correct-horse-battery"], "passphrase: got \(lines) exit \(exitCode)")
+}
+
+// 10. Stdin buffer cap (1 MiB) prevents unbounded growth against a stalled reader.
+do {
+    let script = "import sys,time; sys.stdout.write('ready\\n'); sys.stdout.flush(); time.sleep(0.4); d=sys.stdin.buffer.read(); sys.stdout.write('len=%d\\n' % len(d)); sys.stdout.flush()"
+    var lines: [String] = []
+    var exited = false
+    let p = DriverProcess()
+    expect(p.start(
+        executable: "/usr/bin/python3",
+        args: ["-u", "-c", script],
+        withStdinPipe: true,
+        onStdoutLine: { lines.append($0) },
+        onStderrLine: { _ in },
+        onExit: { _ in exited = true }
+    ), "stdin cap: start failed")
+    expect(pump { lines.contains("ready") }, "stdin cap: no ready")
+    let chunk = String(repeating: "z", count: 500_000)
+    p.writeStdinLine(chunk)
+    p.writeStdinLine(chunk)
+    p.writeStdinLine(chunk)
+    p.closeStdin()
+    expect(pump { exited }, "stdin cap: no exit")
+    let lenLine = lines.first(where: { $0.hasPrefix("len=") }) ?? ""
+    let count = Int(lenLine.dropFirst(4)) ?? -1
+    expect(count >= 500_000 && count < 1_500_000, "stdin cap: expected bounded read, got \(count)")
+}
+
+// 11. Invalid UTF-8 bytes are decoded lossily instead of dropping whole lines.
+do {
+    var lines: [String] = []
+    var exited = false
+    let p = DriverProcess()
+    expect(p.start(
+        executable: "/usr/bin/python3",
+        args: ["-c", "import sys; sys.stdout.buffer.write(b'ok\\xffbad\\nend\\xff')"],
+        onStdoutLine: { lines.append($0) },
+        onStderrLine: { _ in },
+        onExit: { _ in exited = true }
+    ), "utf8: start failed")
+    expect(pump { exited }, "utf8: no exit")
+    expect(lines.count == 2 && lines[0].hasPrefix("ok") && lines[0].hasSuffix("bad") && lines[1].hasPrefix("end"), "utf8: got \(lines)")
+}
+
+// 12. stopSynchronously sends SIGINT and escalates to SIGTERM if SIGINT is ignored.
+do {
+    var lines: [String] = []
+    var exited = false
+    var exitCode: Int32 = -1
+    let p = DriverProcess()
+    expect(p.start(
+        executable: "/bin/sh",
+        args: ["-c", "trap '' INT; printf 'ready\\n'; sleep 30"],
+        onStdoutLine: { lines.append($0) },
+        onStderrLine: { _ in },
+        onExit: { code in exitCode = code; exited = true }
+    ), "sync stop: start failed")
+    expect(pump(timeout: 2.0) { lines.contains("ready") }, "sync stop: child not ready")
+    p.stopSynchronously(timeoutSeconds: 0.25)
+    expect(!p.isRunning, "sync stop: still running")
+    expect(pump(timeout: 2.0) { exited }, "sync stop: no exit callback")
+    expect(exitCode == 128 + 15, "sync stop: expected SIGTERM (143), got \(exitCode)")
+}
+
+// 13. deinit terminates a still-running child when DriverProcess is released.
+do {
+    var childPid: pid_t = 0
+    do {
+        let p = DriverProcess()
+        expect(p.start(
+            executable: "/bin/sleep",
+            args: ["30"],
+            onStdoutLine: { _ in },
+            onStderrLine: { _ in },
+            onExit: { _ in }
+        ), "deinit: start failed")
+        childPid = p.pid
+        expect(childPid > 0, "deinit: missing pid")
+    }
+    expect(waitNoPump(timeout: 2.0) { kill(childPid, 0) != 0 }, "deinit: child pid \(childPid) still alive")
+}
+
 print("PASS: swift driver process pipes")
 '''
 
@@ -268,6 +405,14 @@ class TestSwiftDriverProcess(unittest.TestCase):
         cleanup = text[text.index("func cleanup() {"):text.index("// MARK: - Subprocess Runner")]
         self.assertIn("DispatchQueue.global(qos: .utility).async", cleanup)
         self.assertNotIn("waitpid(pid, &status, 0)", cleanup)
+        # DriverProcess safety guards: non-blocking passphrase pipe, size cap, stdin cap, deinit, sync stop.
+        driver = driver_class_source(text)
+        self.assertIn("maxPassphraseUTF8Bytes = 255", driver)
+        self.assertIn("maxStdinBufferBytes = 1_048_576", driver)
+        self.assertIn("fcntl(secPipe[1], F_SETFL, secFlags | O_NONBLOCK)", driver)
+        self.assertIn("deinit {", driver)
+        self.assertIn("func stopSynchronously(", driver)
+        self.assertIn("String(decoding:", driver)
 
 
 if __name__ == "__main__":

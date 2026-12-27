@@ -160,6 +160,35 @@ def open_regular_output(path, mode=0o600, binary=False):
         raise
 
 
+def open_regular_input(path):
+    if not path:
+        raise EapolError("invalid input file path")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise EapolError(f"refusing symlink input path: {path}")
+        if exc.errno == errno.ENXIO:
+            raise EapolError(f"refusing non-regular input path (FIFO/device): {path}")
+        raise EapolError(f"cannot read input {path}: {exc.strerror or exc}")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise EapolError(f"refusing non-regular input path: {path}")
+        cur = fcntl.fcntl(fd, fcntl.F_GETFL)
+        fcntl.fcntl(fd, fcntl.F_SETFL, cur & ~os.O_NONBLOCK)
+        return os.fdopen(fd, "rb")
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
 def parse_radiotap(data):
     """Return (radiotap_length, fields) or (None, reason)."""
     if len(data) < 8 or data[0] != 0:
@@ -496,6 +525,7 @@ class EapolAnalyzer:
             try:
                 raw = bytes.fromhex(data)
             except ValueError:
+                self.stats["ndjson_bad_lines"] += 1
                 return
             try:
                 ts = float(obj.get("ts", obj.get("timestamp", 0)))
@@ -839,13 +869,29 @@ def eapol_line(mic, ap_bytes, sta_bytes, essid, anonce, eapol, mp):
             f"*{anonce.hex()}*{eapol.hex()}*{mp:02x}")
 
 
+def _group_msgs_by_replay(msgs, replay_key="replay"):
+    buckets = {}
+    order = []
+    for m in msgs:
+        r = m.replay if replay_key == "replay" else m["replay_counter"]
+        if r not in buckets:
+            buckets[r] = {"M1": [], "M2": [], "M3": [], "M4": []}
+            order.append(r)
+        kind = m.msg if replay_key == "replay" else m["msg"]
+        if kind in buckets[r]:
+            buckets[r][kind].append(m)
+    return buckets, order
+
+
 def extract_hashes(az):
     """Build hashcat 22000 lines from an analyzed capture.
 
     Returns (lines, warnings, summary). Lines are deduplicated in first-seen
     order. Session pairing follows hcxtools: M1/M3 carry ANonce, M2 carries
     SNonce + MIC and supplies the EAPOL frame for pairs 00 and 02; M4 supplies
-    the EAPOL frame for pair 01 only when its nonce is non-zero.
+    the EAPOL frame for pair 01 only when its nonce is non-zero. Messages are
+    matched within the same replay counter (with R/R+1 pairing only when the
+    adjacent counter holds no competing M1/M2).
     """
     lines, warnings = [], []
     seen = set()
@@ -867,7 +913,6 @@ def extract_hashes(az):
         ap_b = parse_mac(ap)
         sta_b = parse_mac(sta)
         essid = az.essid_for(ap, sta)
-        by = {m: [x for x in msgs if x.msg == m] for m in ("M1", "M2", "M3", "M4")}
 
         pmkids = []
         for m in msgs:
@@ -882,49 +927,62 @@ def extract_hashes(az):
             for p in pmkids:
                 add(pmkid_line(p, ap_b, sta_b, essid), "pmkid_lines")
 
-        if not (by["M1"] or by["M2"] or by["M3"] or by["M4"]):
-            continue
-        anonces_m1, anonces_m3 = [], []
-        for m in by["M1"]:
-            if any(m.nonce) and m.nonce not in anonces_m1:
-                anonces_m1.append(m.nonce)
-        for m in by["M3"]:
-            if any(m.nonce) and m.nonce not in anonces_m3:
-                anonces_m3.append(m.nonce)
-        m2 = next((m for m in by["M2"] if any(m.mic) and any(m.nonce)), None)
-        if by["M2"] and m2 is None:
-            summary["skipped_m2_invalid"] += 1
-            warnings.append(f"skipping M2-based EAPOL lines for {ap}/{sta} replay "
-                            f"{sess['replay']}: M2 has a zero MIC or nonce")
-        if m2 is not None and essid is None:
-            summary["skipped_no_essid"] += 1
-            warnings.append(f"skipping EAPOL lines for {ap}/{sta} replay {sess['replay']}: "
-                            "ESSID unknown; pass --essid")
-        elif m2 is not None:
-            candidates = anonces_m1 + [n for n in anonces_m3 if n not in anonces_m1]
-            if not candidates:
-                summary["skipped_no_anonce"] += 1
-                warnings.append(f"skipping EAPOL lines for {ap}/{sta} replay {sess['replay']}: "
-                                "no non-zero ANonce in M1/M3")
-            for anonce in anonces_m1:
-                add(eapol_line(m2.mic, ap_b, sta_b, essid, anonce, m2.eapol, MP_M1M2_E2),
-                    "eapol_lines")
-            for anonce in anonces_m3:
-                add(eapol_line(m2.mic, ap_b, sta_b, essid, anonce, m2.eapol, MP_M2M3_E2),
-                    "eapol_lines")
-        # M1+M4, EAPOL from M4: only usable when the client put SNonce in M4.
-        m4_nonzero = [m for m in by["M4"] if any(m.nonce) and any(m.mic)]
-        if by["M4"] and not m4_nonzero:
-            summary["skipped_m4_zero_nonce"] += 1
-        if m4_nonzero and essid is not None:
-            m4 = m4_nonzero[0]
-            for anonce in anonces_m1:
-                add(eapol_line(m4.mic, ap_b, sta_b, essid, anonce, m4.eapol, MP_M1M4_E4),
-                    "eapol_lines")
-        elif m4_nonzero and essid is None:
-            summary["skipped_no_essid"] += 1
-            warnings.append(f"skipping M1+M4 line(s) for {ap}/{sta} replay {sess['replay']}: "
-                            "ESSID unknown; pass --essid")
+        buckets, replay_order = _group_msgs_by_replay(msgs, replay_key="replay")
+        for r in replay_order:
+            by = buckets[r]
+            anonces_m1, anonces_m3 = [], []
+            for m in by["M1"]:
+                if any(m.nonce) and m.nonce not in anonces_m1:
+                    anonces_m1.append(m.nonce)
+            for m in by["M3"]:
+                if any(m.nonce) and m.nonce not in anonces_m3:
+                    anonces_m3.append(m.nonce)
+            if not anonces_m3 and (r + 1) in buckets:
+                nxt = buckets[r + 1]
+                if not nxt["M1"] and not nxt["M2"]:
+                    for m in nxt["M3"]:
+                        if any(m.nonce) and m.nonce not in anonces_m3:
+                            anonces_m3.append(m.nonce)
+            m2_valid = [m for m in by["M2"] if any(m.mic) and any(m.nonce)]
+            if by["M2"] and not m2_valid:
+                summary["skipped_m2_invalid"] += 1
+                warnings.append(f"skipping M2-based EAPOL lines for {ap}/{sta} replay "
+                                f"{r}: M2 has a zero MIC or nonce")
+            if m2_valid and essid is None:
+                summary["skipped_no_essid"] += 1
+                warnings.append(f"skipping EAPOL lines for {ap}/{sta} replay {r}: "
+                                "ESSID unknown; pass --essid")
+            elif m2_valid:
+                candidates = anonces_m1 + [n for n in anonces_m3 if n not in anonces_m1]
+                if not candidates:
+                    summary["skipped_no_anonce"] += 1
+                    warnings.append(f"skipping EAPOL lines for {ap}/{sta} replay {r}: "
+                                    "no non-zero ANonce in M1/M3")
+                for m2 in m2_valid:
+                    for anonce in anonces_m1:
+                        add(eapol_line(m2.mic, ap_b, sta_b, essid, anonce, m2.eapol, MP_M1M2_E2),
+                            "eapol_lines")
+                    for anonce in anonces_m3:
+                        add(eapol_line(m2.mic, ap_b, sta_b, essid, anonce, m2.eapol, MP_M2M3_E2),
+                            "eapol_lines")
+            # M1+M4, EAPOL from M4: only usable when the client put SNonce in M4.
+            m4_nonzero = [m for m in by["M4"] if any(m.nonce) and any(m.mic)]
+            if by["M4"] and not m4_nonzero:
+                summary["skipped_m4_zero_nonce"] += 1
+            m4_anonces = list(anonces_m1)
+            if not m4_anonces and (r - 1) in buckets and not buckets[r - 1]["M4"]:
+                for m in buckets[r - 1]["M1"]:
+                    if any(m.nonce) and m.nonce not in m4_anonces:
+                        m4_anonces.append(m.nonce)
+            if m4_nonzero and essid is not None:
+                for m4 in m4_nonzero:
+                    for anonce in m4_anonces:
+                        add(eapol_line(m4.mic, ap_b, sta_b, essid, anonce, m4.eapol, MP_M1M4_E4),
+                            "eapol_lines")
+            elif m4_nonzero and essid is None:
+                summary["skipped_no_essid"] += 1
+                warnings.append(f"skipping M1+M4 line(s) for {ap}/{sta} replay {r}: "
+                                "ESSID unknown; pass --essid")
 
     return lines, warnings, summary
 
@@ -939,9 +997,11 @@ def pmk_from_passphrase(passphrase, essid):
         passphrase = passphrase.encode("utf-8")
     if len(passphrase) == 64:
         try:
-            return bytes.fromhex(passphrase.decode("ascii"))
-        except (ValueError, UnicodeDecodeError):
-            pass
+            s = passphrase.decode("ascii")
+        except UnicodeDecodeError:
+            s = ""
+        if s and all(c in "0123456789abcdefABCDEF" for c in s):
+            return bytes.fromhex(s)
     if len(passphrase) < 8 or len(passphrase) > 63:
         raise EapolError("passphrase must be 8..63 bytes (or 64 hex characters for a raw PMK)")
     return hashlib.pbkdf2_hmac("sha1", passphrase, essid, 4096, 32)
@@ -1000,22 +1060,7 @@ def verify_session(sess_report, essid, passphrase):
     sta_b = parse_mac(sess_report["sta"])
     pmk = pmk_from_passphrase(passphrase, essid)
     msgs = sess_report["messages"]
-    by = {m: [x for x in msgs if x["msg"] == m] for m in ("M1", "M2", "M3", "M4")}
-    anonces_m1 = []
-    for m in by["M1"]:
-        n = bytes.fromhex(m["nonce"])
-        if any(n) and n not in anonces_m1:
-            anonces_m1.append(n)
-    anonces_m3 = []
-    for m in by["M3"]:
-        n = bytes.fromhex(m["nonce"])
-        if any(n) and n not in anonces_m3:
-            anonces_m3.append(n)
-    snonces_m2 = []
-    for m in by["M2"]:
-        n = bytes.fromhex(m["nonce"])
-        if any(n) and n not in snonces_m2:
-            snonces_m2.append(n)
+    buckets, replay_order = _group_msgs_by_replay(msgs, replay_key="replay_counter")
 
     result = {"ap": sess_report["ap"], "sta": sess_report["sta"],
               "replay_counter": sess_report["replay_counter"],
@@ -1037,63 +1082,94 @@ def verify_session(sess_report, essid, passphrase):
             return "unsupported", kdv, bits
         return ("valid" if hmac.compare_digest(calc, mic) else "invalid"), kdv, bits
 
+    def _merge(cur, new):
+        rank = {"missing": 0, "invalid": 1, "unsupported": 2, "valid": 3}
+        return new if rank.get(new, 0) > rank.get(cur, 0) else cur
+
+    def _nonces(items):
+        out = []
+        for m in items:
+            n = bytes.fromhex(m["nonce"])
+            if any(n) and n not in out:
+                out.append(n)
+        return out
+
     any_valid = False
     kdvs, bitss = [], []
 
-    if by["M2"] and snonces_m2:
-        anonce_candidates = anonces_m1 + [n for n in anonces_m3 if n not in anonces_m1]
-        m2 = by["M2"][0]
-        if not anonce_candidates:
-            result["m2_mic"] = "missing"
-        else:
-            statuses = []
-            for anonce in anonce_candidates:
-                st, kdv, bits = check(m2, anonce, snonces_m2[0])
-                statuses.append(st)
-                kdvs.append(kdv)
-                bitss.append(bits)
-            if "valid" in statuses:
-                result["m2_mic"] = "valid"
-            elif "unsupported" in statuses and "invalid" not in statuses:
-                result["m2_mic"] = "unsupported"
-            else:
-                result["m2_mic"] = "invalid"
-            any_valid = any_valid or result["m2_mic"] == "valid"
+    for r in replay_order:
+        by = buckets[r]
+        anonces_m1 = _nonces(by["M1"])
+        anonces_m3 = _nonces(by["M3"])
+        snonces_m2 = _nonces(by["M2"])
 
-    if by["M3"] and snonces_m2:
-        m3 = by["M3"][0]
-        anonce = bytes.fromhex(m3["nonce"])
-        if any(anonce):
-            st, kdv, bits = check(m3, anonce, snonces_m2[0])
-            result["m3_mic"] = st
-            kdvs.append(kdv)
-            bitss.append(bits)
-            any_valid = any_valid or st == "valid"
+        m2_anonces = list(anonces_m1)
+        for n in anonces_m3:
+            if n not in m2_anonces:
+                m2_anonces.append(n)
+        if (r + 1) in buckets:
+            nxt = buckets[r + 1]
+            if not nxt["M1"] and not nxt["M2"]:
+                for n in _nonces(nxt["M3"]):
+                    if n not in m2_anonces:
+                        m2_anonces.append(n)
 
-    if by["M4"]:
-        m4 = by["M4"][0]
-        anonce_candidates = anonces_m1 + [n for n in anonces_m3 if n not in anonces_m1]
-        snonce = snonces_m2[0] if snonces_m2 else None
-        if snonce is None:
-            n4 = bytes.fromhex(m4["nonce"])
-            if any(n4):
-                snonce = n4
-        if snonce is None or not anonce_candidates:
-            result["m4_mic"] = "missing"
-        else:
-            statuses = []
-            for anonce in anonce_candidates:
-                st, kdv, bits = check(m4, anonce, snonce)
-                statuses.append(st)
-                kdvs.append(kdv)
-                bitss.append(bits)
-            if "valid" in statuses:
-                result["m4_mic"] = "valid"
-            elif "unsupported" in statuses and "invalid" not in statuses:
-                result["m4_mic"] = "unsupported"
-            else:
-                result["m4_mic"] = "invalid"
-            any_valid = any_valid or result["m4_mic"] == "valid"
+        if by["M2"] and snonces_m2 and m2_anonces:
+            for m2 in by["M2"]:
+                sn = bytes.fromhex(m2["nonce"])
+                if not any(sn):
+                    continue
+                for anonce in m2_anonces:
+                    st, kdv, bits = check(m2, anonce, sn)
+                    result["m2_mic"] = _merge(result["m2_mic"], st)
+                    kdvs.append(kdv)
+                    bitss.append(bits)
+                    any_valid = any_valid or st == "valid"
+
+        m3_snonces = list(snonces_m2)
+        if not m3_snonces and (r - 1) in buckets:
+            prev = buckets[r - 1]
+            if not prev["M3"] and not prev["M4"]:
+                m3_snonces = _nonces(prev["M2"])
+        if by["M3"] and m3_snonces:
+            for m3 in by["M3"]:
+                anonce = bytes.fromhex(m3["nonce"])
+                if not any(anonce):
+                    continue
+                for sn in m3_snonces:
+                    st, kdv, bits = check(m3, anonce, sn)
+                    result["m3_mic"] = _merge(result["m3_mic"], st)
+                    kdvs.append(kdv)
+                    bitss.append(bits)
+                    any_valid = any_valid or st == "valid"
+
+        if by["M4"]:
+            m4_anonces = list(anonces_m1)
+            for n in anonces_m3:
+                if n not in m4_anonces:
+                    m4_anonces.append(n)
+            m4_snonces = list(snonces_m2)
+            if (r - 1) in buckets and not buckets[r - 1]["M4"]:
+                prev = buckets[r - 1]
+                for n in _nonces(prev["M1"]):
+                    if n not in m4_anonces:
+                        m4_anonces.append(n)
+                if not m4_snonces:
+                    m4_snonces = _nonces(prev["M2"])
+            for m4 in by["M4"]:
+                cands_s = list(m4_snonces)
+                n4 = bytes.fromhex(m4["nonce"])
+                if not cands_s and any(n4):
+                    cands_s = [n4]
+                if not cands_s or not m4_anonces:
+                    continue
+                for anonce in m4_anonces:
+                    for sn in cands_s:
+                        st, kdv, bits = check(m4, anonce, sn)
+                        result["m4_mic"] = _merge(result["m4_mic"], st)
+                        kdvs.append(kdv)
+                        bitss.append(bits)
+                        any_valid = any_valid or st == "valid"
 
     if kdvs:
         result["kdv"] = kdvs[0]
@@ -1127,7 +1203,7 @@ def read_passphrase(args):
         return args.passphrase.encode("utf-8")
     if args.passphrase_file:
         try:
-            with open(args.passphrase_file, "rb") as fh:
+            with open_regular_input(args.passphrase_file) as fh:
                 data = fh.read(4096)
         except OSError as exc:
             raise EapolError(f"cannot read passphrase file: {exc.strerror or exc}")
@@ -1145,7 +1221,7 @@ def read_passphrase(args):
             chunks.append(chunk)
             total += len(chunk)
         data = b"".join(chunks)
-    return data.rstrip(b"\r\n")
+    return data.split(b"\n", 1)[0].split(b"\r", 1)[0]
 
 
 # -- text output -------------------------------------------------------------
@@ -1200,7 +1276,7 @@ def load_analyzer(path, essid=None):
     if path == "-":
         return analyze_stream(sys.stdin.buffer, essid, "<stdin>")
     try:
-        with open(path, "rb") as fh:
+        with open_regular_input(path) as fh:
             return analyze_stream(fh, essid, path)
     except EapolError:
         raise

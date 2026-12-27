@@ -105,6 +105,7 @@ WSC_OPCODE_FOR_NAME = {v.upper().replace("WSC_", ""): k for k, v in WSC_OPCODES.
 WSC_OPCODE_FOR_NAME["START"] = OP_START
 WSC_OPCODE_FOR_NAME["MSG"] = OP_MSG
 WSC_OPCODE_FOR_NAME["DONE"] = OP_DONE
+WSC_OPCODE_FOR_NAME["FRAG-ACK"] = OP_FRAG_ACK
 
 EAP_CODES = {1: "Request", 2: "Response", 3: "Success", 4: "Failure"}
 
@@ -316,6 +317,35 @@ def parse_int(text, what="number", lo=None, hi=None, base=0):
     if (lo is not None and val < lo) or (hi is not None and val > hi):
         raise WscError(f"{what} out of range: {text}")
     return val
+
+
+def open_regular_input(path):
+    if not path:
+        raise WscError("invalid input file path")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise WscError(f"refusing symlink input path: {path}")
+        if exc.errno == errno.ENXIO:
+            raise WscError(f"refusing non-regular input path (FIFO/device): {path}")
+        raise WscError(f"cannot read input {path}: {exc.strerror or exc}")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise WscError(f"refusing non-regular input path: {path}")
+        cur = fcntl.fcntl(fd, fcntl.F_GETFL)
+        fcntl.fcntl(fd, fcntl.F_SETFL, cur & ~os.O_NONBLOCK)
+        return os.fdopen(fd, "rb")
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
 
 
 def open_regular_output(path, mode=0o600, binary=False):
@@ -916,7 +946,7 @@ def build_message_tlvs(msg_type, opts, ap_mac, sta_mac):
     pub_e = _opt_bytes(opts, "public_key", DH_LEN)
     pub_r = _opt_bytes(opts, "public_key_r", DH_LEN)
     for label, pk in (("--public-key", pub_e), ("--public-key-r", pub_r)):
-        if len(pk) not in (190, 191, 192, DH_LEN):
+        if len(pk) != DH_LEN:
             raise WscError(f"{label} must be {DH_LEN} bytes (got {len(pk)})")
     uuid_e = _require_len(_opt_bytes(opts, "uuid_e", 16), 16, "--uuid-e")
     uuid_r = _require_len(_opt_bytes(opts, "uuid_r", 16), 16, "--uuid-r")
@@ -1017,7 +1047,10 @@ def build_message_tlvs(msg_type, opts, ap_mac, sta_mac):
         if opts.e_s2:
             add(ATTR_E_SNONCE2, _require_len(parse_hex(opts.e_s2, "--e-s2"), 16, "--e-s2"))
         if opts.ssid:
-            add(ATTR_SSID, opts.ssid.encode("utf-8"))
+            ssid_bytes = opts.ssid.encode("utf-8")
+            if len(ssid_bytes) > 32:
+                raise WscError("--ssid must be at most 32 UTF-8 bytes")
+            add(ATTR_SSID, ssid_bytes)
     elif msg_type == WSC_M8:
         add(ATTR_ENROLLEE_NONCE, nonce_e)
         add(ATTR_ENCR_SETTINGS, encr)
@@ -1032,7 +1065,10 @@ def build_message_tlvs(msg_type, opts, ap_mac, sta_mac):
             raise WscError(f"--attr expects TYPE=HEX, got: {spec}")
         tname, hval = spec.split("=", 1)
         tname = tname.strip()
-        typ = int(tname, 16) if tname.lower().startswith("0x") else int(tname, 0)
+        try:
+            typ = int(tname, 16) if tname.lower().startswith("0x") else int(tname, 0)
+        except ValueError:
+            raise WscError(f"invalid --attr type: {tname}") from None
         if not 0 <= typ <= 0xFFFF:
             raise WscError(f"--attr type out of range: {tname}")
         val = parse_hex(hval, "--attr")
@@ -1086,7 +1122,9 @@ def data_mpdu(msg_type, eapol, ap_mac, sta_mac):
 
 
 def assoc_req_mpdu(tlvs, ap_mac, sta_mac, ssid):
-    body = struct.pack(">HH", 0x0411, 10)
+    if len(ssid) > 32:
+        raise WscError("--ssid must be at most 32 UTF-8 bytes")
+    body = struct.pack("<HH", 0x0411, 10)
     body += bytes([0, len(ssid)]) + ssid
     body += bytes([1, 4, 0x82, 0x84, 0x8B, 0x96])
     body += build_vendor_ie(tlvs)
@@ -1097,6 +1135,8 @@ def cmd_build(args):
     msg_type = decode_msg_name(args.message)
     ap_mac = parse_mac(args.ap_mac)
     sta_mac = parse_mac(args.sta_mac)
+    if args.ssid is not None and len(args.ssid.encode("utf-8")) > 32:
+        raise WscError("--ssid must be at most 32 UTF-8 bytes")
     for name in ("e_s1", "e_s2", "r_s1", "r_s2"):
         val = getattr(args, name, None)
         if val is not None:
@@ -1408,10 +1448,10 @@ def pixie_analyze(az, pin=None, device_password=None, dh_private=None, dh_role="
             if x <= 1 or x >= DH_P - 1:
                 raise WscError("--dh-private must be in [2, p-2]")
             if dh_role == "enrollee":
-                if pk_r is not None:
+                if pk_r is not None and len(pk_r) == DH_LEN:
                     cands.append(("enrollee_private_key", pow(int.from_bytes(pk_r, "big"), x, DH_P)))
             else:
-                if pk_e is not None:
+                if pk_e is not None and len(pk_e) == DH_LEN:
                     cands.append(("registrar_private_key", pow(int.from_bytes(pk_e, "big"), x, DH_P)))
 
         info["candidate_sources"] = sorted({c[0] for c in cands})
@@ -1427,7 +1467,7 @@ def pixie_analyze(az, pin=None, device_password=None, dh_private=None, dh_role="
             for source, z in cands:
                 seen_z.setdefault(z % DH_P, source)
             keys_ok = (pk_e is not None and pk_r is not None
-                       and len(pk_e) in (190, 191, 192) and len(pk_r) in (190, 191, 192))
+                       and len(pk_e) == DH_LEN and len(pk_r) == DH_LEN)
             e_s1 = extra.get("e_s1") or sess["attrs"].get(ATTR_E_SNONCE1)
             e_s2 = extra.get("e_s2") or sess["attrs"].get(ATTR_E_SNONCE2)
             r_s1 = extra.get("r_s1") or sess["attrs"].get(ATTR_R_SNONCE1)
@@ -1608,7 +1648,7 @@ def load_analyzer(args):
     if args.file == "-":
         return analyze_pcap_stream(sys.stdin.buffer)
     try:
-        with open(args.file, "rb") as fh:
+        with open_regular_input(args.file) as fh:
             return analyze_pcap_stream(fh)
     except WscError:
         raise

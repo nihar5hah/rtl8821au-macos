@@ -11,8 +11,9 @@
 # Usage:
 #   sudo scripts/install-macos.sh [USERNAME]
 set -eu
+PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH
 
-if [ "$(id -u)" != 0 ]; then
+if [ "$(/usr/bin/id -u)" != 0 ]; then
   echo "Run with sudo: sudo $0" >&2
   exit 1
 fi
@@ -24,9 +25,8 @@ if [ -z "$TARGET_USER" ] || [ "$TARGET_USER" = "root" ]; then
   exit 2
 fi
 
-TARGET_UID="$(id -u "$TARGET_USER")"
-TARGET_GID="$(id -g "$TARGET_USER")"
-TARGET_HOME="$(dscl . -read "/Users/$TARGET_USER" NFSHomeDirectory | awk '{print $2}')"
+TARGET_UID="$(/usr/bin/id -u "$TARGET_USER")"
+TARGET_HOME="$(/usr/bin/dscl . -read "/Users/$TARGET_USER" NFSHomeDirectory | sed -n 's/^NFSHomeDirectory: //p')"
 if [ -z "$TARGET_HOME" ] || [ ! -d "$TARGET_HOME" ]; then
   echo "Cannot resolve home directory for $TARGET_USER" >&2
   exit 1
@@ -60,7 +60,27 @@ rm -rf "$APP_DST"
 ditto "$APP_SRC" "$APP_DST"
 chown -R "$TARGET_USER:staff" "$APP_DST"
 
-# 3. Install root-owned privileged helpers (NOT writable by non-root users)
+# 3. Verify parent dirs are root-owned and not group/world-writable before installing helpers/sudoers
+for parent_dir in "/Library" "/Library/Application Support"; do
+  if [ ! -d "$parent_dir" ] || [ -L "$parent_dir" ]; then
+    echo "Unsafe directory: $parent_dir" >&2
+    exit 1
+  fi
+  parent_uid="$(/usr/bin/stat -f '%u' "$parent_dir")"
+  parent_mode="$(/usr/bin/stat -f '%Lp' "$parent_dir")"
+  if [ "$parent_uid" != 0 ]; then
+    echo "Unsafe owner (uid $parent_uid) on $parent_dir" >&2
+    exit 1
+  fi
+  case "$parent_mode" in
+    *[2367][0-7]|*[2367])
+      echo "Unsafe permissions ($parent_mode) on $parent_dir" >&2
+      exit 1
+      ;;
+  esac
+done
+
+# Install root-owned privileged helpers (NOT writable by non-root users)
 install -d -o root -g wheel -m 0755 "$HELPER_DIR"
 install -o root -g wheel -m 0755 "$REPO_ROOT/build/t2u-tunnel" "$HELPER_DIR/t2u-tunnel"
 install -o root -g wheel -m 0755 "$REPO_ROOT/build/t2u-share-test" "$HELPER_DIR/t2u-share-test"
@@ -80,10 +100,11 @@ chown root:wheel "$TMP_SUDOERS"
 mv -f "$TMP_SUDOERS" "$SUDOERS_DST"
 trap - EXIT
 
-# 5. Install user LaunchAgent (Login Item + USB 2357:0120 IOKit auto-launch on plug-in)
-mkdir -p "$AGENT_DIR"
-chown "$TARGET_USER:$TARGET_GID" "$AGENT_DIR"
-cat > "$AGENT_PLIST" <<'EOF'
+# 5. Install user LaunchAgent as $TARGET_USER so symlinks in $TARGET_HOME cannot affect root-owned files
+/usr/bin/sudo -u "$TARGET_USER" /bin/mkdir -p "$AGENT_DIR"
+TMP_PLIST="$(/usr/bin/sudo -u "$TARGET_USER" /usr/bin/mktemp "$AGENT_DIR/.com.rtl8821au.t2uwifi.plist.XXXXXX")"
+trap '/usr/bin/sudo -u "$TARGET_USER" /bin/rm -f "$TMP_PLIST" 2>/dev/null || true' EXIT
+/usr/bin/sudo -u "$TARGET_USER" /bin/sh -c '/bin/cat > "$1" && /bin/chmod 0644 "$1"' _ "$TMP_PLIST" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -116,9 +137,9 @@ cat > "$AGENT_PLIST" <<'EOF'
 </dict>
 </plist>
 EOF
-chown "$TARGET_USER:$TARGET_GID" "$AGENT_PLIST"
-chmod 0644 "$AGENT_PLIST"
-plutil -lint "$AGENT_PLIST"
+/usr/bin/sudo -u "$TARGET_USER" /usr/bin/plutil -lint "$TMP_PLIST"
+/usr/bin/sudo -u "$TARGET_USER" /bin/mv -f "$TMP_PLIST" "$AGENT_PLIST"
+trap - EXIT
 
 # 6. Bootstrap LaunchAgent into the user's GUI session (starts app immediately)
 launchctl bootstrap "gui/$TARGET_UID" "$AGENT_PLIST"

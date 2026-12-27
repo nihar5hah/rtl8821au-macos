@@ -334,6 +334,29 @@ class TestSaeSessionsAndFormats(unittest.TestCase):
             self.assertIn("SAE Audit Summary", res3.stdout)
             self.assertIn("group histogram", res3.stdout)
 
+            # Report and CSV files are mode 0600.
+            import stat
+            json_out = Path(td) / "out.json"
+            res4 = subprocess.run([sys.executable, str(TOOL), str(pcap), "--json-out", str(json_out)],
+                                  capture_output=True, text=True)
+            self.assertEqual(res4.returncode, 0)
+            self.assertEqual(stat.S_IMODE(csv_path.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(json_out.stat().st_mode), 0o600)
+
+            # High-word garbage in PCAP linktype is rejected (no &= 0xFFFF masking).
+            bad_lt = Path(td) / "bad-lt.pcap"
+            bad_lt.write_bytes(struct.pack("<IHHIIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 0x0001007F))
+            self.assertEqual(subprocess.run([sys.executable, str(TOOL), str(bad_lt)],
+                                            capture_output=True).returncode, 2)
+
+        # Fake 255,4,93,1,2,3 inside SAE scalar/element must not trigger container_token_len.
+        body = bytearray(commit_body(19, 32, 64))
+        body[10:16] = bytes([255, 4, 93, 0xAA, 0xBB, 0xCC])
+        parsed = sae.parse_sae_commit_body(bytes(body))
+        self.assertEqual(parsed["container_token_len"], 0)
+        self.assertEqual(parsed["token_len"], 0)
+        self.assertFalse(hasattr(sae, "parse_mac"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -64,7 +64,8 @@ static bool ibssUnpackData(const uint8_t *frame, size_t len, const uint8_t own[6
                            const uint8_t bssid[6], uint8_t srcOut[6],
                            const uint8_t **payloadOut, size_t *payloadLenOut) {
   if (!frame || len < 36 || (frame[0] != 0x08 && frame[0] != 0x88)) return false;
-  if ((frame[1] & 0x43) != 0) return false; // Must be ToDS=0, FromDS=0, unprotected
+  if ((frame[1] & 0x47) != 0 || (frame[22] & 0x0f) != 0) return false; // ToDS=0, FromDS=0, unfragmented, unprotected
+  if (frame[0] == 0x88 && ((frame[1] & 0x80) != 0 || (frame[24] & 0x80) != 0)) return false; // Reject QoS+HTC and A-MSDU
   if (memcmp(frame + 16, bssid, 6)) return false;
   if (!is_multicast_ether_addr(frame + 4) && memcmp(frame + 4, own, 6)) return false;
   if (!memcmp(frame + 10, own, 6) || !unicastMac(frame + 10)) return false;
@@ -216,6 +217,24 @@ static int modesSelftest(void) {
   // Wrong BSSID rejected.
   tx[40 + 16] ^= 1;
   M_CHECK(!ibssUnpackData(tx + 40, dLen - 40 + 4, own, bssid, src, &pay, &payLen));
+  tx[40 + 16] ^= 1;
+  // Fragmented, QoS+HTC, and A-MSDU frames rejected.
+  tx[40 + 1] |= 0x04;
+  M_CHECK(!ibssUnpackData(tx + 40, dLen - 40 + 4, own, bssid, src, &pay, &payLen));
+  tx[40 + 1] &= (uint8_t)~0x04;
+  tx[40 + 22] |= 0x01;
+  M_CHECK(!ibssUnpackData(tx + 40, dLen - 40 + 4, own, bssid, src, &pay, &payLen));
+  tx[40 + 22] &= 0xf0;
+  uint8_t qosFrame[64] = {0};
+  qosFrame[0] = 0x88;
+  memcpy(qosFrame + 4, own, 6);
+  memcpy(qosFrame + 10, peer, 6);
+  memcpy(qosFrame + 16, bssid, 6);
+  qosFrame[24] = 0x80; // A-MSDU present
+  M_CHECK(!ibssUnpackData(qosFrame, 48, own, bssid, src, &pay, &payLen));
+  qosFrame[24] = 0x00;
+  qosFrame[1] = 0x80; // QoS+HTC
+  M_CHECK(!ibssUnpackData(qosFrame, 48, own, bssid, src, &pay, &payLen));
 
   // Wi-Fi Direct P2P IE build & parse round-trip + Probe Request + GO SSID.
   uint8_t p2pIe[128], parsedAddr[6];
@@ -334,7 +353,7 @@ static int ibssRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
       if (ibssUnpackData(rx.frame, rx.length, ownMac, ap.bssid, peerMac, &pay, &payLen)) {
         dataRx++;
         uint8_t replySnap[1508]; size_t rLen = 0;
-        if (payLen >= 36 && !memcmp(pay, "\xaa\xaa\x03\0\0\0\x08\x06", 8) &&
+        if (validArp(pay, payLen, peerMac) &&
             WPA_GET_BE16(pay + 14) == 1 && WPA_GET_BE32(pay + 32) == localIp) {
           uint32_t senderIp = WPA_GET_BE32(pay + 22);
           arpPacket(replySnap, 2, ownMac, localIp, peerMac, senderIp);
@@ -342,17 +361,25 @@ static int ibssRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
         } else if (payLen >= 36 && !memcmp(pay, "\xaa\xaa\x03\0\0\0\x08\x00", 8) &&
                    pay[8] == 0x45 && pay[17] == 1 && WPA_GET_BE32(pay + 24) == localIp &&
                    pay[28] == 8 && pay[29] == 0 && payLen <= sizeof(replySnap)) {
-          memcpy(replySnap, pay, payLen);
-          memcpy(replySnap + 20, pay + 24, 4);
-          memcpy(replySnap + 24, pay + 20, 4);
-          replySnap[18] = 0; replySnap[19] = 0;
-          uint16_t ipSum = internetChecksum(replySnap + 8, 20, 0);
-          WPA_PUT_BE16(replySnap + 18, ipSum);
-          replySnap[28] = 0; // ICMP Echo Reply
-          replySnap[30] = 0; replySnap[31] = 0;
-          uint16_t icSum = internetChecksum(replySnap + 28, payLen - 28, 0);
-          WPA_PUT_BE16(replySnap + 30, icSum);
-          rLen = payLen;
+          uint16_t totalLen = WPA_GET_BE16(pay + 10);
+          size_t icmpLen = totalLen >= 28 ? (size_t)(totalLen - 20) : 0;
+          if (totalLen >= 28 && (size_t)totalLen <= payLen - 8 &&
+              (WPA_GET_BE16(pay + 14) & 0x3fffu) == 0 &&
+              internetChecksum(pay + 8, 20, 0) == 0 &&
+              internetChecksum(pay + 28, icmpLen, 0) == 0) {
+            size_t copyLen = 8u + totalLen;
+            memcpy(replySnap, pay, copyLen);
+            memcpy(replySnap + 20, pay + 24, 4);
+            memcpy(replySnap + 24, pay + 20, 4);
+            replySnap[18] = 0; replySnap[19] = 0;
+            uint16_t ipSum = internetChecksum(replySnap + 8, 20, 0);
+            WPA_PUT_BE16(replySnap + 18, ipSum);
+            replySnap[28] = 0; // ICMP Echo Reply
+            replySnap[30] = 0; replySnap[31] = 0;
+            uint16_t icSum = internetChecksum(replySnap + 28, icmpLen, 0);
+            WPA_PUT_BE16(replySnap + 30, icSum);
+            rLen = copyLen;
+          }
         }
         if (rLen) {
           uint8_t tx[4096];
@@ -391,8 +418,10 @@ static int p2pScanRadio(libusb_device_handle *usb, const uint8_t efuse[512], uns
     if (now != UINT64_MAX && now - startMs >= (uint64_t)seconds * 1000) break;
     unsigned ch = social[idx++ % 3];
     unsigned l1 = 0;
-    TRY(setRadioChannel(usb, efuse, ch, 20, &l1));
-    TRY(programChannelTxPower(usb, efuse, ch, 20, 0));
+    result = setRadioChannel(usb, efuse, ch, 20, &l1);
+    if (result < 0) goto stopRx;
+    result = programChannelTxPower(usb, efuse, ch, 20, 0);
+    if (result < 0) goto stopRx;
     uint8_t probe[512];
     size_t pLen = p2pProbeRequest(probe, own, ch);
     if (pLen) (void)transmitFrame(usb, 0x09, probe, pLen);
@@ -427,9 +456,14 @@ static int p2pScanRadio(libusb_device_handle *usb, const uint8_t efuse[512], uns
           peers[peerCount].isGo = isGo;
           snprintf(peers[peerCount].name, sizeof(peers[peerCount].name), "%s",
                    devName[0] ? devName : "(unnamed)");
-          printf("P2P peer: mac=%02x:%02x:%02x:%02x:%02x:%02x ch=%u rssi=%ddBm role=%s name=\"%s\"\n",
+          printf("P2P peer: mac=%02x:%02x:%02x:%02x:%02x:%02x ch=%u rssi=%ddBm role=%s name=\"",
                  id[0], id[1], id[2], id[3], id[4], id[5], ch,
-                 peers[peerCount].sig, isGo ? "GO" : "Device", peers[peerCount].name);
+                 peers[peerCount].sig, isGo ? "GO" : "Device");
+          for (const unsigned char *np = (const unsigned char *)peers[peerCount].name; *np; np++) {
+            if (*np >= 0x20 && *np < 0x7f && *np != '"' && *np != '\\') putchar((int)*np);
+            else printf("\\x%02x", *np);
+          }
+          puts("\"");
           if (jsonOutput) {
             printf("{\"type\":\"p2p_peer\",\"mac\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"channel\":%u,\"rssi_dbm\":%d,\"role\":\"%s\",\"name\":",
                    id[0], id[1], id[2], id[3], id[4], id[5], ch,

@@ -106,6 +106,7 @@ static struct SecurityConfig {
   char passphrase[256];
   char eapIdentity[128], eapAnonIdentity[128], eapPassword[128], eapPhase2[64];
   char eapCaCert[256], eapClientCert[256], eapPrivateKey[256], eapPacFile[256];
+  char eapDomainSuffix[256];
 } secCfg;
 static uint8_t pendingSaePmkid[16];
 static bool hasPendingSaePmkid;
@@ -128,20 +129,52 @@ static int readPassphraseFromFd(int fd, char *out, size_t cap) {
   if (fd < 3 || !out || cap < 2) return -1;
   struct stat st;
   if (fstat(fd, &st)) return -1;
-  if (S_ISREG(st.st_mode)) {
+  if (!S_ISFIFO(st.st_mode) && !S_ISSOCK(st.st_mode)) {
     fputs("--passphrase-fd must be a pipe or socketpair, not a regular file\n", stderr);
     return -1;
   }
   size_t pos = 0;
-  while (pos + 1 < cap) {
+  bool tooLong = false;
+  for (;;) {
+    if (interrupted) { forced_memzero(out, cap); return -1; }
     char c = 0;
     ssize_t n = read(fd, &c, 1);
-    if (n < 0 && errno == EINTR) continue;
-    if (n <= 0 || c == '\n' || c == '\r') break;
-    out[pos++] = c;
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      forced_memzero(out, cap);
+      return -1;
+    }
+    if (n == 0 || c == '\n' || c == '\r') break;
+    if (c == '\0') { forced_memzero(out, cap); return -1; }
+    if (pos + 1 < cap) out[pos++] = c;
+    else tooLong = true;
+  }
+  if (tooLong || !pos) {
+    forced_memzero(out, cap);
+    return -1;
   }
   out[pos] = 0;
-  return pos > 0 ? 0 : -1;
+  return 0;
+}
+static bool parseU32Range(const char *s, unsigned long lo, unsigned long hi, unsigned *out) {
+  if (!s || s[0] < '0' || s[0] > '9') return false;
+  errno = 0;
+  char *end = NULL;
+  unsigned long val = strtoul(s, &end, 10);
+  if (errno != 0 || !end || *end != 0 || val < lo || val > hi || val > UINT_MAX) return false;
+  if (out) *out = (unsigned)val;
+  return true;
+}
+static bool parseI32Range(const char *s, long lo, long hi, int *out) {
+  if (!s) return false;
+  size_t idx = (s[0] == '-' || s[0] == '+') ? 1 : 0;
+  if (s[idx] < '0' || s[idx] > '9') return false;
+  errno = 0;
+  char *end = NULL;
+  long val = strtol(s, &end, 10);
+  if (errno != 0 || !end || *end != 0 || val < lo || val > hi || val < INT_MIN || val > INT_MAX) return false;
+  if (out) *out = (int)val;
+  return true;
 }
 static int transmitFrame(libusb_device_handle *usb, uint8_t endpoint, uint8_t *buffer, size_t length);
 static void interruptTest(int signalNumber) { (void)signalNumber; interrupted = 1; }
@@ -445,10 +478,11 @@ static int tunnelConfigure(uint32_t address) {
     char ipStr[INET_ADDRSTRLEN] = "";
     struct in_addr loc = {.s_addr=htonl(address)};
     (void)inet_ntop(AF_INET, &loc, ipStr, sizeof(ipStr));
-    printf("{\"type\":\"tunnel\",\"iface\":\"%s\",\"ipv4\":\"%s\",\"remote\":\"%s\",\"default_route\":%s,\"dns\":\"%s\"}\n",
+    printf("{\"type\":\"tunnel\",\"iface\":\"%s\",\"ipv4\":\"%s\",\"remote\":\"%s\",\"default_route\":%s,\"dns\":",
            tunnel.name, ipStr, tunnel.remote ? target : "all",
-           tunnel.defaultRoute ? "true" : "false",
-           tunnel.dnsSpec[0] ? tunnel.dnsSpec : "");
+           tunnel.defaultRoute ? "true" : "false");
+    jsonPrintEscaped((const uint8_t *)tunnel.dnsSpec, strlen(tunnel.dnsSpec));
+    fputs("}\n", stdout);
   }
   if (!tunnel.seconds) puts("foreground connection: no test deadline; Ctrl-C disconnects and removes the owned route");
   return 0;
@@ -1778,40 +1812,52 @@ static int staTxPower(const uint8_t efuse[512], unsigned ch, enum PowerRate rate
 // HT40 capped by min(limit_20M[primary], limit_40M[center]) per phy.c:2320-2333.
 // 5 GHz: up to 15 dBm, except 13 dBm for HT40 on 36+40 (center 38) and 11 or 14 dBm for VHT80.
 // Rates are descriptor codes 0..3 (CCK), 4..11 (OFDM), 12..19 (HT MCS0..7), 44..53 (VHT MCS0..9).
-static int ratePower(const struct Beacon *ap, unsigned rate, int index) {
+static int txPowerBaseOffset(unsigned channel, int baseIndex) {
+  // On DFS channels, dfsTxPowerSafe() caps the raw TXAGC index at 20.
+  if (channel >= 52 && channel <= 144 && baseIndex >= 20) return 0;
+  return baseIndex - 20;
+}
+
+static int ratePowerOffset(const struct Beacon *ap, unsigned rate, int index, int offset) {
   if (phyTuneCfg.hasTxPowerOverride)
     return phyTuneOverridePowerIndex(phyTuneCfg.txPowerOverrideDbm);
   static const uint8_t extra2[] = {18,16,14,12, 18,18,16,16,14,12,10,8, 18,18,16,14,12,10,8,6};
   static const uint8_t extra5[] = {10,10,10,10,10,10,8,6, 10,10,10,10,10,8,6,4,2,0};
+  int addHalfDbm = 0;
   if (band24(ap->channel)) {
-    if (rate >= COUNT(extra2))
-      return phyTuneClampPowerIndex(index, ap->hasCountryMaxPower, ap->countryMaxPowerDbm,
-                                    ap->hasPowerConstraint, ap->powerConstraintDb,
-                                    phyTuneCfg.hasTxPowerCap, phyTuneCfg.txPowerCapDbm);
-    unsigned add = extra2[rate];
-    unsigned cap = rate < 4 ? (ap->channel == 13 ? 6 : 8) :
-      rate < 12 ? (ap->channel <= 2 || (ap->channel >= 9 && ap->channel <= 11) ? 10 :
-                   ap->channel <= 8 ? 12 : ap->channel == 12 ? 6 : 4) :
-                  (ap->channel >= 3 && ap->channel <= 8 ? 12 : ap->channel == 13 ? 4 : 6);
-    if (ap->ht40 && rate >= 12) {
-      unsigned center, side;
-      if (capturePlanEx(ap->channel, 40, htSecondaryDir(ap), &center, &side) &&
-          center >= 3 && center <= 11) {
-        static const uint8_t cap40[] = {6,6,6, 12,12,12, 6,4,2}; // limit_40M[center] - 20.
-        if (cap40[center - 3] < cap) cap = cap40[center - 3];
+    if (rate < COUNT(extra2)) {
+      unsigned add = extra2[rate];
+      unsigned cap = rate < 4 ? (ap->channel == 13 ? 6 : 8) :
+        rate < 12 ? (ap->channel <= 2 || (ap->channel >= 9 && ap->channel <= 11) ? 10 :
+                     ap->channel <= 8 ? 12 : ap->channel == 12 ? 6 : 4) :
+                    (ap->channel >= 3 && ap->channel <= 8 ? 12 : ap->channel == 13 ? 4 : 6);
+      if (ap->ht40 && rate >= 12) {
+        unsigned center, side;
+        if (capturePlanEx(ap->channel, 40, htSecondaryDir(ap), &center, &side) &&
+            center >= 3 && center <= 11) {
+          static const uint8_t cap40[] = {6,6,6, 12,12,12, 6,4,2}; // limit_40M[center] - 20.
+          if (cap40[center - 3] < cap) cap = cap40[center - 3];
+        }
       }
+      addHalfDbm = (int)(add > cap ? cap : add);
     }
-    index += (int)(add > cap ? cap : add);
   } else if ((rate >= 4 && rate <= 19) || (rate >= 44 && rate <= 53)) {
     unsigned add = extra5[rate - (rate >= 44 ? 36 : 4)];
     unsigned cap = (ap->channel >= 52 && ap->channel <= 144) ?
       dfsRateCap(ap->channel, ap->ht40, ap->vht80, rate) :
       rate >= 44 && ap->vht80 ? (ap->channel <= 48 ? 2 : 8) : ap->ht40 && ap->channel < 44 && rate >= 12 ? 6 : 10;
-    index += (int)(add > cap ? cap : add);
+    addHalfDbm = (int)(add > cap ? cap : add);
   }
-  return phyTuneClampPowerIndex(index, ap->hasCountryMaxPower, ap->countryMaxPowerDbm,
-                                ap->hasPowerConstraint, ap->powerConstraintDb,
-                                phyTuneCfg.hasTxPowerCap, phyTuneCfg.txPowerCapDbm);
+  int halfDbm = index - offset + addHalfDbm;
+  int clamped = phyTuneClampPowerIndex(halfDbm, ap->hasCountryMaxPower, ap->countryMaxPowerDbm,
+                                       ap->hasPowerConstraint, ap->powerConstraintDb,
+                                       phyTuneCfg.hasTxPowerCap, phyTuneCfg.txPowerCapDbm);
+  int hwIdx = clamped + offset;
+  return hwIdx < 0 ? 0 : (hwIdx > 63 ? 63 : hwIdx);
+}
+
+static int ratePower(const struct Beacon *ap, unsigned rate, int baseIndex) {
+  return ratePowerOffset(ap, rate, baseIndex, txPowerBaseOffset(ap->channel, baseIndex));
 }
 
 static bool selectApSecurity(const struct Beacon *ap, int *outAkm, unsigned *outMfp, bool *outH2e);
@@ -1912,6 +1958,11 @@ static bool supportedTarget(const struct Beacon *ap) {
 static struct AutoFailure { uint8_t bssid[6]; unsigned count; } autoFailed[16];
 static uint8_t autoChosen[6];
 static unsigned autoRetries;
+static unsigned autoFailureCount(const uint8_t bssid[6]) {
+  for (unsigned i = 0; i < COUNT(autoFailed) && autoFailed[i].count; i++)
+    if (!memcmp(autoFailed[i].bssid, bssid, 6)) return autoFailed[i].count;
+  return 0;
+}
 static unsigned *autoFailures(const uint8_t bssid[6]) {
   unsigned i = 0;
   while (i < COUNT(autoFailed) - 1 && autoFailed[i].count && memcmp(autoFailed[i].bssid, bssid, 6)) i++;
@@ -2306,7 +2357,9 @@ struct WpaSession {
   enum wpa_states state;
   const struct Beacon *ap;
   bool open, wpa1, wep, pmfActive, igtkSet[2], hwCryptoActive, rxHwDecrypted;
+  bool hwCryptoRetired, hwRxOffPending; // Rekey happened: software CCMP until the session ends.
   bool tkipMicFailValid, tkipCountermeasuresActive;
+  uint8_t tkipMicFailQueuedMask; // bit 0: group report, bit 1: pairwise report
   int pairwiseCipher, groupCipher, keyCipher[5];
   uint8_t camDirtyMask, wepKey[13], wepKeyIndex;
   size_t wepKeyLen;
@@ -2324,7 +2377,8 @@ struct WpaSession {
   int8_t tpcTxPowerDbm;
   struct PhyFrameStats phyStats;
   struct {
-    uint8_t key[16];
+    uint8_t key[16], tkipRxMic[8];
+    int cipher;
     uint64_t rxPn[17], installedAt;
     bool valid;
   } previousPairwise;
@@ -2480,6 +2534,7 @@ static void wpaState(void *ctx, enum wpa_states state) {
     w->wepKeyLen = 0; w->wepKeyIndex = 0; w->wepIv = 0;
     w->tkipMicFailValid = false; w->tkipMicFailMs = 0;
     w->tkipCountermeasuresActive = false;
+    w->tkipMicFailQueuedMask = 0;
     memset(w->keyCipher, 0, sizeof(w->keyCipher));
     forced_memzero(w->igtk, sizeof(w->igtk));
     memset(w->igtkSet, 0, sizeof(w->igtkSet));
@@ -2539,9 +2594,13 @@ static int wpaKey(void *ctx, int link, enum wpa_alg alg, const uint8_t *address,
   if (w->state == WPA_DISCONNECTED) return -1;
   if (flags & KEY_FLAG_NEXT) return -1; // Optional pre-install, not an active key.
   if (alg == WPA_ALG_BIP_CMAC_128) {
+    static const uint8_t broadcast[6] = {255,255,255,255,255,255};
     if (link != -1 || !key || keyLength != 16 || (index != 4 && index != 5) ||
-        seqLength > 6 || (seqLength && !seq)) return -1;
+        seqLength > 6 || (seqLength && !seq) ||
+        flags != KEY_FLAG_GROUP_RX || !address || memcmp(address, broadcast, 6))
+      return -1;
     unsigned igtkSlot = (unsigned)(index - 4);
+    if (w->igtkSet[igtkSlot] && !memcmp(w->igtk[igtkSlot], key, 16)) return 0;
     memcpy(w->igtk[igtkSlot], key, 16);
     uint64_t ipn = 0;
     for (unsigned i = 0; i < seqLength; i++) ipn |= (uint64_t)seq[i] << (8 * i);
@@ -2578,7 +2637,9 @@ static int wpaKey(void *ctx, int link, enum wpa_alg alg, const uint8_t *address,
   if (pairwise && w->keySet[slot]) {
     forced_memzero(&w->previousPairwise, sizeof(w->previousPairwise));
     memcpy(w->previousPairwise.key, w->keys[slot], 16);
+    memcpy(w->previousPairwise.tkipRxMic, w->tkipRxMic[slot], 8);
     memcpy(w->previousPairwise.rxPn, w->rxPn[slot], sizeof(w->rxPn[slot]));
+    w->previousPairwise.cipher = w->keyCipher[slot];
     w->previousPairwise.installedAt = now;
     w->previousPairwise.valid = true;
   }
@@ -2590,7 +2651,13 @@ static int wpaKey(void *ctx, int link, enum wpa_alg alg, const uint8_t *address,
   if (pairwise) w->txPn = 0;
   w->keySet[slot] = true;
   rxFragFlush(&w->rxFrag);
-  if (!w->wpa1) w->camDirtyMask |= (uint8_t)(1u << slot);
+  if (w->hwCryptoActive) {
+    // Queued TX and RX still belong to the old CAM key, so PNs could repeat or poison the replay window.
+    // ponytail: software CCMP after the first rekey; drain both FIFOs before reloading CAM if speed matters.
+    w->hwCryptoActive = false;
+    w->hwCryptoRetired = w->hwRxOffPending = true;
+  }
+  if (!w->wpa1 && !w->hwCryptoRetired) w->camDirtyMask |= (uint8_t)(1u << slot);
   w->keyInstalls++;
   if (pairwise) w->pairwiseInstalls++;
   return 0;
@@ -3367,7 +3434,7 @@ static bool queueSaQueryResponse(struct WpaSession *w, const uint8_t *plainMgmt,
 
 static void kvrUpsertCandidate(struct WpaSession *w, const struct NeighborInfo *n,
                                bool fromBtm, bool abridged, bool preferred) {
-  if (!w || !n || n->inconsistent || !n->channel) return;
+  if (!w || !n || n->inconsistent || !n->channel || !stationTxChannel(n->channel)) return;
   if (w->ap && !memcmp(n->bssid, w->ap->bssid, 6)) return;
   struct RoamCandidate *slot = NULL;
   for (unsigned i = 0; i < w->roamCandCount; i++) {
@@ -3416,17 +3483,17 @@ static int kvrSendAction(libusb_device_handle *usb, struct WpaSession *w,
 static int serviceStaRoam(libusb_device_handle *usb, struct WpaSession *w, uint64_t now) {
   if (!w || !w->ap) return 0;
   if (w->btmRespRawLen) {
-    int r = (staCsaQuiet(&w->csa) || w->dfsBeaconWait) ? 0 :
-            kvrSendAction(usb, w, w->btmRespRaw, w->btmRespRawLen);
+    bool quiet = staCsaQuiet(&w->csa) || w->dfsBeaconWait || w->bgScan.active;
+    int r = quiet ? 0 : kvrSendAction(usb, w, w->btmRespRaw, w->btmRespRawLen);
     if (r < 0) return r;
-    if (!staCsaQuiet(&w->csa) && !w->dfsBeaconWait) {
+    if (!quiet) {
       forced_memzero(w->btmRespRaw, sizeof(w->btmRespRaw));
       w->btmRespRawLen = 0;
     }
   }
   if (!roamRssiEnabled || w->state != WPA_COMPLETED || !w->hasLastSignal ||
       w->lastSignalDbm >= roamRssiThreshold || staCsaQuiet(&w->csa) ||
-      w->dfsBeaconWait || now == UINT64_MAX)
+      w->dfsBeaconWait || w->bgScan.active || now == UINT64_MAX)
     return 0;
   if (!w->roamLastReqMs || now - w->roamLastReqMs >= 10000) {
     uint8_t req[96];
@@ -3718,6 +3785,8 @@ static size_t receiveWpa(struct WpaSession *w, const uint8_t *frame, size_t leng
     goto consumed;
   }
   if (eapolLength && w->sm) {
+    if (w->state == WPA_COMPLETED && w->keySet[4] && encrypted == FRAME_NOT_ENCRYPTED)
+      goto consumed;
     int handled = w->eapol ? eapol_sm_rx_eapol(w->eapol, w->ap->bssid, eapol, eapolLength, encrypted) : 0;
     if (handled <= 0) (void)wpa_sm_rx_eapol(w->sm, w->ap->bssid, eapol, eapolLength, encrypted);
     w->received++;
@@ -3730,11 +3799,12 @@ consumed:
 }
 
 static size_t receiveManaged(struct WpaSession *w, const struct RxRecord *rx, uint8_t plain[4096]) {
-  if (rx->icvError && w->hwCryptoActive) return 0;
+  bool allowHw = w->hwCryptoActive && hwCryptoSessionAllowed(w);
+  if (rx->icvError && allowHw) return 0;
   if (!rx->bad && !rx->c2h && rx->length >= 10)
     phyStatsObserveRx(&w->phyStats, rx->frame[0], rx->rate, rx->bandwidth);
   unsigned beacons = w->linkBeacons;
-  w->rxHwDecrypted = w->hwCryptoActive && !w->wpa1 && !w->wep && rx->hwDecrypted && rx->encType == 4 && !rx->icvError;
+  w->rxHwDecrypted = allowHw && rx->hwDecrypted && rx->encType == 4 && !rx->icvError;
   size_t length = receiveWpa(w, rx->frame, rx->length, plain);
   w->rxHwDecrypted = false;
   observePeerSignal(w, rx, length || w->linkBeacons != beacons, monotonicMs());
@@ -3749,7 +3819,8 @@ static size_t splitMsdu(const uint8_t *frame, const uint8_t *plain, size_t lengt
   // Only called with receiveWpa's authenticated, completed-session output.
   if (!length || length > 4096) return 0;
   if (frame[0] != 0x88 || !(frame[24] & 0x80)) {
-    parts[0] = (struct Msdu){plain, frame + 16, length};
+    const uint8_t *src = ((frame[1] & 3) == 0) ? (frame + 10) : (frame + 16);
+    parts[0] = (struct Msdu){plain, src, length};
     return 1;
   }
   if (memcmp(frame + 4, own, 6)) return 0; // Aggregated MPDU receiver must be this station.
@@ -4228,6 +4299,10 @@ static int ccmpSelftest(void) {
   outer[24] &= ~0x80;
   if (splitMsdu(outer, aggregate + 14, 9, w.own, parts) != 1 ||
       parts[0].data != aggregate + 14 || parts[0].source != outer + 16) return 1;
+  outer[1] = 0x40; // Direct TDLS (ToDS=0, FromDS=0): source is A2/TA (frame+10).
+  if (splitMsdu(outer, aggregate + 14, 9, w.own, parts) != 1 ||
+      parts[0].source != outer + 10) return 1;
+  outer[1] = 0x42;
   puts("PASS: authenticated A-MSDU split, full validation, source identity, injection rejection and replay");
   eapol[24] = 0; eapol[4] ^= 1;
   if (eapolPayload(eapol, sizeof(eapol), w.own, ap.bssid, &payload)) return 1;
@@ -4551,8 +4626,8 @@ static bool nd6Unicast(const struct in6_addr *address) {
 static size_t solicit6Packet(uint8_t packet[80], const struct in6_addr *own,
                              const struct in6_addr *target, const uint8_t mac[6], bool unicast) {
   bool dad = IN6_IS_ADDR_UNSPECIFIED(own);
-  if ((dad && unicast) || (!dad && !nd6Unicast(own)) || !nd6Unicast(target) || !unicastMac(mac) ||
-      !memcmp(own, target, 16)) return 0;
+  if ((dad && unicast) || (!dad && !nd6Unicast(own)) || !nd6Unicast(target) ||
+      (!dad && !unicastMac(mac)) || !memcmp(own, target, 16)) return 0;
   memset(packet, 0, 80); memcpy(packet, "\xaa\xaa\x03\0\0\0\x86\xdd", 8);
   uint8_t *ip = packet + 8, *icmp = ip + 40;
   ip[0] = 0x60; ip[6] = 58; ip[7] = 255;
@@ -4740,7 +4815,10 @@ static int nd6Selftest(void) {
   }
   if (solicit6Packet(packet, &own, &own, mac, false) ||
       solicit6Packet(packet, &own, &unspecified, mac, false) ||
-      solicit6Packet(packet, &unspecified, &target, mac, true)) return 1;
+      solicit6Packet(packet, &unspecified, &target, mac, true) ||
+      solicit6Packet(packet, &own, &target, NULL, false)) return 1;
+  if (solicit6Packet(packet, &unspecified, &target, NULL, false) != 72 ||
+      !decodeNd6(packet, 72, &n) || n.hasMac || !IN6_IS_ADDR_UNSPECIFIED(&n.source)) return 1;
   if (solicit6Packet(packet, &own, &target, mac, true) != 80 ||
       !decodeNd6(packet, 80, &n) || memcmp(&n.destination, &target, 16)) return 1;
   struct Nd6Resolution pending = {.target=target, .updatedAt=1000, .reachableMs=30000};
@@ -4978,7 +5056,7 @@ invalid:
 }
 
 static bool unicastMac(const uint8_t mac[6]) {
-  return !(mac[0] & 1) && memcmp(mac, "\0\0\0\0\0\0", 6);
+  return mac && !(mac[0] & 1) && memcmp(mac, "\0\0\0\0\0\0", 6);
 }
 
 static void arpPacket(uint8_t packet[36], unsigned operation, const uint8_t own[6],
@@ -6515,6 +6593,17 @@ static int pairwiseOverlapSelftest(void) {
   const uint8_t oldKey[16] = {1}, newKey[16] = {2};
   uint8_t data[12] = {0xaa,0xaa,3,0,0,0,8,0,1,2,3,4};
   uint8_t oldFrame[4096], newFrame[4096], plain[4096];
+  // A rekey under HW crypto must drop to software CCMP: no plaintext, no frame under a stale CAM key.
+  struct WpaSession hw = {.ap=&ap, .own={2,0,0,0,0,2}, .state=WPA_COMPLETED};
+  if (wpaKey(&hw, -1, WPA_ALG_CCMP, ap.bssid, 0, 1, NULL, 0,
+             oldKey, 16, KEY_FLAG_PAIRWISE_RX_TX) || hw.camDirtyMask != 1u << 4) return 1;
+  hw.camDirtyMask = 0; hw.hwCryptoActive = true; // As syncWpaCam() leaves it.
+  if (ccmpEncrypt(&hw, ap.bssid, data, sizeof(data), -1, newFrame) != 40 + 24 + 8 + sizeof(data)) return 1;
+  if (wpaKey(&hw, -1, WPA_ALG_CCMP, ap.bssid, 0, 1, NULL, 0,
+             newKey, 16, KEY_FLAG_PAIRWISE_RX_TX) || hw.hwCryptoActive || !hw.hwCryptoRetired ||
+      !hw.hwRxOffPending || hw.camDirtyMask) return 1;
+  if (ccmpEncrypt(&hw, ap.bssid, data, sizeof(data), -1, newFrame) != 40 + 24 + 16 + sizeof(data) ||
+      !memcmp(newFrame + 72, data, sizeof(data))) return 1;
   if (wpaKey(&w, -1, WPA_ALG_CCMP, ap.bssid, 0, 1, NULL, 0,
              oldKey, 16, KEY_FLAG_PAIRWISE_RX_TX)) return 1;
   for (unsigned tid = 0; tid < 17; tid++) w.rxPn[4][tid] = tid + 4;
@@ -7552,6 +7641,17 @@ static int labOverrideSelftest(void) {
   phyTuneCfg.hasTxPowerOverride = false;
   LAB_CHECK(ratePower(&powerAp, 4, 20) == 16); // Default cap behavior restored.
 
+  // TXAGC index vs half-dBm offset: cap applies to half-dBm output power regardless of base != pgBase.
+  LAB_CHECK(ratePower(&powerAp, 4, 8) == 4);   // base 8 (offset -12), cap 8 dBm (16) -> 16 - 12 = 4.
+  LAB_CHECK(ratePower(&powerAp, 4, 42) == 38); // base 42 (offset +22), cap 8 dBm (16) -> 16 + 22 = 38.
+  phyTuneCfg.hasTxPowerCap = false;
+  LAB_CHECK(ratePower(&powerAp, 4, 8) == 10);  // country 14 - 3 = 11 dBm (22) -> 22 - 12 = 10.
+  LAB_CHECK(ratePower(&powerAp, 4, 42) == 44); // country 14 - 3 = 11 dBm (22) -> 22 + 22 = 44.
+  // DFS base capped at 20 preserves raw index cap (offset=0).
+  struct Beacon dfsAp = {.channel=52};
+  LAB_CHECK(txPowerBaseOffset(52, 20) == 0 && ratePower(&dfsAp, 4, 20) == 30);
+  LAB_CHECK(txPowerBaseOffset(52, 8) == -12);
+
   // --inject-any-addr: injectionFrame still validates rate/length; flag only skips address filters.
   injectAnyAddr = true;
   uint8_t spoof[30] = {0x80};
@@ -8475,6 +8575,15 @@ static int selftest(void) {
   sessionReadyAt = 1000;
   if (autoFallback(SESSION_LINK_LOST, true, 60999) || *autoFailures(wideAp.bssid) != 5 || // Lost within a minute.
       autoFallback(SESSION_LINK_LOST, true, 61000) || *autoFailures(wideAp.bssid) || autoRetries) return 1;
+  // Read-only autoFailureCount() must never overwrite slot 15 when all 16 entries are full.
+  for (unsigned i = 0; i < COUNT(autoFailed); i++) {
+    uint8_t m[6] = {2, 0, 0, 0, 1, (uint8_t)(i + 1)};
+    *autoFailures(m) = i + 1;
+  }
+  uint8_t slot15Mac[6] = {2, 0, 0, 0, 1, 16};
+  uint8_t extraMac[6] = {2, 0, 0, 0, 1, 99};
+  if (autoFailureCount(extraMac) != 0 || autoFailureCount(slot15Mac) != 16) return 1;
+  memset(autoFailed, 0, sizeof(autoFailed));
   sessionReadyAt = 0; memset(autoChosen, 0, sizeof(autoChosen));
   puts("PASS: connect ranking by band, width and signal, DFS/open AP refusal, HT20/legacy/other-AP fallback and bounded retries");
   struct Beacon ap = {.bssid={2,0,0,0,0,1}, .ssid="AP1", .ssidLength=3,
@@ -9374,9 +9483,13 @@ static int beaconUpload(libusb_device_handle *usb, const struct Beacon *ap) {
   if (!result) result = writeReg(usb, 0x550, 1, (bcn & ~8u) | 16);
   if (!result && interrupted) result = LIBUSB_ERROR_INTERRUPTED;
   if (!result) {
-    int sent = 0;
-    result = libusb_bulk_transfer(usb, 0x05, buffer, (int)length + 40, &sent, 1000);
-    if (!result && sent != (int)length + 40) result = LIBUSB_ERROR_IO;
+    int sent = 0, total = (int)length + 40;
+    result = libusb_bulk_transfer(usb, 0x05, buffer, total, &sent, 1000);
+    if (!result && sent != total) result = LIBUSB_ERROR_IO;
+    if (!result && total % 512 == 0) {
+      int zlp = 0;
+      result = libusb_bulk_transfer(usb, 0x05, NULL, 0, &zlp, 1000);
+    }
     if (!result) result = pollReg(usb, 0x208, 4, 0x10000, 0x10000, 200);
   }
   result = afterCancellation(result, interrupted);
@@ -9650,6 +9763,24 @@ static int flushEapol(libusb_device_handle *usb, struct WpaSession *w) {
     w->pendingLength = 0;
     if (result < 0) return result;
   }
+  while (!w->pendingLength && w->tkipMicFailQueuedMask && w->sm && w->state != WPA_DISCONNECTED) {
+    bool pw = (w->tkipMicFailQueuedMask & 2u) != 0;
+    w->tkipMicFailQueuedMask &= (uint8_t)(pw ? ~2u : ~1u);
+    wpa_sm_key_request(w->sm, 1, pw ? 1 : 0);
+    if (w->pendingLength) {
+      int result = transmitFrame(usb, 0x08, w->pending, w->pendingLength);
+      if (result == 0) {
+        phyStatsObserveTxDesc(&w->phyStats, w->pending, w->pending[40]);
+        if (sidecar.fd >= 0 && (w->open || !w->hwCryptoActive) && w->pendingLength > 40)
+          (void)sidecarRecordTxMpdu(&sidecar, w->pending + 40, w->pendingLength - 40,
+                                    w->ap->channel, sidecarNowWallUs());
+        w->sends++;
+      }
+      forced_memzero(w->pending, sizeof(w->pending));
+      w->pendingLength = 0;
+      if (result < 0) return result;
+    }
+  }
   if (w->tkipCountermeasuresActive) {
     uint8_t deauth[80] = {0};
     uint8_t *f = deauth + 40;
@@ -9863,9 +9994,9 @@ static int ipTest(libusb_device_handle *usb, struct WpaSession *w, struct LeaseS
   uint64_t lastJsonMs = 0;
   uint8_t serverMac[6] = {0}, nonce[4], *buffer = NULL, decoded[4096], packet[336];
   if (os_get_random(nonce, sizeof(nonce))) return LIBUSB_ERROR_OTHER;
-  unsigned phase = 0, sent = 0, replies = 0, authenticated = 0, dnsSeen = 0;
+  unsigned phase = 0, sent = 0, replies = 0, replies6 = 0, authenticated = 0, dnsSeen = 0;
   unsigned serverArpSent = 0;
-  uint64_t heartbeatAt = 0, arpReplyWindow = 0, nextSendAt = 0;
+  uint64_t heartbeatAt = 0, arpReplyWindow = 0, naReplyWindow = 0, nextSendAt = 0;
   uint64_t toHost = 0, toRadio = 0, dropped = 0;
   uint64_t start = monotonicMs(), previous = start;
   struct TxPending pending = {0};
@@ -10181,6 +10312,7 @@ rxWait:
         result = checkLease(s, leaseTime);
         if (result < 0) goto done;
         if (leaseTime - arpReplyWindow >= 1000) { replies = 0; arpReplyWindow = leaseTime; }
+        if (leaseTime - naReplyWindow >= 1000) { replies6 = 0; naReplyWindow = leaseTime; }
         struct DhcpLease renewed;
         if (s->pending && unicastMac(sourceMac) &&
             !decodeDhcp(plain, length, w->own, s->xid, &renewed)) {
@@ -10277,25 +10409,47 @@ rxWait:
               }
               if (changed && v6.dadDone) (void)tunnelConfigure6(&v6);
             } else if (decodeNd6(plain, length, &nd)) {
-              if (nd.type == 135 && (!memcmp(&nd.target, &v6.ll6, 16) ||
-                  (v6.hasGlobal && !memcmp(&nd.target, &v6.global6, 16)))) {
-                uint8_t na[80];
-                struct in6_addr allNodes; inet_pton(AF_INET6, "ff02::1", &allNodes);
+              bool isOwnTarget = !memcmp(&nd.target, &v6.ll6, 16) ||
+                                 (v6.hasGlobal && !memcmp(&nd.target, &v6.global6, 16));
+              if (nd.type == 135 && isOwnTarget) {
                 bool dadProbe = IN6_IS_ADDR_UNSPECIFIED(&nd.source);
-                const struct in6_addr *dstAddr = dadProbe ? &allNodes : &nd.source;
-                const uint8_t *dstMac = dadProbe ? (const uint8_t[6]){0x33,0x33,0,0,0,1} :
-                                        (nd.hasMac ? nd.mac : sourceMac);
-                if (advertise6Packet(na, &nd.target, dstAddr, &nd.target, w->own, !dadProbe) == 80)
-                  (void)sendLeased(usb, w, s, dstMac, na, 80);
-              } else if (nd.type == 136 && nd.hasMac) {
-                struct Neighbor6 *nb = neighbor6Slot(&v6, &nd.target, leaseTime);
-                if (nb) {
+                if (dadProbe && !v6.dadDone && memcmp(sourceMac, w->own, 6) != 0) {
+                  fputs("IPv6 DAD conflict detected on NS; disabling IPv6 for this session\n", stderr);
+                  forced_memzero(&v6, sizeof(v6));
+                  continue;
+                }
+                if (replies6 < 16 && !staCsaQuiet(&w->csa) && !w->dfsBeaconWait) {
+                  uint8_t na[80];
+                  struct in6_addr allNodes; inet_pton(AF_INET6, "ff02::1", &allNodes);
+                  const struct in6_addr *dstAddr = dadProbe ? &allNodes : &nd.source;
+                  const uint8_t *dstMac = dadProbe ? (const uint8_t[6]){0x33,0x33,0,0,0,1} :
+                                          (nd.hasMac ? nd.mac : sourceMac);
+                  if ((dadProbe || unicastMac(dstMac)) &&
+                      advertise6Packet(na, &nd.target, dstAddr, &nd.target, w->own, !dadProbe) == 80) {
+                    (void)sendLeased(usb, w, s, dstMac, na, 80);
+                    replies6++;
+                  }
+                }
+              } else if (nd.type == 136 && isOwnTarget && !v6.dadDone && memcmp(sourceMac, w->own, 6) != 0) {
+                fputs("IPv6 DAD conflict detected on NA; disabling IPv6 for this session\n", stderr);
+                forced_memzero(&v6, sizeof(v6));
+                continue;
+              } else if (nd.type == 136 && nd.hasMac && unicastMac(nd.mac)) {
+                struct Neighbor6 *nb = NULL;
+                for (unsigned i = 0; i < COUNT(v6.neighbors); i++) {
+                  if (v6.neighbors[i].valid && !memcmp(&v6.neighbors[i].addr, &nd.target, 16)) {
+                    nb = &v6.neighbors[i];
+                    break;
+                  }
+                }
+                if (nb && (nb->probes > 0 || (unicastMac(nb->mac) && !memcmp(nb->mac, nd.mac, 6)))) {
                   memcpy(nb->mac, nd.mac, 6);
                   nb->confirmedAt = leaseTime; nb->probes = 0;
                   if (nb->pendingLen) {
-                    (void)sendLeased(usb, w, s, nb->mac, nb->pending, nb->pendingLen);
+                    int sr = sendLeased(usb, w, s, nb->mac, nb->pending, nb->pendingLen);
                     forced_memzero(nb->pending, sizeof(nb->pending)); nb->pendingLen = 0;
-                    toRadio++;
+                    if (sr == 0) toRadio++;
+                    else if (sr < 0) { result = sr; goto done; }
                   }
                 }
               }
@@ -10343,7 +10497,7 @@ rxWait:
 done:
   forced_memzero(&pending, sizeof(pending));
   txAsyncStop(usb);
-  if (w->hwCryptoActive) {
+  if (w->hwCryptoActive || w->hwCryptoRetired) {
     (void)camEnableEngine(usb, false);
     (void)camClearAll(usb);
     w->hwCryptoActive = false;
@@ -10367,6 +10521,7 @@ done:
   }
   if (result < 0) fprintf(stderr, "IP test incomplete: phase=%u sent=%u authenticated_frames=%u\n",
                           phase, sent, authenticated);
+  forced_memzero(&v6, sizeof(v6));
   forced_memzero(decoded, sizeof(decoded));
   forced_memzero(neighbors, sizeof(neighbors));
   return result;
@@ -10401,9 +10556,14 @@ static int releaseDhcp(libusb_device_handle *usb, struct WpaSession *w, struct L
 static int dataTest(libusb_device_handle *usb, struct WpaSession *w, unsigned dataMode,
                     const uint8_t efuse[512]) {
   // Reconnect/topology changes remain fail-closed; lease renewal runs in ipTest.
-  // Software CCMP only: never mix hardware decryption/IV stripping with our
-  // authenticated parser. Power-down resets these temporary settings.
-  TRY(updateReg(usb, 0x680, 2, 0x0c, 0));
+  // Keep HW crypto enabled only when CAM was programmed on a non-PMF session;
+  // otherwise force software CCMP and disable HW TXENC/RXDEC (0x680 bits 2..3).
+  if (w->hwCryptoActive && !hwCryptoSessionAllowed(w)) {
+    TRY(camEnableEngine(usb, false));
+    TRY(camClearAll(usb));
+    w->hwCryptoActive = false;
+  }
+  if (!w->hwCryptoActive) TRY(updateReg(usb, 0x680, 2, 0x0c, 0));
   const uint8_t broadcast[] = {255,255,255,255,255,255};
   struct DhcpLease lease = {0};
   uint32_t xid;
@@ -10491,6 +10651,11 @@ static int dataTest(libusb_device_handle *usb, struct WpaSession *w, unsigned da
   fprintf(stderr, "DHCP test incomplete: phase=%u attempts=%u authenticated_frames=%u\n",
           type, sent, decrypted);
 done:
+  if (w->hwCryptoActive || w->hwCryptoRetired) {
+    (void)camEnableEngine(usb, false);
+    (void)camClearAll(usb);
+    w->hwCryptoActive = false;
+  }
   forced_memzero(decoded, sizeof(decoded));
   forced_memzero(buffer, sizeof(buffer));
   return result;
@@ -10712,8 +10877,11 @@ static int wpaTest(libusb_device_handle *usb, const struct Beacon *ap,
                              ap->vht80 ? POWER_VHT80 : ap->ht40 ? POWER_HT40 :
                              ap->htEnabled ? POWER_HT20 : POWER_OFDM);
     if (tpcBase >= 0) {
-      int tpcIdx = ratePower(ap, ap->vht ? 44 : ap->htEnabled ? 12 : 4, tpcBase);
-      if (tpcIdx >= 0) w.tpcTxPowerDbm = (int8_t)(tpcIdx / 2);
+      int tpcRate = ap->vht ? 44 : ap->htEnabled ? 12 : 4;
+      int tpcOff = txPowerBaseOffset(ap->channel, tpcBase);
+      int tpcIdx = ratePowerOffset(ap, tpcRate, tpcBase, tpcOff);
+      int tpcHalfDbm = tpcIdx - tpcOff;
+      if (tpcHalfDbm >= 0) w.tpcTxPowerDbm = (int8_t)(tpcHalfDbm / 2);
     }
   }
   result = managedReceiveFilter(usb, dataMode == 3 && !tunnel.remote, ap->vht);
@@ -10998,7 +11166,7 @@ static int joinTest(libusb_device_handle *usb, const uint8_t efuse[512], const s
   TRY(writeReg(usb, 0x618, 4, WPA_GET_LE32(ap->bssid)));
   TRY(writeReg(usb, 0x61c, 2, WPA_GET_LE16(ap->bssid + 4)));
   // Management only: unicast addressed to this factory MAC and broadcast beacons.
-  TRY(writeReg(usb, 0x608, 4, 0x9000208a));
+  TRY(writeReg(usb, 0x608, 4, (injectAnyAddr && injectTestMode) ? 0x90003b2fu : 0x9000208au));
   TRY(writeReg(usb, 0x6a0, 2, 0x1d02)); // Assoc response, beacon, disassoc, auth, deauth.
   TRY(readReg(usb, 0x6a0, 2, &readback));
   if (readback != 0x1d02) return LIBUSB_ERROR_IO;
@@ -11245,7 +11413,7 @@ static int joinTest(libusb_device_handle *usb, const uint8_t efuse[512], const s
     hasPendingSaePmkid = false;
     int disconnect = ap->selectedMfp ? 0 : sendManagement(usb, ap, own, 0xc0, 0);
     result = afterCleanup(result, disconnect);
-    if (disconnect == 0) {
+    if (!ap->selectedMfp && disconnect == 0) {
       usleep(20000);
       puts("disconnect for this station queued; adapter will now power down");
     }
@@ -11340,7 +11508,7 @@ static int programStaTxPower(libusb_device_handle *usb, const uint8_t efuse[512]
     htPowerCh = center;
   int cck = band24(channel) ? staTxPower(efuse, channel, POWER_CCK) : 0;
   int ofdm = staTxPower(efuse, channel, POWER_OFDM);
-  int ht = staTxPower(efuse, htPowerCh, width == 40 ? POWER_HT40 : POWER_HT20);
+  int ht = staTxPower(efuse, htPowerCh, width >= 40 ? POWER_HT40 : POWER_HT20);
   int narrow = staTxPower(efuse, channel, POWER_HT20);
   int vht = width == 80 ? staTxPower(efuse, channel, POWER_VHT80) : ht;
   if (cck < 0 || ofdm < 0 || ht < 0 || narrow < 0 || vht < 0) return LIBUSB_ERROR_NOT_SUPPORTED;
@@ -11462,7 +11630,7 @@ static int serviceStaCsa(libusb_device_handle *usb, const uint8_t efuse[512],
   if (width == 40 && band24(target)) htPowerCh = center;
   if ((band24(target) && staTxPower(efuse, target, POWER_CCK) < 0) ||
       staTxPower(efuse, target, POWER_OFDM) < 0 ||
-      staTxPower(efuse, htPowerCh, width == 40 ? POWER_HT40 : POWER_HT20) < 0 ||
+      staTxPower(efuse, htPowerCh, width >= 40 ? POWER_HT40 : POWER_HT20) < 0 ||
       staTxPower(efuse, target, POWER_HT20) < 0 ||
       (width == 80 && staTxPower(efuse, target, POWER_VHT80) < 0))
     goto abort_csa;
@@ -12086,6 +12254,30 @@ static size_t apProbeReply(const struct Beacon *ap, const struct ApCsaState *csa
 static bool anqpScanCmd;
 static uint8_t anqpScanBssid[6];
 
+static char ppCachedEapPassword[sizeof(secCfg.eapPassword)];
+static bool ppCachedEapPasswordSet;
+
+static bool readPasspointEapPassword(const char *prompt) {
+  if (ppCachedEapPasswordSet) {
+    memcpy(secCfg.eapPassword, ppCachedEapPassword, sizeof(secCfg.eapPassword));
+    return secCfg.eapPassword[0] != 0;
+  }
+  char *rd = NULL;
+  if (passphraseFd >= 3) {
+    if (readPassphraseFromFd(passphraseFd, secCfg.eapPassword, sizeof(secCfg.eapPassword)) == 0)
+      rd = secCfg.eapPassword;
+  } else {
+    rd = readpassphrase(prompt, secCfg.eapPassword, sizeof(secCfg.eapPassword), RPP_REQUIRE_TTY);
+  }
+  if (!rd || interrupted || !secCfg.eapPassword[0]) {
+    forced_memzero(secCfg.eapPassword, sizeof(secCfg.eapPassword));
+    return false;
+  }
+  memcpy(ppCachedEapPassword, secCfg.eapPassword, sizeof(ppCachedEapPassword));
+  ppCachedEapPasswordSet = true;
+  return true;
+}
+
 static int radioTest(libusb_device_handle *usb, const uint8_t efuse[512], const char *ssid,
                      unsigned calibrationChannel, bool associate, const uint8_t *pmk,
                      unsigned dataMode, struct Monitor *monitor) {
@@ -12249,7 +12441,7 @@ static int radioTest(libusb_device_handle *usb, const uint8_t efuse[512], const 
           (jsec.capabilities & WPA_CAPABILITY_MFPR) ? "required" :
           (jsec.capabilities & WPA_CAPABILITY_MFPC) ? "capable" : "none";
         printf("{\"type\":\"beacon\",\"channel\":%u,\"bssid\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"ssid\":",
-               beacon.channel, beacon.bssid[0], beacon.bssid[1], beacon.bssid[2],
+               beacon.channel ? beacon.channel : channels[c], beacon.bssid[0], beacon.bssid[1], beacon.bssid[2],
                beacon.bssid[3], beacon.bssid[4], beacon.bssid[5]);
         jsonPrintEscaped(beacon.ssid, beacon.ssidLength);
         printf(",\"signal_dbm\":%d,\"privacy\":%s,\"security\":\"%s\",\"pmf\":\"%s\",\"ht\":%s,\"vht\":%s,\"wmm\":%s}\n",
@@ -12328,7 +12520,7 @@ static int radioTest(libusb_device_handle *usb, const uint8_t efuse[512], const 
   // non-matching APs never receive association/auth frames.
   struct PpSelection ppSel[128];
   if (ppStoreLoaded && !anqpScanCmd) {
-    secCfg.eapPassword[0] = 0; // Read from --passphrase-fd or TTY only after selecting a provider.
+    forced_memzero(secCfg.eapPassword, sizeof(secCfg.eapPassword)); // Read from --passphrase-fd or TTY only after selecting a provider.
     for (unsigned i = 0; i < seenCount; i++) {
       bool isEntCandidate = (seen[i].anqp.hasAnqp || seen[i].anqp.hasInterworking);
       if (passpointRealm[0]) isEntCandidate = seen[i].anqp.hasAnqp;
@@ -12374,7 +12566,7 @@ static int radioTest(libusb_device_handle *usb, const uint8_t efuse[512], const 
                         ppValidateResolvedEapConfig() &&
                         (autoTest || supportedTarget(&probe));
         int score = INT_MIN;
-        if (validSel && autoTest) score = autoScore(&probe, *autoFailures(probe.bssid));
+        if (validSel && autoTest) score = autoScore(&probe, autoFailureCount(probe.bssid));
         secCfg = savedSc;
         if (!validSel || (autoTest && score == INT_MIN)) continue;
         if (autoTest) {
@@ -12387,7 +12579,7 @@ static int radioTest(libusb_device_handle *usb, const uint8_t efuse[512], const 
         continue;
       }
       if (autoTest) {
-        int score = autoScore(&seen[i], *autoFailures(seen[i].bssid));
+        int score = autoScore(&seen[i], autoFailureCount(seen[i].bssid));
         if (score > bestScore) { best = (int)i; bestScore = score; }
         continue;
       }
@@ -12400,8 +12592,23 @@ static int radioTest(libusb_device_handle *usb, const uint8_t efuse[512], const 
     }
     if (autoTest && roamHint.valid) {
       for (unsigned i = 0; i < seenCount; i++) {
-        if (!memcmp(seen[i].bssid, roamHint.bssid, 6) &&
-            autoScore(&seen[i], *autoFailures(seen[i].bssid)) > INT_MIN) {
+        if (memcmp(seen[i].bssid, roamHint.bssid, 6)) continue;
+        if (ppStoreLoaded && !anqpScanCmd) {
+          if (!ppSel[i].matched) continue;
+          struct Beacon probe = seen[i];
+          struct SecurityConfig savedSc = secCfg;
+          memcpy(&secCfg, &ppBaseSecCfg, sizeof(secCfg));
+          bool validSel = ppApplyCredentialToSecCfg(&ppActiveStore.creds[ppSel[i].credIndex], ppSel[i].eapType, ppExplicitFlags) &&
+                          ppValidateResolvedEapConfig();
+          int score = validSel ? autoScore(&probe, autoFailureCount(probe.bssid)) : INT_MIN;
+          secCfg = savedSc;
+          if (!validSel || score == INT_MIN) continue;
+          seen[i].ht40 = probe.ht40; seen[i].vht = probe.vht; seen[i].vht80 = probe.vht80;
+          seen[i].htFirmware = probe.htFirmware;
+          best = (int)i;
+          break;
+        }
+        if (autoScore(&seen[i], autoFailureCount(seen[i].bssid)) > INT_MIN) {
           best = (int)i;
           break;
         }
@@ -12425,20 +12632,11 @@ static int radioTest(libusb_device_handle *usb, const uint8_t efuse[512], const 
         fputs("passpoint: --passpoint-allow-fallback requires explicit --eap flags\n", stderr);
         return LIBUSB_ERROR_NOT_SUPPORTED;
       }
-      if (secCfg.eapMode != EAP_MODE_TLS && !secCfg.eapPassword[0]) {
-        char *rd = NULL;
-        if (passphraseFd >= 3) {
-          if (readPassphraseFromFd(passphraseFd, secCfg.eapPassword, sizeof(secCfg.eapPassword)) == 0)
-            rd = secCfg.eapPassword;
-        } else {
-          rd = readpassphrase("802.1X EAP password (hidden, not saved): ",
-                              secCfg.eapPassword, sizeof(secCfg.eapPassword), RPP_REQUIRE_TTY);
-        }
-        if (!rd || interrupted || !secCfg.eapPassword[0]) {
-          fputs("passpoint: EAP password required from --passphrase-fd or TTY for fallback\n", stderr);
-          forced_memzero(&secCfg, sizeof(secCfg));
-          return LIBUSB_ERROR_ACCESS;
-        }
+      if (secCfg.eapMode != EAP_MODE_TLS && !secCfg.eapPassword[0] &&
+          !readPasspointEapPassword("802.1X EAP password (hidden, not saved): ")) {
+        fputs("passpoint: EAP password required from --passphrase-fd or TTY for fallback\n", stderr);
+        forced_memzero(&secCfg, sizeof(secCfg));
+        return LIBUSB_ERROR_ACCESS;
       }
       for (unsigned i = 0; i < seenCount; i++) {
         uint32_t fbEdca[4];
@@ -12454,6 +12652,7 @@ static int radioTest(libusb_device_handle *usb, const uint8_t efuse[512], const 
     }
     if (best < 0) return LIBUSB_ERROR_NOT_SUPPORTED;
     if (ppStoreLoaded && !anqpScanCmd && !ppFallbackUsed && ppSel[best].matched) {
+      memcpy(&secCfg, &ppBaseSecCfg, sizeof(secCfg));
       if (!ppApplyCredentialToSecCfg(&ppActiveStore.creds[ppSel[best].credIndex], ppSel[best].eapType, ppExplicitFlags) ||
           !ppValidateResolvedEapConfig()) {
         fputs("passpoint: selected credential conflicts with explicit security flags\n", stderr);
@@ -12463,20 +12662,11 @@ static int radioTest(libusb_device_handle *usb, const uint8_t efuse[512], const 
       const struct PpCredential *pc = &ppActiveStore.creds[ppSel[best].credIndex];
       printf("passpoint: selected credential id=\"%s\" eap=%s realm=\"%s\" (%s)\n",
              pc->id, ppEapMethodName(ppSel[best].eapType), ppSel[best].matchedRealm, ppSel[best].reason);
-      if (ppSel[best].eapType != EAP_TYPE_TLS) {
-        char *rd = NULL;
-        if (passphraseFd >= 3) {
-          if (readPassphraseFromFd(passphraseFd, secCfg.eapPassword, sizeof(secCfg.eapPassword)) == 0)
-            rd = secCfg.eapPassword;
-        } else {
-          rd = readpassphrase("Passpoint 802.1X EAP password (hidden, not saved): ",
-                              secCfg.eapPassword, sizeof(secCfg.eapPassword), RPP_REQUIRE_TTY);
-        }
-        if (!rd || interrupted || !secCfg.eapPassword[0]) {
-          fputs("passpoint: EAP password required from --passphrase-fd or TTY\n", stderr);
-          forced_memzero(&secCfg, sizeof(secCfg));
-          return LIBUSB_ERROR_ACCESS;
-        }
+      if (ppSel[best].eapType != EAP_TYPE_TLS &&
+          !readPasspointEapPassword("Passpoint 802.1X EAP password (hidden, not saved): ")) {
+        fputs("passpoint: EAP password required from --passphrase-fd or TTY\n", stderr);
+        forced_memzero(&secCfg, sizeof(secCfg));
+        return LIBUSB_ERROR_ACCESS;
       }
     }
   }
@@ -12487,7 +12677,7 @@ static int radioTest(libusb_device_handle *usb, const uint8_t efuse[512], const 
     printf("connect choice: channel=%u bssid=%02x:%02x:%02x:%02x:%02x:%02x signal=%ddBm mode=%s%.0u failures=%u of %u access points heard\n",
            ap->channel, ap->bssid[0], ap->bssid[1], ap->bssid[2], ap->bssid[3], ap->bssid[4], ap->bssid[5],
            ap->signalDbm, !ap->htFirmware ? "legacy" : ap->vht ? "VHT" : "HT", ap->htFirmware ? apWidth(ap) : 0,
-           *autoFailures(ap->bssid), seenCount);
+           autoFailureCount(ap->bssid), seenCount);
     calibrationChannel = ap->channel;
     TRY(setChannel(usb, calibrationChannel, efuse));
   }
@@ -12839,7 +13029,7 @@ static void printUsage(FILE *stream, const char *program) {
   fputs("Sidecar flags (STA session commands only): --monitor-pcap PATH (DLT 127 Radiotap pcap of STA RX + EAPOL/SW TX, O_CREAT|O_TRUNC|O_NOFOLLOW 0600; never '-') and --keylog PATH (0600 Wireshark 80211_keys UAT file with own-session PMK)\n", stream);
   fputs("AP flags (ap-local/ap-test/ap-share-test/p2p-go): --ap-width 20|40|40+|40-|80 (5G VHT80=433Mbps), --acs (or channel 'auto'), --open, --owe, --owe-transition HIDDEN_SSID, --extra-ssid NAME, --ft (802.11r AP), --wps-registrar [--wps-pin-fd N] (ap-local/ap-test), --anqp-domain DOMAIN (802.11u ANQP), --sta-rate-limit KBPS, --wds, --wpa3, --wpa2-wpa3, --pmf optional|required|off, --csa SECONDS:CHANNEL (announce IE 37 and switch), --dhcp-range START-END, --dhcp-lease SEC, --dhcp-dns IP, --ap-bssid MAC, --clone-pcap FILE|--clone-hex HEX [--clone-ssid|--clone-bssid|--clone-security|--clone-channel CHANNEL], --hw-crypto, --mac\n", stream);
   fputs("WPA3-Enterprise AP (--wpa3-ent on ap-local/ap-test/ap-share-test only): RSN AKM 00-0F-AC:5 (802.1X-SHA256), CCMP-128, PMF required (MFPC|MFPR, BIP-CMAC-128). Requires --eap-server-cert FILE (PEM server cert + chain) and --eap-server-key FILE (PEM private key) plus either --eap-server-ca FILE (client cert CA verification) or --eap-server-no-verify (explicit opt-out of client cert chain verification). Optional: --eap-server-identity ID (exact EAP identity allowlist). Supported EAP method: EAP-TLS only. Conflicts: --wpa3, --wpa2-wpa3, --open, --owe, --owe-transition, --wps-registrar, --ft, --extra-ssid, --passphrase-fd, station --eap/--pmf off|optional, cloned security, p2p-go. 802.11 Open System authentication, EAPOL-Start/EAP, then 4-way handshake; data port stays blocked until 4-way completes; EAPOL-Logoff tears down PTK/PMK.\n", stream);
-  fputs("Association commands accept --bssid MAC, --open (open Wi-Fi), --wep (explicit legacy WEP-40/104 opt-in, SW crypto only, broken), --wpa1 (explicit legacy WPA1-TKIP opt-in, SW crypto only), --wpa3 (SAE), --owe (RFC 8110 Enhanced Open), --ft (802.11r Fast BSS Transition), --roam-rssi DBM (active 11k/11v roaming below threshold, -95..-20), --pmf optional|required|off, --hw-crypto (HW AES CAM), and 802.1X: --eap peap|ttls|tls|pwd|fast|teap --identity USER [--anon-identity ID] [--ca-cert PATH|--no-ca-verify] [--client-cert PATH --private-key PATH] [--pac-file PATH] [--phase2 STR]\n", stream);
+  fputs("Association commands accept --bssid MAC, --open (open Wi-Fi), --wep (explicit legacy WEP-40/104 opt-in, SW crypto only, broken), --wpa1 (explicit legacy WPA1-TKIP opt-in, SW crypto only), --wpa3 (SAE), --owe (RFC 8110 Enhanced Open), --ft (802.11r Fast BSS Transition), --roam-rssi DBM (active 11k/11v roaming below threshold, -95..-20), --pmf optional|required|off, --hw-crypto (HW AES CAM), and 802.1X: --eap peap|ttls|tls|pwd|fast|teap --identity USER [--anon-identity ID] [--ca-cert PATH|--no-ca-verify] [--eap-domain-match DOMAIN] [--client-cert PATH --private-key PATH] [--pac-file PATH] [--phase2 STR]\n", stream);
   fputs("Tunnel/connect commands also accept --default-route (split /1 IPv4+IPv6 default route) and --dns auto|IP1[,IP2] (session-scoped macOS DNS)\n", stream);
   fputs("ibss FILE SSID CHANNEL [SECONDS]: start an IEEE 802.11 IBSS (Ad-Hoc) network (192.168.78.1 ARP/ICMP responder)\n", stream);
   fputs("mesh FILE MESH_ID CHANNEL [SECONDS] [--mesh-ip IP]: start an IEEE 802.11s Mesh node (non-DFS only, MPM/HWMP/4-addr data, 192.168.80.x ARP/ICMP)\n", stream);
@@ -12864,8 +13054,13 @@ static void printUsage(FILE *stream, const char *program) {
 int main(int argc, char **argv) {
   atexit(wpsDppWipeGlobal);
   setvbuf(stdout, NULL, _IOLBF, 0);
-  signal(SIGINT, interruptTest);
-  signal(SIGTERM, interruptTest);
+  struct sigaction sigAct = {0};
+  sigAct.sa_handler = interruptTest;
+  sigemptyset(&sigAct.sa_mask);
+  sigAct.sa_flags = 0; // No SA_RESTART so blocking reads exit promptly on SIGINT/SIGTERM.
+  sigaction(SIGINT, &sigAct, NULL);
+  sigaction(SIGTERM, &sigAct, NULL);
+  signal(SIGPIPE, SIG_IGN);
   if (argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) {
     printUsage(stdout, argv[0]);
     return 0;
@@ -12878,12 +13073,9 @@ int main(int argc, char **argv) {
     argv[1] = wideCommand;
   }
   if ((argc == 2 || argc == 3) && strcmp(argv[1], "monitor-channels") == 0) {
-    unsigned long width = 20;
-    if (argc == 3) {
-      char *end;
-      width = strtoul(argv[2], &end, 10);
-      if (!*argv[2] || *end || (width != 20 && width != 40 && width != 80)) return 2;
-    }
+    unsigned width = 20;
+    if (argc == 3 && (!parseU32Range(argv[2], 20, 80, &width) ||
+                      (width != 20 && width != 40 && width != 80))) return 2;
     bool first = true;
     for (unsigned i = 0; i < COUNT(channels); i++) {
       unsigned center, subchannel;
@@ -12913,9 +13105,8 @@ int main(int argc, char **argv) {
         if (i + 1 >= argc || !parseMacOption(argv[i + 1])) return 2;
         i += 2;
       } else if (!endFlags && !strcmp(argv[i], "--passphrase-fd")) {
-        if (i + 1 >= argc) return 2;
-        char *end; long fd = strtol(argv[i + 1], &end, 10);
-        if (!argv[i + 1][0] || *end || fd < 3 || fd > INT_MAX) return 2;
+        unsigned fd = 0;
+        if (i + 1 >= argc || !parseU32Range(argv[i + 1], 3, INT_MAX, &fd)) return 2;
         passphraseFd = (int)fd; i += 2;
       } else if (!endFlags && (!strcmp(argv[i], "--monitor-pcap") || !strcmp(argv[i], "--keylog"))) {
         char *dst = !strcmp(argv[i], "--monitor-pcap") ? sidecarPcapPath : sidecarKeylogPath;
@@ -12954,11 +13145,10 @@ int main(int argc, char **argv) {
         else cloneSelSecurity = true;
         i++;
       } else if (!endFlags && !strcmp(argv[i], "--clone-channel")) {
+        unsigned ch = 0;
         if (i + 1 >= argc || !(responderIsApCommand(argv[1]) || !strcmp(argv[1], "lookalike-ap")) ||
-            cloneChannelOverrideSet || argv[i + 1][0] < '0' || argv[i + 1][0] > '9') return 2;
-        char *end; unsigned long ch = strtoul(argv[i + 1], &end, 10);
-        if (*end || !apChannel((unsigned)ch)) return 2;
-        cloneChannelOverride = (unsigned)ch; cloneChannelOverrideSet = true; i += 2;
+            cloneChannelOverrideSet || !parseU32Range(argv[i + 1], 1, UINT_MAX, &ch) || !apChannel(ch)) return 2;
+        cloneChannelOverride = ch; cloneChannelOverrideSet = true; i += 2;
       } else if (!endFlags && !strcmp(argv[i], "--ssid") && !strcmp(argv[1], "karma")) {
         if (i + 1 >= argc || karmaCfg.hasSsidOverride ||
             !argv[i + 1][0] || strlen(argv[i + 1]) > 32) return 2;
@@ -12975,33 +13165,26 @@ int main(int argc, char **argv) {
       } else if (!endFlags && !strcmp(argv[i], "--beacon") && !strcmp(argv[1], "karma")) {
         karmaCfg.beacon = true; i++;
       } else if (!endFlags && !strcmp(argv[i], "--beacon-interval") && !strcmp(argv[1], "karma")) {
-        if (i + 1 >= argc ||
-            argv[i + 1][0] < '0' || argv[i + 1][0] > '9') return 2;
-        char *end; unsigned long ms = strtoul(argv[i + 1], &end, 10);
-        if (*end || ms < 10 || ms > 60000) return 2;
-        karmaCfg.beacon = true; karmaCfg.beaconIntervalMs = (unsigned)ms; i += 2;
+        unsigned ms = 0;
+        if (i + 1 >= argc || !parseU32Range(argv[i + 1], 10, 60000, &ms)) return 2;
+        karmaCfg.beacon = true; karmaCfg.beaconIntervalMs = ms; i += 2;
       } else if (!endFlags && !strcmp(argv[i], "--max-ssids") && !strcmp(argv[1], "karma")) {
-        if (i + 1 >= argc ||
-            argv[i + 1][0] < '0' || argv[i + 1][0] > '9') return 2;
-        char *end; unsigned long n = strtoul(argv[i + 1], &end, 10);
-        if (*end || n < 1 || n > KARMA_MAX_SSIDS) return 2;
-        karmaCfg.maxSsids = (unsigned)n; i += 2;
+        unsigned n = 0;
+        if (i + 1 >= argc || !parseU32Range(argv[i + 1], 1, KARMA_MAX_SSIDS, &n)) return 2;
+        karmaCfg.maxSsids = n; i += 2;
       } else if (!endFlags && !strcmp(argv[i], "--rate-limit") && !strcmp(argv[1], "karma")) {
-        if (i + 1 >= argc ||
-            argv[i + 1][0] < '0' || argv[i + 1][0] > '9') return 2;
-        char *end; unsigned long ms = strtoul(argv[i + 1], &end, 10);
-        if (*end || ms > 3600000ul) return 2;
-        karmaCfg.rateLimitMs = (unsigned long)ms; i += 2;
+        unsigned ms = 0;
+        if (i + 1 >= argc || !parseU32Range(argv[i + 1], 0, 3600000ul, &ms)) return 2;
+        karmaCfg.rateLimitMs = ms; i += 2;
       } else if (!endFlags && !strcmp(argv[i], "--width") && !strcmp(argv[1], "karma")) {
         if (i + 1 >= argc) return 2;
         unsigned w = 0; int dir = 0;
         if (!parseWidthSpec(argv[i + 1], &w, &dir) || w != 20 || dir != 0) return 2;
         karmaCfg.width = 20; i += 2;
       } else if (!endFlags && !strcmp(argv[i], "--rate") && !strcmp(argv[1], "karma")) {
-        if (i + 1 >= argc || argv[i + 1][0] < '0' || argv[i + 1][0] > '9') return 2;
-        char *end; unsigned long r = strtoul(argv[i + 1], &end, 10);
-        if (*end || r > 53) return 2;
-        karmaCfg.rate = (unsigned)r; karmaCfg.rateSet = true; i += 2;
+        unsigned r = 0;
+        if (i + 1 >= argc || !parseU32Range(argv[i + 1], 0, 53, &r)) return 2;
+        karmaCfg.rate = r; karmaCfg.rateSet = true; i += 2;
       } else if (!endFlags && !strcmp(argv[i], "--ap-width")) {
         if (i + 1 >= argc || !parseWidthSpec(argv[i + 1], &apCfg.width, &apCfg.secondaryDir)) return 2;
         i += 2;
@@ -13045,18 +13228,16 @@ int main(int argc, char **argv) {
         if (apCfg.wpsRegistrar) { wpsDppWipeConfig(&wpsDppCfg); return 2; }
         apCfg.wpsRegistrar = true; i++;
       } else if (!endFlags && !strcmp(argv[i], "--sta-rate-limit")) {
-        if (i + 1 >= argc || !argv[i + 1][0] || argv[i + 1][0] < '0' || argv[i + 1][0] > '9') return 2;
-        char *end; unsigned long kbps = strtoul(argv[i + 1], &end, 10);
-        if (*end || kbps > 1000000ul) return 2;
-        apCfg.staRateLimitKbps = (unsigned)kbps; i += 2;
+        unsigned kbps = 0;
+        if (i + 1 >= argc || !parseU32Range(argv[i + 1], 0, 1000000ul, &kbps)) return 2;
+        apCfg.staRateLimitKbps = kbps; i += 2;
       } else if (!endFlags && !strcmp(argv[i], "--dhcp-range")) {
         if (i + 1 >= argc || !parseDhcpRange(argv[i + 1], &apCfg.dhcpStart, &apCfg.dhcpEnd)) return 2;
         i += 2;
       } else if (!endFlags && !strcmp(argv[i], "--dhcp-lease")) {
-        if (i + 1 >= argc || !argv[i + 1][0] || argv[i + 1][0] < '0' || argv[i + 1][0] > '9') return 2;
-        char *end; unsigned long sec = strtoul(argv[i + 1], &end, 10);
-        if (*end || sec < 30 || sec > 604800ul) return 2;
-        apCfg.dhcpLeaseSec = (unsigned)sec; i += 2;
+        unsigned sec = 0;
+        if (i + 1 >= argc || !parseU32Range(argv[i + 1], 30, 604800ul, &sec)) return 2;
+        apCfg.dhcpLeaseSec = sec; i += 2;
       } else if (!endFlags && !strcmp(argv[i], "--dhcp-dns")) {
         if (i + 1 >= argc || !parseIpv4Addr(argv[i + 1], &apCfg.dhcpDns)) return 2;
         i += 2;
@@ -13067,15 +13248,13 @@ int main(int argc, char **argv) {
       } else if (!endFlags && !strcmp(argv[i], "--uapsd")) {
         psDefragCfg.uapsd = true; psDefragCfg.powerSave = true; i++;
       } else if (!endFlags && !strcmp(argv[i], "--bg-scan")) {
-        if (i + 1 >= argc || argv[i + 1][0] < '0' || argv[i + 1][0] > '9') return 2;
-        char *end; unsigned long s = strtoul(argv[i + 1], &end, 10);
-        if (*end || s > 3600ul || !staPsValidBgScanSec((unsigned)s)) return 2;
-        psDefragCfg.bgScanSec = (unsigned)s; i += 2;
+        unsigned s = 0;
+        if (i + 1 >= argc || !parseU32Range(argv[i + 1], 1, 3600ul, &s) || !staPsValidBgScanSec(s)) return 2;
+        psDefragCfg.bgScanSec = s; i += 2;
       } else if (!endFlags && !strcmp(argv[i], "--frag-threshold")) {
-        if (i + 1 >= argc || argv[i + 1][0] < '0' || argv[i + 1][0] > '9') return 2;
-        char *end; unsigned long n = strtoul(argv[i + 1], &end, 10);
-        if (*end || n > 2346ul || !staPsValidFragThreshold((unsigned)n)) return 2;
-        psDefragCfg.fragThreshold = (unsigned)n; i += 2;
+        unsigned n = 0;
+        if (i + 1 >= argc || !parseU32Range(argv[i + 1], 256, 2346ul, &n) || !staPsValidFragThreshold(n)) return 2;
+        psDefragCfg.fragThreshold = n; i += 2;
       } else if (!endFlags && !strcmp(argv[i], "--tx-power-cap")) {
         if (i + 1 >= argc || !phyTuneParseTxPowerCap(argv[i + 1], &phyTuneCfg.txPowerCapDbm)) return 2;
         phyTuneCfg.hasTxPowerCap = true; i += 2;
@@ -13104,13 +13283,9 @@ int main(int argc, char **argv) {
       } else if (!endFlags && !strcmp(argv[i], "--ft")) {
         ftOptIn = true; i++;
       } else if (!endFlags && !strcmp(argv[i], "--roam-rssi")) {
-        if (i + 1 >= argc) return 2;
-        const char *val = argv[i + 1];
-        size_t startIdx = (val[0] == '-') ? 1 : 0;
-        if (!(val[startIdx] >= '0' && val[startIdx] <= '9')) return 2;
-        char *end; long dbm = strtol(val, &end, 10);
-        if (*end || dbm < -95 || dbm > -20) return 2;
-        roamRssiEnabled = true; roamRssiThreshold = (int)dbm; i += 2;
+        int dbm = 0;
+        if (i + 1 >= argc || !parseI32Range(argv[i + 1], -95, -20, &dbm)) return 2;
+        roamRssiEnabled = true; roamRssiThreshold = dbm; i += 2;
       } else if (!endFlags && !strcmp(argv[i], "--anqp")) {
         anqpScanOptIn = true; i++;
       } else if (!endFlags && !strcmp(argv[i], "--passpoint-realm")) {
@@ -13134,9 +13309,8 @@ int main(int argc, char **argv) {
       } else if (!endFlags && !strcmp(argv[i], "--ap-open")) {
         repeaterCfg.apOpen = true; i++;
       } else if (!endFlags && !strcmp(argv[i], "--ap-passphrase-fd")) {
-        if (i + 1 >= argc) return 2;
-        char *end; long fd = strtol(argv[i + 1], &end, 10);
-        if (!argv[i + 1][0] || *end || fd < 3 || fd > INT_MAX) return 2;
+        unsigned fd = 0;
+        if (i + 1 >= argc || !parseU32Range(argv[i + 1], 3, INT_MAX, &fd)) return 2;
         repeaterCfg.apPassphraseFd = (int)fd; i += 2;
       } else if (!endFlags && !strcmp(argv[i], "--mesh-ip")) {
         if (i + 1 >= argc || meshCfg.ip || !parseIpv4Addr(argv[i + 1], &meshCfg.ip)) return 2;
@@ -13145,9 +13319,10 @@ int main(int argc, char **argv) {
         if (wpsDppCfg.wpsPbc) { wpsDppWipeConfig(&wpsDppCfg); return 2; }
         wpsDppCfg.wpsPbc = true; i++;
       } else if (!endFlags && !strcmp(argv[i], "--wps-pin-fd")) {
-        if (i + 1 >= argc || wpsDppCfg.wpsPinSet) { wpsDppWipeConfig(&wpsDppCfg); return 2; }
-        char *end; long fd = strtol(argv[i + 1], &end, 10);
-        if (!argv[i + 1][0] || *end || fd < 3 || fd > INT_MAX) { wpsDppWipeConfig(&wpsDppCfg); return 2; }
+        unsigned fd = 0;
+        if (i + 1 >= argc || wpsDppCfg.wpsPinSet || !parseU32Range(argv[i + 1], 3, INT_MAX, &fd)) {
+          wpsDppWipeConfig(&wpsDppCfg); return 2;
+        }
         wpsDppCfg.wpsPinFd = (int)fd;
         wpsDppCfg.wpsPinSet = true; i += 2;
       } else if (!endFlags && !strcmp(argv[i], "--dpp-uri")) {
@@ -13180,12 +13355,7 @@ int main(int argc, char **argv) {
       return 2;
     }
     unsigned dppCh = 0;
-    if (argc == 3) {
-      char *end; unsigned long ch = strtoul(argv[2], &end, 10);
-      if (!argv[2][0] || argv[2][0] < '0' || argv[2][0] > '9' || *end || ch == 0 || ch > UINT_MAX)
-        return 2;
-      dppCh = (unsigned)ch;
-    }
+    if (argc == 3 && !parseU32Range(argv[2], 1, UINT_MAX, &dppCh)) return 2;
     int rc = dppBootstrapCommand(dppCh, jsonOutput);
     wpsDppWipeConfig(&wpsDppCfg);
     return rc;
@@ -13263,6 +13433,12 @@ int main(int argc, char **argv) {
         snprintf(secCfg.eapCaCert, sizeof(secCfg.eapCaCert), "%s", argv[i + 1]);
         ppExplicitFlags |= PP_EXP_CA_CERT;
         anySecFlag = true; i += 2;
+      } else if (!strcmp(argv[i], "--eap-domain-match") && i + 1 < argc) {
+        if (!argv[i + 1][0] || strlen(argv[i + 1]) >= sizeof(secCfg.eapDomainSuffix) ||
+            !anqpValidRealmArg(argv[i + 1])) return 2;
+        snprintf(secCfg.eapDomainSuffix, sizeof(secCfg.eapDomainSuffix), "%s", argv[i + 1]);
+        ppExplicitFlags |= PP_EXP_DOMAIN_MATCH;
+        anySecFlag = true; i += 2;
       } else if (!strcmp(argv[i], "--client-cert") && i + 1 < argc) {
         if (strlen(argv[i + 1]) >= sizeof(secCfg.eapClientCert)) return 2;
         snprintf(secCfg.eapClientCert, sizeof(secCfg.eapClientCert), "%s", argv[i + 1]);
@@ -13328,9 +13504,7 @@ int main(int argc, char **argv) {
     }
     unsigned channel = 0;
     if (argc >= 6) {
-      char *end; unsigned long value = strtoul(argv[5], &end, 10);
-      if (argv[5][0] < '0' || argv[5][0] > '9' || *end || !apChannel((unsigned)value)) return 2;
-      channel = (unsigned)value;
+      if (!parseU32Range(argv[5], 1, UINT_MAX, &channel) || !apChannel(channel)) return 2;
     } else if (cloneChannelOverrideSet) channel = cloneChannelOverride;
     else channel = apCfg.cloneChannel;
     if (!apChannel(channel)) {
@@ -13364,9 +13538,7 @@ int main(int argc, char **argv) {
     }
     unsigned channel = 0;
     if (chanArg) {
-      char *end; unsigned long value = strtoul(chanArg, &end, 10);
-      if (chanArg[0] < '0' || chanArg[0] > '9' || *end || !apChannel((unsigned)value)) return 2;
-      channel = (unsigned)value;
+      if (!parseU32Range(chanArg, 1, UINT_MAX, &channel) || !apChannel(channel)) return 2;
     } else if (cloneChannelOverrideSet) channel = cloneChannelOverride;
     else channel = apCfg.cloneChannel;
     if (!apChannel(channel)) {
@@ -13394,21 +13566,24 @@ int main(int argc, char **argv) {
     wpsDppWipeConfig(&wpsDppCfg);
     return 2;
   }
-  const char *ppStorePath = ppCredPath[0] ? ppCredPath : getenv("T2U_PASSPOINT_CRED");
+  const char *ppCmd = argc > 1 ? argv[1] : "";
+  bool ppScanCmd = !strcmp(ppCmd, "scan");
+  bool ppAnqpCmd = !strcmp(ppCmd, "anqp-scan");
+  bool ppStaCmd = !strcmp(ppCmd, "connect") || !strcmp(ppCmd, "fw-connect") || !strcmp(ppCmd, "fw40-connect") ||
+    !strcmp(ppCmd, "fw-tunnel-test") || !strcmp(ppCmd, "fw-tunnel-reconnect-test") ||
+    !strcmp(ppCmd, "ip-test") || !strcmp(ppCmd, "tunnel-test") || !strcmp(ppCmd, "tunnel-reconnect-test") ||
+    !strcmp(ppCmd, "data-test") || !strcmp(ppCmd, "wpa-test") || !strcmp(ppCmd, "renew-test") ||
+    !strcmp(ppCmd, "reconnect-test") || !strcmp(ppCmd, "rekey-test") || !strcmp(ppCmd, "qos-test") ||
+    !strcmp(ppCmd, "ht-test") || !strcmp(ppCmd, "ht-auto-test") || !strcmp(ppCmd, "ht40-test") ||
+    !strcmp(ppCmd, "ht40-auto-test") || !strcmp(ppCmd, "vht40-connect") || !strcmp(ppCmd, "vht80-connect");
+  const char *ppEnvPath = getenv("T2U_PASSPOINT_CRED");
+  // Env var applies only to Passpoint-capable commands and never turns passive scan into active TX.
+  const char *ppStorePath = ppCredPath[0] ? ppCredPath :
+    (ppEnvPath && *ppEnvPath && (ppAnqpCmd || ppStaCmd || (ppScanCmd && anqpScanOptIn)) ? ppEnvPath : NULL);
   bool passpointCredEnabled = ppStorePath && *ppStorePath;
   if (ppAllowFallback && !passpointCredEnabled) return 2;
   if (passpointCredEnabled) {
-    const char *cmd = argv[1];
-    bool scanPp = !strcmp(cmd, "scan");
-    bool anqpCmd = !strcmp(cmd, "anqp-scan");
-    bool staCmd = !strcmp(cmd, "connect") || !strcmp(cmd, "fw-connect") || !strcmp(cmd, "fw40-connect") ||
-      !strcmp(cmd, "fw-tunnel-test") || !strcmp(cmd, "fw-tunnel-reconnect-test") ||
-      !strcmp(cmd, "ip-test") || !strcmp(cmd, "tunnel-test") || !strcmp(cmd, "tunnel-reconnect-test") ||
-      !strcmp(cmd, "data-test") || !strcmp(cmd, "wpa-test") || !strcmp(cmd, "renew-test") ||
-      !strcmp(cmd, "reconnect-test") || !strcmp(cmd, "rekey-test") || !strcmp(cmd, "qos-test") ||
-      !strcmp(cmd, "ht-test") || !strcmp(cmd, "ht-auto-test") || !strcmp(cmd, "ht40-test") ||
-      !strcmp(cmd, "ht40-auto-test") || !strcmp(cmd, "vht40-connect") || !strcmp(cmd, "vht80-connect");
-    if (!(scanPp || anqpCmd || staCmd)) {
+    if (!(ppScanCmd || ppAnqpCmd || ppStaCmd)) {
       fputs("--passpoint-cred is only valid with connect, station association tests, scan --anqp, or anqp-scan\n", stderr);
       return 2;
     }
@@ -13425,7 +13600,7 @@ int main(int argc, char **argv) {
     }
     ppStoreLoaded = true;
     ppBaseSecCfg = secCfg;
-    if (scanPp) anqpScanOptIn = true; // scan --passpoint-cred implies ANQP queries.
+    if (ppScanCmd) anqpScanOptIn = true; // explicit scan --passpoint-cred implies ANQP queries.
   }
   if (secCfg.eapPacFile[0] && secCfg.eapMode != EAP_MODE_FAST &&
       !(passpointCredEnabled && !(ppExplicitFlags & PP_EXP_EAP))) {
@@ -13513,12 +13688,9 @@ int main(int argc, char **argv) {
   unsigned anqpChannel = 0;
   if (argc >= 2 && !strcmp(argv[1], "anqp-scan")) {
     if (!anqpScanCmd) return 2;
-    char *end;
-    unsigned long ch = strtoul(argv[3], &end, 10);
-    if (!argv[3][0] || *end || !stationTxChannel((unsigned)ch)) return 2;
+    if (!parseU32Range(argv[3], 1, UINT_MAX, &anqpChannel) || !stationTxChannel(anqpChannel)) return 2;
     if (strlen(argv[4]) != 17 || hwaddr_aton(argv[4], anqpScanBssid) ||
         (anqpScanBssid[0] & 1) || !memcmp(anqpScanBssid, (const uint8_t[6]){0}, 6)) return 2;
-    anqpChannel = (unsigned)ch;
   }
   // --dfs-client / PS / bg-scan / frag-threshold are station-only.
   if (dfsClientOptIn || psDefragCfg.powerSave || psDefragCfg.uapsd ||
@@ -13601,17 +13773,17 @@ int main(int argc, char **argv) {
         if (!parseWidthSpec(argv[idx + 1], &monTxConfig.width, &monTxConfig.secondaryDir)) return 2;
         idx += 2;
       } else if (!strcmp(argv[idx], "--hop") && idx + 1 < argc) {
-        char *end; unsigned long ms = strtoul(argv[idx + 1], &end, 10);
-        if (argv[idx + 1][0] < '0' || argv[idx + 1][0] > '9' || *end || ms < 10 || ms > 3600000) return 2;
-        monTxConfig.hop.intervalMs = (unsigned)ms; idx += 2;
+        unsigned ms = 0;
+        if (!parseU32Range(argv[idx + 1], 10, 3600000, &ms)) return 2;
+        monTxConfig.hop.intervalMs = ms; idx += 2;
       } else if (!strcmp(argv[idx], "--seconds") && idx + 1 < argc) {
-        char *end; unsigned long s = strtoul(argv[idx + 1], &end, 10);
-        if (argv[idx + 1][0] < '0' || argv[idx + 1][0] > '9' || *end || s > UINT_MAX) return 2;
-        monTxConfig.seconds = (unsigned)s; idx += 2;
+        unsigned s = 0;
+        if (!parseU32Range(argv[idx + 1], 0, UINT_MAX, &s)) return 2;
+        monTxConfig.seconds = s; idx += 2;
       } else if (!strcmp(argv[idx], "--rate") && idx + 1 < argc) {
-        char *end; unsigned long r = strtoul(argv[idx + 1], &end, 10);
-        if (argv[idx + 1][0] < '0' || argv[idx + 1][0] > '9' || *end || r > 53) return 2;
-        monTxConfig.hasDefaultRate = true; monTxConfig.defaultRate = (unsigned)r; idx += 2;
+        unsigned r = 0;
+        if (!parseU32Range(argv[idx + 1], 0, 53, &r)) return 2;
+        monTxConfig.hasDefaultRate = true; monTxConfig.defaultRate = r; idx += 2;
       } else return 2;
     }
     if (!parseChannelSpec(argv[3], monTxConfig.width, monTxConfig.secondaryDir, &monTxConfig.hop)) return 2;
@@ -13626,16 +13798,13 @@ int main(int argc, char **argv) {
     for (int i = 5; i < argc;) {
       if (!strcmp(argv[i], "--tsf") && !strcmp(argv[1], "monitor")) { monitorTsf = true; i++; }
       else if (!strcmp(argv[i], "--rssi-offset") && i + 1 < argc) {
-        const char *val = argv[i + 1];
-        size_t startIdx = (val[0] == '-' || val[0] == '+') ? 1 : 0;
-        if (!(val[startIdx] >= '0' && val[startIdx] <= '9')) return 2;
-        char *end; long off = strtol(val, &end, 10);
-        if (*end || off < -60 || off > 60) return 2;
-        rssiOffsetDbm = (int)off; i += 2;
+        int off = 0;
+        if (!parseI32Range(argv[i + 1], -60, 60, &off)) return 2;
+        rssiOffsetDbm = off; i += 2;
       } else if (!strcmp(argv[i], "--hop") && i + 1 < argc && !strcmp(argv[1], "monitor")) {
-        char *end; unsigned long ms = strtoul(argv[i + 1], &end, 10);
-        if (argv[i + 1][0] < '0' || argv[i + 1][0] > '9' || *end || ms < 10 || ms > 3600000) return 2;
-        monitorHopMs = (unsigned)ms; i += 2;
+        unsigned ms = 0;
+        if (!parseU32Range(argv[i + 1], 10, 3600000, &ms)) return 2;
+        monitorHopMs = ms; i += 2;
       } else if (argv[i][0] == '-' && argv[i][1] == '-') {
         return 2; // Unknown or incomplete monitor/survey option.
       } else {
@@ -13647,45 +13816,28 @@ int main(int argc, char **argv) {
   bool monitoring = argc >= 6 && argc <= 8 && strcmp(argv[1], "monitor") == 0;
   bool injecting = argc == 8 && !strcmp(argv[1], "inject-test");
   if (directInject || injecting) {
-    char *end;
-    unsigned long channel = strtoul(directInject ? argv[3] : argv[4], &end, 10);
-    if (!*(directInject ? argv[3] : argv[4]) || *end || !managedChannel((unsigned)channel)) return 2;
+    unsigned channel = 0;
+    if (!parseU32Range(directInject ? argv[3] : argv[4], 1, UINT_MAX, &channel) || !managedChannel(channel)) return 2;
     const char *rawPath = directInject ? argv[4] : argv[5];
-    unsigned long rate = band24((unsigned)channel) ? 0 : 4;
-    unsigned long count = 1, intervalMs = 0;
+    unsigned rate = band24(channel) ? 0u : 4u;
+    unsigned count = 1, intervalMs = 0;
     unsigned width = 20;
     int secondaryDir = 0;
     if (directInject) {
-      if (argc >= 6) {
-        if (argv[5][0] < '0' || argv[5][0] > '9') return 2;
-        rate = strtoul(argv[5], &end, 10);
-        if (*end || rate > 255) return 2;
-      }
-      if (argc >= 7) {
-        if (argv[6][0] < '0' || argv[6][0] > '9') return 2;
-        count = strtoul(argv[6], &end, 10);
-        if (*end || count > UINT_MAX) return 2;
-      }
-      if (argc >= 8) {
-        if (argv[7][0] < '0' || argv[7][0] > '9') return 2;
-        intervalMs = strtoul(argv[7], &end, 10);
-        if (*end || intervalMs > 3600000) return 2;
-      }
+      if (argc >= 6 && !parseU32Range(argv[5], 0, 255, &rate)) return 2;
+      if (argc >= 7 && !parseU32Range(argv[6], 0, UINT_MAX, &count)) return 2;
+      if (argc >= 8 && !parseU32Range(argv[7], 0, 3600000, &intervalMs)) return 2;
       if (argc >= 9) {
         if (!parseWidthSpec(argv[8], &width, &secondaryDir)) return 2;
       }
     } else {
-      if (argv[6][0] < '0' || argv[6][0] > '9') return 2;
-      rate = strtoul(argv[6], &end, 10);
-      if (*end || rate > 255) return 2;
-      if (argv[7][0] < '0' || argv[7][0] > '9') return 2;
-      count = strtoul(argv[7], &end, 10);
-      if (*end || count < 1 || count > UINT_MAX) return 2;
+      if (!parseU32Range(argv[6], 0, 255, &rate)) return 2;
+      if (!parseU32Range(argv[7], 1, UINT_MAX, &count)) return 2;
     }
     unsigned checkCenter, checkSub;
-    if (!capturePlanEx((unsigned)channel, width, secondaryDir, &checkCenter, &checkSub) ||
-        !validInjectionRate((unsigned)channel, width, (unsigned)rate)) return 2;
-    int fd = open(rawPath, O_RDONLY | O_NONBLOCK);
+    if (!capturePlanEx(channel, width, secondaryDir, &checkCenter, &checkSub) ||
+        !validInjectionRate(channel, width, rate)) return 2;
+    int fd = open(rawPath, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) { perror("raw frame"); return 2; }
     struct stat info;
     bool valid = !fstat(fd, &info) && S_ISREG(info.st_mode) &&
@@ -13712,9 +13864,7 @@ int main(int argc, char **argv) {
     // survey FILE CHANNELS SECONDS [WIDTH] -> map onto Monitor fields, output file "none" (no pcap).
     if (argc < 5 || argc > 6) return 2;
     surveying = true;
-    char *end; unsigned long s = strtoul(argv[4], &end, 10);
-    if (argv[4][0] < '0' || argv[4][0] > '9' || *end || s > UINT_MAX) return 2;
-    surveySeconds = (unsigned)s;
+    if (!parseU32Range(argv[4], 0, UINT_MAX, &surveySeconds)) return 2;
     if (argc == 6) {
       if (!parseWidthSpec(argv[5], &surveyWidth, &surveyDir)) return 2;
     }
@@ -13740,10 +13890,9 @@ int main(int argc, char **argv) {
     return 2;
   const char *monitorFilter = "";
   if (monitoring) {
-    char *end;
-    unsigned long seconds = strtoul(argv[4], &end, 10);
-    if (argv[4][0] < '0' || argv[4][0] > '9' || *end || seconds > UINT_MAX) return 2;
-    monitor.seconds = (unsigned)seconds;
+    unsigned seconds = 0;
+    if (!parseU32Range(argv[4], 0, UINT_MAX, &seconds)) return 2;
+    monitor.seconds = seconds;
     if (argc >= 7) monitorFilter = argv[6];
     if (argc == 8) {
       if (!parseWidthSpec(argv[7], &monitor.width, &monitor.secondaryDir)) return 2;
@@ -13785,12 +13934,11 @@ int main(int argc, char **argv) {
     }
   }
   if (tunnelMode && argc == 7) {
-    char *end;
-    unsigned long seconds = strtoul(argv[6], &end, 10);
+    unsigned seconds = 0;
     // The bench overloads the link on purpose; it must end before the 60 s ARP refresh.
-    if (!*argv[6] || *end || seconds < 1 || seconds > (tunnel.bench ? 10 : 3600)) return 2;
-    tunnel.seconds = (unsigned)seconds;
-    bench.durationUs = seconds * 1000000;
+    if (!parseU32Range(argv[6], 1, tunnel.bench ? 10 : 3600, &seconds)) return 2;
+    tunnel.seconds = seconds;
+    bench.durationUs = (uint64_t)seconds * 1000000;
   }
   if (tunnel.bench) tunnel.seconds = 0; // The generator thread ends the session.
   bool reconnectMode = tunnel.reuse || (argc == 5 && !strcmp(argv[1], "reconnect-test"));
@@ -13809,10 +13957,9 @@ int main(int argc, char **argv) {
   if (fwRateTest) htMcs = 0;
   if (htAutoTest) htMcs = 0;
   if (htTest && !fwRateTest && argc == 6) {
-    char *end;
-    unsigned long mcs = strtoul(argv[5], &end, 10);
-    if (!*argv[5] || *end || mcs > 7) return 2;
-    htMcs = (unsigned)mcs;
+    unsigned mcs = 0;
+    if (!parseU32Range(argv[5], 0, 7, &mcs)) return 2;
+    htMcs = mcs;
   }
   qosReportTest = argc == 5 && !strcmp(argv[1], "qos-report-test");
   qosTest = htTest || qosReportTest || (argc == 5 && !strcmp(argv[1], "qos-test"));
@@ -13822,8 +13969,8 @@ int main(int argc, char **argv) {
   apLocalMode = (argc == 5 || argc == 6) && !strcmp(argv[1], "ap-local");
   apShareMode = argc == 6 && !strcmp(argv[1], "ap-share-test");
   if (apShareMode) {
-    char *end; long fd = strtol(argv[5], &end, 10);
-    if (geteuid() == 0 || !*argv[5] || *end || fd < 3 || fd > INT_MAX) return 2;
+    unsigned fd = 0;
+    if (geteuid() == 0 || !parseU32Range(argv[5], 3, INT_MAX, &fd)) return 2;
     uid_t uid; gid_t gid; int type; socklen_t length = sizeof(type);
     struct timeval timeout = {.tv_sec=5};
     if (getpeereid((int)fd, &uid, &gid) || uid != 0 ||
@@ -13840,42 +13987,38 @@ int main(int argc, char **argv) {
   modesCfg.p2pScan = (argc == 3 || argc == 4) && !strcmp(argv[1], "p2p-scan");
   modesCfg.p2pGo = (argc == 5 || argc == 6) && !strcmp(argv[1], "p2p-go");
   if ((apLocalMode || modesCfg.p2pGo) && argc == 6) {
-    char *end; unsigned long s = strtoul(argv[5], &end, 10);
-    if (!*argv[5] || *end || s > 86400) return 2;
-    apCfg.seconds = (unsigned)s;
+    unsigned s = 0;
+    if (!parseU32Range(argv[5], 0, 86400, &s)) return 2;
+    apCfg.seconds = s;
   }
   if (modesCfg.ibss && argc == 6) {
-    char *end; unsigned long s = strtoul(argv[5], &end, 10);
-    if (!*argv[5] || *end || s > 86400) return 2;
-    modesCfg.seconds = (unsigned)s;
+    unsigned s = 0;
+    if (!parseU32Range(argv[5], 0, 86400, &s)) return 2;
+    modesCfg.seconds = s;
   }
   if (meshCfg.active && argc == 6) {
-    char *end; unsigned long s = strtoul(argv[5], &end, 10);
-    if (!*argv[5] || *end || s > 86400) return 2;
-    meshCfg.seconds = (unsigned)s;
+    unsigned s = 0;
+    if (!parseU32Range(argv[5], 0, 86400, &s)) return 2;
+    meshCfg.seconds = s;
   }
   if (modesCfg.p2pScan && argc == 4) {
-    char *end; unsigned long s = strtoul(argv[3], &end, 10);
-    if (!*argv[3] || *end || s < 1 || s > 3600) return 2;
-    modesCfg.seconds = (unsigned)s;
+    unsigned s = 0;
+    if (!parseU32Range(argv[3], 1, 3600, &s)) return 2;
+    modesCfg.seconds = s;
   }
   apTestMode = apShareMode || apLocalMode || modesCfg.p2pGo || (argc == 5 && !strcmp(argv[1], "ap-test"));
   bool karmaCmd = argc >= 2 && !strcmp(argv[1], "karma");
   if (karmaCmd) {
     if (argc < 4 || argc > 5) return 2;
-    char *end; unsigned long ch = strtoul(argv[3], &end, 10);
-    if (argv[3][0] < '0' || argv[3][0] > '9' || *end || !apChannel((unsigned)ch)) return 2;
-    unsigned long secs = 0;
-    if (argc == 5) {
-      secs = strtoul(argv[4], &end, 10);
-      if (argv[4][0] < '0' || argv[4][0] > '9' || *end || secs > 86400) return 2;
-    }
-    if (!karmaCfg.bssidSet) karmaDefaultBssid((unsigned)ch, karmaCfg.bssid);
-    unsigned rate = karmaCfg.rateSet ? karmaCfg.rate : (band24((unsigned)ch) ? 0u : 4u);
-    if (!validInjectionRate((unsigned)ch, 20, rate)) return 2;
+    unsigned ch = 0, secs = 0;
+    if (!parseU32Range(argv[3], 1, UINT_MAX, &ch) || !apChannel(ch)) return 2;
+    if (argc == 5 && !parseU32Range(argv[4], 0, 86400, &secs)) return 2;
+    if (!karmaCfg.bssidSet) karmaDefaultBssid(ch, karmaCfg.bssid);
+    unsigned rate = karmaCfg.rateSet ? karmaCfg.rate : (band24(ch) ? 0u : 4u);
+    if (!validInjectionRate(ch, 20, rate)) return 2;
     karmaCfg.active = true;
-    karmaCfg.channel = (unsigned)ch;
-    karmaCfg.seconds = (unsigned)secs;
+    karmaCfg.channel = ch;
+    karmaCfg.seconds = secs;
   }
   bool authenticate = apTestMode || repeaterCfg.active || dataMode || (argc == 5 && strcmp(argv[1], "wpa-test") == 0);
   txReportTest = argc == 5 && strcmp(argv[1], "tx-report-test") == 0;
@@ -13885,7 +14028,7 @@ int main(int argc, char **argv) {
   if (karmaCmd) {
     calibrationChannel = karmaCfg.channel;
   } else if (directInject) {
-    calibrationChannel = (unsigned)strtoul(argv[3], NULL, 10);
+    if (!parseU32Range(argv[3], 1, UINT_MAX, &calibrationChannel)) return 2;
   } else if (apTestMode && !strcmp(argv[4], "auto")) {
     apCfg.acsMode = true;
     calibrationChannel = 0;
@@ -13893,22 +14036,20 @@ int main(int argc, char **argv) {
     calibrationChannel = anqpChannel;
   } else if (repeaterCfg.active) {
     if (argc == 6) {
-      char *end;
-      unsigned long channel = strtoul(argv[5], &end, 10);
-      if (!argv[5][0] || argv[5][0] < '0' || argv[5][0] > '9' || *end || !repeaterChannelAllowed((unsigned)channel)) {
+      unsigned channel = 0;
+      if (!parseU32Range(argv[5], 1, UINT_MAX, &channel) || !repeaterChannelAllowed(channel)) {
         fputs("repeater: CHANNEL must be a legal non-DFS channel (1-13, 36-48, 149-165)\n", stderr);
         return 2;
       }
-      calibrationChannel = (unsigned)channel;
+      calibrationChannel = channel;
     }
   } else if (labMode) {
     calibrationChannel = labCfg.channel;
   } else if (calibrate && !(autoTest && !strcmp(argv[4], "auto"))) {
-    char *end;
-    unsigned long channel = strtoul(argv[4], &end, 10);
-    if (*end || !stationTxChannel((unsigned)channel) ||
-        ((apTestMode || modesCfg.ibss || meshCfg.active) && !apChannel((unsigned)channel))) return 2;
-    calibrationChannel = (unsigned)channel;
+    unsigned channel = 0;
+    if (!parseU32Range(argv[4], 1, UINT_MAX, &channel) || !stationTxChannel(channel) ||
+        ((apTestMode || modesCfg.ibss || meshCfg.active) && !apChannel(channel))) return 2;
+    calibrationChannel = channel;
     if (injecting) {
       uint8_t prepared[4096];
       if (!injectionFrame(prepared, injection.frame, injection.length, calibrationChannel,
@@ -14355,6 +14496,9 @@ done:
   forced_memzero(apPmk, sizeof(apPmk));
   activeApPmk = NULL;
   forced_memzero(&secCfg, sizeof(secCfg));
+  forced_memzero(&ppBaseSecCfg, sizeof(ppBaseSecCfg));
+  forced_memzero(ppCachedEapPassword, sizeof(ppCachedEapPassword));
+  ppCachedEapPasswordSet = false;
   forced_memzero(&ppActiveStore, sizeof(ppActiveStore));
   ppStoreLoaded = false;
   forced_memzero(&repeaterCfg, sizeof(repeaterCfg));

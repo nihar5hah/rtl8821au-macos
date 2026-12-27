@@ -7,6 +7,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -21,6 +22,21 @@ static int controlPeer = -1;
 static struct ClientEntry clients[MAX_CLIENTS];
 static volatile sig_atomic_t canceled;
 static void cancel(int signal) { (void)signal; canceled = 1; }
+
+static void installSignalHandlers(void) {
+  struct sigaction stopAction = {0};
+  stopAction.sa_handler = cancel;
+  sigemptyset(&stopAction.sa_mask);
+  stopAction.sa_flags = 0; // No SA_RESTART: poll()/recv() must wake promptly.
+  (void)sigaction(SIGINT, &stopAction, NULL);
+  (void)sigaction(SIGTERM, &stopAction, NULL);
+  (void)sigaction(SIGHUP, &stopAction, NULL);
+  struct sigaction ignore = {0};
+  ignore.sa_handler = SIG_IGN;
+  sigemptyset(&ignore.sa_mask);
+  ignore.sa_flags = 0;
+  (void)sigaction(SIGPIPE, &ignore, NULL);
+}
 
 static bool unicast(const uint8_t mac[6]) {
   return !(mac[0] & 1) && memcmp(mac, (uint8_t[6]){0}, 6);
@@ -106,22 +122,57 @@ static int readClient(int peer, int setupMs, int trialMs, uint8_t client[6]) {
   return recv(peer, client, 6, MSG_WAITALL) == 6 && unicast(client) ? 0 : -1;
 }
 
-static bool validSocketPath(const char *path, uid_t *owner) {
+static int parseSudoUid(const char *raw, uid_t *out) {
+  if (!raw || !out || *raw < '1' || *raw > '9') return -1;
+  errno = 0;
+  char *end = NULL;
+  unsigned long long parsed = strtoull(raw, &end, 10);
+  if (errno || !end || *end || parsed == 0 || parsed > (unsigned long long)UINT32_MAX) return -1;
+  uid_t uid = (uid_t)parsed;
+  if ((unsigned long long)uid != parsed) return -1;
+  *out = uid;
+  return 0;
+}
+
+static int openVerifiedSocketDir(const char *path, char *name, size_t nameSize, uid_t *owner) {
   struct sockaddr_un address;
   size_t length = path ? strlen(path) : 0;
-  if (!length || length >= sizeof(address.sun_path)) return false;
-  const char *slash = strrchr(path, '/');
-  if (!slash || slash == path) return false;
+  if (!length || length >= sizeof(address.sun_path)) return -1;
+  if (strncmp(path, "/tmp/t2u-", 9) != 0 || strstr(path, "..")) return -1;
+  const char *dirStart = path + 5;
+  const char *slash = strchr(dirStart, '/');
+  if (!slash || slash <= dirStart + 4) return -1;
+  const char *base = slash + 1;
+  if (!*base || strchr(base, '/') || !strcmp(base, ".")) return -1;
+  for (const unsigned char *p = (const unsigned char *)dirStart; *p; p++)
+    if (*p <= 0x20 || *p >= 0x7f) return -1;
   char parent[sizeof(address.sun_path)];
   size_t parentLength = (size_t)(slash - path);
   memcpy(parent, path, parentLength);
   parent[parentLength] = 0;
+  int dirFd = open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (dirFd < 0) return -1;
   struct stat dirInfo, info;
-  if (lstat(parent, &dirInfo) || !S_ISDIR(dirInfo.st_mode) ||
-      !dirInfo.st_uid || (dirInfo.st_mode & 077) ||
-      lstat(path, &info) || !S_ISSOCK(info.st_mode) ||
-      info.st_uid != dirInfo.st_uid || (info.st_mode & 077)) return false;
+  if (fstat(dirFd, &dirInfo) || !S_ISDIR(dirInfo.st_mode) ||
+      !dirInfo.st_uid || (dirInfo.st_mode & 0777) != 0700 ||
+      fstatat(dirFd, base, &info, AT_SYMLINK_NOFOLLOW) || !S_ISSOCK(info.st_mode) ||
+      info.st_uid != dirInfo.st_uid || (info.st_mode & 077)) {
+    close(dirFd);
+    return -1;
+  }
+  if (name && nameSize) {
+    size_t baseLength = strlen(base);
+    if (baseLength >= nameSize) { close(dirFd); return -1; }
+    memcpy(name, base, baseLength + 1);
+  }
   *owner = info.st_uid;
+  return dirFd;
+}
+
+static bool validSocketPath(const char *path, uid_t *owner) {
+  int dirFd = openVerifiedSocketDir(path, NULL, 0, owner);
+  if (dirFd < 0) return false;
+  close(dirFd);
   return true;
 }
 
@@ -334,53 +385,95 @@ static int selftest(void) {
   puts("PASS: broker multi-client table, IPv4/ARP/IPv6/multicast checks and client pinning protocol");
   char dirTemplate[] = "/tmp/t2u-socktest.XXXXXX";
   assert(mkdtemp(dirTemplate));
-  char sockPath[128], linkPath[128];
+  char sockPath[128], linkPath[128], dirLink[128], dirLinkSock[160];
+  char extraSlash[160], dotdotPath[160], spacePath[160];
   snprintf(sockPath, sizeof(sockPath), "%s/control", dirTemplate);
   snprintf(linkPath, sizeof(linkPath), "%s/link", dirTemplate);
+  snprintf(dirLink, sizeof(dirLink), "%s-l", dirTemplate);
+  snprintf(dirLinkSock, sizeof(dirLinkSock), "%s/control", dirLink);
+  snprintf(extraSlash, sizeof(extraSlash), "%s/sub/control", dirTemplate);
+  snprintf(dotdotPath, sizeof(dotdotPath), "%s/../t2u-x/control", dirTemplate);
+  snprintf(spacePath, sizeof(spacePath), "%s/bad name", dirTemplate);
   struct sockaddr_un addr = {.sun_family=AF_UNIX, .sun_len=sizeof(addr)};
   strcpy(addr.sun_path, sockPath);
   int ls = socket(AF_UNIX, SOCK_STREAM, 0);
   assert(ls >= 0 && !bind(ls, (struct sockaddr *)&addr, sizeof(addr)) && !chmod(sockPath, 0600));
   assert(!symlink(sockPath, linkPath));
-  uid_t owner = 0;
+  assert(!symlink(dirTemplate, dirLink));
+  uid_t owner = 0, parsedUid = 0;
   assert(validSocketPath(sockPath, &owner) && owner == geteuid());
   assert(!validSocketPath(linkPath, &owner));
+  assert(!validSocketPath(dirLinkSock, &owner));
   assert(!validSocketPath("relative", &owner));
+  assert(!validSocketPath("/tmp/other/control", &owner));
+  assert(!validSocketPath("/tmp/t2u-/control", &owner));
+  assert(!validSocketPath(extraSlash, &owner));
+  assert(!validSocketPath(dotdotPath, &owner));
+  assert(!validSocketPath(spacePath, &owner));
   assert(!chmod(dirTemplate, 0755) && !validSocketPath(sockPath, &owner));
   assert(!chmod(dirTemplate, 0700));
-  close(ls); unlink(linkPath); unlink(sockPath); rmdir(dirTemplate);
-  puts("PASS: socket parent directory permissions and symlink rejection");
+  assert(!parseSudoUid("501", &parsedUid) && parsedUid == 501);
+  assert(parseSudoUid("", &parsedUid) && parseSudoUid("0", &parsedUid) &&
+         parseSudoUid("0501", &parsedUid) && parseSudoUid("-1", &parsedUid) &&
+         parseSudoUid(" 501", &parsedUid) && parseSudoUid("+501", &parsedUid) &&
+         parseSudoUid("501x", &parsedUid) && parseSudoUid("99999999999999999", &parsedUid));
+  close(ls); unlink(dirLink); unlink(linkPath); unlink(sockPath); rmdir(dirTemplate);
+  installSignalHandlers();
+  canceled = 0;
+  assert(!raise(SIGINT) && canceled); canceled = 0;
+  assert(!raise(SIGTERM) && canceled); canceled = 0;
+  assert(!raise(SIGHUP) && canceled); canceled = 0;
+  assert(!raise(SIGPIPE));
+  puts("PASS: socket parent directory permissions, symlink/path/SUDO_UID rejection and signal handlers");
   return 0;
 }
 
 int main(int argc, char **argv) {
-  if (argc == 2 && !strcmp(argv[1], "selftest")) return selftest();
+  if (argc == 2 && !strcmp(argv[1], "selftest")) {
+    if (geteuid() == 0) return 2;
+    return selftest();
+  }
   bool enableIpv6 = true;
   if (argc == 3 && !strcmp(argv[2], "--no-ipv6")) { enableIpv6 = false; argc = 2; }
   if (argc != 2 || geteuid()) return 1;
-  signal(SIGPIPE, SIG_IGN); signal(SIGINT, cancel); signal(SIGTERM, cancel);
+  installSignalHandlers();
   uid_t owner = 0;
+  char sockName[sizeof(((struct sockaddr_un *)0)->sun_path)];
+  int dirFd = openVerifiedSocketDir(argv[1], sockName, sizeof(sockName), &owner);
+  if (dirFd < 0) return 1;
+  const char *sudoUid = getenv("SUDO_UID");
+  if (sudoUid) {
+    uid_t expected = 0;
+    if (parseSudoUid(sudoUid, &expected) || owner != expected) {
+      close(dirFd);
+      return 1;
+    }
+  }
   struct sockaddr_un address = {.sun_family=AF_UNIX, .sun_len=sizeof(address)};
-  if (!validSocketPath(argv[1], &owner)) return 1;
-  strcpy(address.sun_path, argv[1]);
+  strcpy(address.sun_path, sockName);
   controlPeer = socket(AF_UNIX, SOCK_STREAM, 0);
-  if (controlPeer < 0) return 1;
+  if (controlPeer < 0) { close(dirFd); return 1; }
   int result = 1;
   uid_t uid; gid_t gid;
   struct timeval timeout = {.tv_sec=5};
   uint8_t firstClient[6];
-  if (fcntl(controlPeer, F_SETFD, FD_CLOEXEC) ||
-      connect(controlPeer, (struct sockaddr *)&address, sizeof(address)) ||
+  if (fcntl(controlPeer, F_SETFD, FD_CLOEXEC) || fchdir(dirFd)) goto done;
+  int connRc = connect(controlPeer, (struct sockaddr *)&address, sizeof(address));
+  int chdirRc = chdir("/");
+  if (connRc || chdirRc ||
       getpeereid(controlPeer, &uid, &gid) || uid != owner ||
       setsockopt(controlPeer, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ||
       setsockopt(controlPeer, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) ||
       send(controlPeer, "5", 1, 0) != 1) goto done;
+  close(dirFd);
+  dirFd = -1;
   // Authorization occurs in the unprivileged AP; no network is created while idle.
   if (readClient(controlPeer, 180000, -1, firstClient) || !addClient(firstClient)) goto done;
   result = runVmnetSessionEx(brokerSession, 0, enableIpv6);
   // Acknowledges native stop only; launcher must verify host restoration.
   if (controlPeer < 0 || send(controlPeer, result ? "E" : "C", 1, 0) != 1) result = 1;
 done:
+  if (dirFd >= 0) close(dirFd);
   close(controlPeer);
   return result;
 }

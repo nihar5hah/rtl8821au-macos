@@ -31,6 +31,7 @@ a DSB are written with mode 0600 (O_NOFOLLOW | O_NONBLOCK + S_ISREG check).
 """
 
 import argparse
+import contextlib
 import errno
 import fcntl
 import json
@@ -39,6 +40,7 @@ import re
 import stat
 import struct
 import sys
+import tempfile
 
 BLOCK_SHB = 0x0A0D0D0A
 BLOCK_IDB = 0x00000001
@@ -93,6 +95,7 @@ PCAP_MAGICS = {
 MAX_PACKET_LEN = 4 * 1024 * 1024
 MAX_KEYLOG_BYTES = 4 * 1024 * 1024
 MAX_BLOCK_LEN = 16 * 1024 * 1024
+MAX_INSPECT_BLOCKS = 4096
 HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 WPA_PSK_RE = re.compile(r'^"wpa-psk","([0-9a-fA-F]{64})"$')
 # Matches quoted Wireshark UAT wpa-pwd line allowing \" or \\ escapes inside value.
@@ -114,6 +117,8 @@ def encode_options(options):
         return b""
     parts = []
     for code, value in options:
+        if len(value) > 0xFFFF:
+            raise ToolError(f"PCAPNG option {code} too long ({len(value)} > 65535 bytes)")
         parts.append(struct.pack("<HH", code, len(value)))
         parts.append(pad4(value))
     parts.append(struct.pack("<HH", OPT_ENDOFOPT, 0))
@@ -170,6 +175,55 @@ def build_epb(interface_id, ts_sec, ts_frac, is_ns, payload, orig_len=None):
         + pad4(payload)
     )
     return wrap_block(BLOCK_EPB, body)
+
+
+@contextlib.contextmanager
+def open_regular_output_atomic(path, mode):
+    """Write regular output atomically via temp file + os.replace to prevent input truncation."""
+    if not path or path == "-":
+        raise ToolError("invalid output file path")
+    if os.path.lexists(path):
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode):
+            raise ToolError(f"refusing symlink output path: {path}")
+        if not stat.S_ISREG(st.st_mode):
+            raise ToolError(f"refusing non-regular output path: {path}")
+    parent = os.path.dirname(os.path.abspath(path)) or "."
+    if not os.path.isdir(parent):
+        raise ToolError(f"parent directory does not exist: {parent}")
+    fd, tmp = tempfile.mkstemp(dir=parent, suffix=".tmp")
+    fh = None
+    try:
+        os.fchmod(fd, mode)
+        fh = os.fdopen(fd, "wb")
+        fd = -1
+        yield fh
+        fh.flush()
+        os.fsync(fh.fileno())
+        fh.close()
+        fh = None
+        if os.path.lexists(path):
+            st = os.lstat(path)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise ToolError(f"refusing non-regular output path: {path}")
+        os.replace(tmp, path)
+        tmp = None
+    finally:
+        if fh is not None:
+            try:
+                fh.close()
+            except OSError:
+                pass
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp is not None and os.path.lexists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def open_regular_output(path, mode):
@@ -370,9 +424,11 @@ def parse_options(data, endian):
 def inspect_pcapng(in_fh):
     """Parse and validate PCAPNG blocks. Never exposes raw DSB secret bytes."""
     blocks = []
+    block_count = 0
     endian = "<"
     shb_count = 0
     idb_count = 0
+    section_idb_id = 0
     dsb_count = 0
     epb_count = 0
     offset = 0
@@ -422,7 +478,7 @@ def inspect_pcapng(in_fh):
             )
 
         info = {
-            "index": len(blocks),
+            "index": block_count,
             "offset": offset,
             "type": f"0x{btype:08x}",
             "name": BLOCK_NAMES.get(btype, "UNKNOWN"),
@@ -431,6 +487,8 @@ def inspect_pcapng(in_fh):
 
         if btype == BLOCK_SHB:
             shb_count += 1
+            section_idb_id = 0
+            ts_meta = {}
             _, major, minor, sec_len = struct.unpack_from(endian + "IHHq", body, 0)
             opts = parse_options(body[16:], endian)
             info["endian"] = "little" if endian == "<" else "big"
@@ -447,7 +505,7 @@ def inspect_pcapng(in_fh):
             linktype, _res, snaplen = struct.unpack_from(endian + "HHI", body, 0)
             opts = parse_options(body[8:], endian)
             tsresol = 6
-            info["interface_id"] = idb_count
+            info["interface_id"] = section_idb_id
             info["linktype"] = linktype
             info["snaplen"] = snaplen
             for code, val in opts:
@@ -459,7 +517,8 @@ def inspect_pcapng(in_fh):
                     info["comment"] = val.decode("utf-8", errors="replace")
             info["tsresol"] = tsresol
             scale = 10 ** tsresol if (tsresol & 0x80) == 0 else 2 ** (tsresol & 0x7F)
-            ts_meta[idb_count] = (scale, tsresol)
+            ts_meta[section_idb_id] = (scale, tsresol)
+            section_idb_id += 1
             idb_count += 1
         elif btype == BLOCK_DSB:
             dsb_count += 1
@@ -504,7 +563,9 @@ def inspect_pcapng(in_fh):
             info["caplen"] = caplen
             info["origlen"] = origlen
 
-        blocks.append(info)
+        block_count += 1
+        if len(blocks) < MAX_INSPECT_BLOCKS:
+            blocks.append(info)
         offset += total_len
 
     if shb_count == 0:
@@ -513,7 +574,8 @@ def inspect_pcapng(in_fh):
     return {
         "valid": True,
         "bytes": offset,
-        "block_count": len(blocks),
+        "block_count": block_count,
+        "blocks_truncated": block_count > len(blocks),
         "shb_count": shb_count,
         "idb_count": idb_count,
         "dsb_count": dsb_count,
@@ -562,9 +624,11 @@ def main(argv=None):
                         if "userappl" in b:
                             extra += f" userappl={b['userappl']!r}"
                     elif b["name"] == "IDB":
+                        resol = b["tsresol"]
+                        resol_str = f"2^-{resol & 0x7F}" if (resol & 0x80) else f"10^-{resol}"
                         extra = (
                             f" linktype={b['linktype']} snaplen={b['snaplen']} "
-                            f"tsresol=10^-{b['tsresol']}"
+                            f"tsresol={resol_str}"
                         )
                     elif b["name"] == "DSB":
                         extra = (
@@ -596,7 +660,7 @@ def main(argv=None):
             in_fh = in_ctx
 
         try:
-            with open_regular_output(args.output, out_mode) as out_fh:
+            with open_regular_output_atomic(args.output, out_mode) as out_fh:
                 stats = convert_pcap_to_pcapng(
                     in_fh,
                     out_fh,

@@ -87,14 +87,16 @@ class TestBuilders(unittest.TestCase):
         self.assertEqual(b"".join(bodies), payload)
 
     def test_ampdu_delimiter_crc8_and_padding(self):
-        # CRC-8 known vector: poly 0x07, init 0xFF, no xor for b"\x00\x00\x00" -> 0xFF?
-        # Verify independent bitwise computation and round-trip parse + alignment.
-        for length in (0, 1, 4, 26, 255, 16383):
+        # IEEE 802.11-2020 §9.7.3.2 delimiter: bits 4..15 LE length, CRC-8 byte 2, sig 0x4E byte 3.
+        for length in (0, 1, 4, 26, 255, 4095):
             delim = frag.build_ampdu_delimiter(length)
             self.assertEqual(len(delim), 4)
-            self.assertEqual(delim[0], 0)
-            self.assertEqual(delim[1] | ((delim[2] & 0x3F) << 8), length)
-            self.assertEqual(delim[3], frag.ampdu_crc8(delim[:3]))
+            self.assertEqual(delim[0] & 0x0F, 0)
+            self.assertEqual(struct.unpack_from("<H", delim, 0)[0] >> 4, length)
+            self.assertEqual(delim[2], frag.ampdu_crc8(delim[:2]))
+            self.assertEqual(delim[3], 0x4E)
+        with self.assertRaises(ValueError):
+            frag.build_ampdu_delimiter(4096)
 
         mpdus = [
             frag.build_fragment_mpdu(b"x" * 11, 1, 0, False, A1, A2, A3),
@@ -108,14 +110,19 @@ class TestBuilders(unittest.TestCase):
         parsed, errs = frag.parse_ampdu(agg)
         self.assertEqual(errs, [])
         self.assertEqual(parsed, mpdus)
+        bad_sig = bytearray(agg)
+        bad_sig[3] = 0x00
+        _, sig_errs = frag.parse_ampdu(bytes(bad_sig))
+        self.assertTrue(any("signature" in e for e in sig_errs))
 
-        # Reference CRC-8 bitwise cross-check on arbitrary byte sequence.
+        # Reference IEEE 802.11 LSB-first CRC-8 cross-check (reflected 0xE0, init 0xFF, xor 0xFF).
         ref = 0xFF
-        for byte in b"\x01\x23\x45":
+        for byte in b"\x00\x00":
             ref ^= byte
             for _ in range(8):
-                ref = ((ref << 1) ^ 0x07) & 0xFF if (ref & 0x80) else ((ref << 1) & 0xFF)
-        self.assertEqual(frag.ampdu_crc8(b"\x01\x23\x45"), ref)
+                ref = ((ref >> 1) ^ 0xE0) & 0xFF if (ref & 1) else (ref >> 1)
+        self.assertEqual(frag.ampdu_crc8(b"\x00\x00"), ref ^ 0xFF)
+        self.assertEqual(frag.ampdu_crc8(b"\x00\x00"), 0x14)
 
     def test_amsdu_subframe_padding_and_parse(self):
         # Header 14B + payload len 3 = 17B -> 3B pad for non-last subframe.
@@ -257,6 +264,34 @@ class TestAnalyzer(unittest.TestCase):
             finally:
                 os.umask(prev)
             self.assertEqual(stat.S_IMODE(out_dir.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((out_dir / "manifest.json").stat().st_mode), 0o600)
+
+            # Symlink output directory is refused without chmodding the target.
+            target_dir = td / "real-out"
+            target_dir.mkdir(mode=0o755)
+            os.chmod(target_dir, 0o755)
+            sym_dir = td / "sym-out"
+            sym_dir.symlink_to(target_dir)
+            with self.assertRaises(frag.FragError):
+                frag.build_test_set(str(sym_dir), count=1)
+            self.assertEqual(stat.S_IMODE(target_dir.stat().st_mode), 0o755)
+
+            # Duration supports 15 bits (0x7FFF), not just 14 bits.
+            f_dur = frag.build_fragment_mpdu(b"ab", 1, 0, False, A1, A2, A3, duration=0x7FFF)
+            self.assertEqual(struct.unpack_from("<H", f_dur, 2)[0], 0x7FFF)
+
+            # High-word garbage in PCAP linktype is rejected (no &= 0xFFFF masking).
+            bad_lt = struct.pack("<IHHIIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 0x0001007F)
+            bad_pcap = td / "bad-lt.pcap"
+            bad_pcap.write_bytes(bad_lt)
+            self.assertEqual(run_tool("analyze", str(bad_pcap)).returncode, 2)
+
+            # --json-out writes mode 0600.
+            ok_pcap = td / "ok.pcap"
+            ok_pcap.write_bytes(make_pcap([f_dur]))
+            rep_out = td / "rep.json"
+            self.assertEqual(run_tool("analyze", str(ok_pcap), "--json-out", str(rep_out)).returncode, 0)
+            self.assertEqual(stat.S_IMODE(rep_out.stat().st_mode), 0o600)
 
 
 if __name__ == "__main__":

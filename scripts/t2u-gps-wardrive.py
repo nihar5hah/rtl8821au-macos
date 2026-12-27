@@ -17,6 +17,7 @@ import csv
 import errno
 import fcntl
 import json
+import math
 import os
 import re
 import socket
@@ -122,12 +123,18 @@ def _parse_lat_lon(raw, hemi, is_lat):
     deg_digits = 2 if is_lat else 3
     if len(raw) < deg_digits + 2:
         return None
+    deg_part = raw[:deg_digits]
+    min_part = raw[deg_digits:]
+    if not (deg_part.isascii() and deg_part.isdigit()):
+        return None
+    if min_part != min_part.strip() or min_part.startswith(("+", "-")):
+        return None
     try:
-        deg = int(raw[:deg_digits])
-        minutes = float(raw[deg_digits:])
+        deg = int(deg_part)
+        minutes = float(min_part)
     except ValueError:
         return None
-    if minutes < 0 or minutes >= 60:
+    if not math.isfinite(minutes) or minutes < 0 or minutes >= 60:
         return None
     dec = deg + minutes / 60.0
     if is_lat:
@@ -180,9 +187,13 @@ def parse_nmea_sentence(line):
             hdop = float(parts[8]) if parts[8] else None
         except ValueError:
             hdop = None
+        if hdop is not None and (not math.isfinite(hdop) or hdop < 0):
+            hdop = None
         try:
             alt_m = float(parts[9]) if parts[9] else None
         except ValueError:
+            alt_m = None
+        if alt_m is not None and not math.isfinite(alt_m):
             alt_m = None
         return {
             "sentence": stype,
@@ -326,6 +337,12 @@ def open_serial_nmea(path, baud):
         cur_flags = fcntl.fcntl(fd, fcntl.F_GETFL)
         fcntl.fcntl(fd, fcntl.F_SETFL, cur_flags & ~os.O_NONBLOCK)
         return os.fdopen(fd, "r", encoding="ascii", errors="replace")
+    except termios.error as exc:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise WardriveError(f"cannot configure serial device {path}: {exc}")
     except Exception:
         try:
             os.close(fd)
@@ -433,7 +450,7 @@ def security_to_wigle_auth(security, privacy=None):
         return "[ESS]"
     if sec == "OWE":
         return "[OWE-CCMP][ESS]"
-    if sec == "WPA3-SAE":
+    if sec == "WPA3-SAE" or sec.startswith("WPA3-SAE "):
         return "[WPA3-SAE-CCMP][ESS]"
     if sec in ("WPA2/WPA3", "WPA2/WPA3 Transition"):
         return "[WPA2-PSK-CCMP][WPA3-SAE-CCMP][ESS]"
@@ -451,7 +468,7 @@ def security_to_wigle_auth(security, privacy=None):
 def _extract_rssi(obj):
     for key in ("signal_dbm", "rssi_dbm", "rssi"):
         val = obj.get(key)
-        if isinstance(val, (int, float)) and not isinstance(val, bool):
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
             return int(val)
     return None
 
@@ -506,12 +523,12 @@ def process_ndjson(in_fh, tracker):
 
         entry = {
             "bssid": bssid_norm,
-            "ssid": str(obj.get("ssid", "")),
+            "ssid": "" if obj.get("ssid") is None else str(obj.get("ssid")),
             "channel": obj.get("channel"),
             "signal_dbm": rssi,
             "privacy": obj.get("privacy"),
-            "security": str(obj.get("security", "")),
-            "pmf": str(obj.get("pmf", "")),
+            "security": "" if obj.get("security") is None else str(obj.get("security")),
+            "pmf": "" if obj.get("pmf") is None else str(obj.get("pmf")),
             "ht": obj.get("ht"),
             "vht": obj.get("vht"),
             "wmm": obj.get("wmm"),
@@ -636,6 +653,8 @@ def main(argv=None):
     ready_event = threading.Event()
     reader_thread = None
     try:
+        if not math.isfinite(args.wait_fix) or args.wait_fix < 0:
+            raise WardriveError("--wait-fix must be finite and >= 0")
         if args.nmea:
             load_nmea_file(args.nmea, tracker)
         elif args.nmea_tcp:
@@ -669,8 +688,9 @@ def main(argv=None):
                 if fd >= 0:
                     os.close(fd)
 
-        stats["nmea_valid"] = tracker.valid_sentences
-        stats["nmea_invalid"] = tracker.invalid_sentences
+        with tracker._lock:
+            stats["nmea_valid"] = tracker.valid_sentences
+            stats["nmea_invalid"] = tracker.invalid_sentences
 
         if args.geojson:
             geojson = build_geojson(aps)
@@ -683,7 +703,7 @@ def main(argv=None):
 
         if not args.geojson and not args.wigle_csv:
             print(json.dumps(build_geojson(aps), indent=2))
-        elif args.stats:
+        if args.stats:
             print(json.dumps(stats), file=sys.stderr)
         return 0
     except WardriveError as exc:

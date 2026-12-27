@@ -47,11 +47,11 @@ static bool kvrFcsOk(const uint8_t *frame, size_t lengthWithFcs) {
 }
 
 static bool kvrOpClassBand(uint8_t opClass, bool *is24) {
-  if ((opClass >= 1 && opClass <= 5) || (opClass >= 81 && opClass <= 84)) {
+  if (opClass >= 81 && opClass <= 84) {
     *is24 = true;
     return true;
   }
-  if (opClass >= 115 && opClass <= 130) {
+  if ((opClass >= 1 && opClass <= 5) || (opClass >= 115 && opClass <= 130)) {
     *is24 = false;
     return true;
   }
@@ -196,6 +196,19 @@ int kvrSelectRoamTarget(const uint8_t currentBssid[6],
 
 static void kvrPrintMac(const uint8_t mac[6]);
 
+static void kvrPrintJsonString(const char *s) {
+  putchar('"');
+  for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+    if (*p == '"' || *p == '\\') printf("\\%c", *p);
+    else if (*p == '\n') fputs("\\n", stdout);
+    else if (*p == '\r') fputs("\\r", stdout);
+    else if (*p == '\t') fputs("\\t", stdout);
+    else if (*p < 0x20 || *p >= 0x7f) printf("\\u%04x", *p);
+    else putchar((int)*p);
+  }
+  putchar('"');
+}
+
 void kvrPrintRoamCandidateJson(const struct RoamCandidate *c, int score,
                                int currentRssiDbm, const char *reason) {
   if (!c) return;
@@ -203,7 +216,7 @@ void kvrPrintRoamCandidateJson(const struct RoamCandidate *c, int score,
   kvrPrintMac(c->bssid);
   printf("\",\"channel\":%u,\"width\":%u,\"rssi_dbm\":%d,\"has_signal\":%s,"
          "\"btm_pref\":%d,\"from_btm\":%s,\"preferred\":%s,\"abridged\":%s,"
-         "\"score\":%d,\"current_rssi_dbm\":%d,\"reason\":\"%s\"}\n",
+         "\"score\":%d,\"current_rssi_dbm\":%d,\"reason\":",
          (unsigned)c->channel, (unsigned)c->width,
          c->hasSignal ? (int)c->rssiDbm : -100,
          c->hasSignal ? "true" : "false",
@@ -211,7 +224,9 @@ void kvrPrintRoamCandidateJson(const struct RoamCandidate *c, int score,
          c->fromBtm ? "true" : "false",
          c->preferred ? "true" : "false",
          c->abridged ? "true" : "false",
-         score, currentRssiDbm, reason ? reason : "roam");
+         score, currentRssiDbm);
+  kvrPrintJsonString(reason ? reason : "roam");
+  fputs("}\n", stdout);
 }
 
 // Parse unprotected Neighbor Report Response (category 5, action 5) IEs.
@@ -219,8 +234,9 @@ static bool kvrActionHeaderOk(const uint8_t *frame, size_t lengthWithFcs,
                               const uint8_t own[6], const uint8_t bssid[6],
                               uint8_t category, uint8_t action) {
   if (!frame || !own || !bssid || lengthWithFcs < 24 + 2 + 4) return false;
-  if (frame[0] != 0xd0 || (frame[1] & 0x40)) return false;
-  if (memcmp(frame + 4, own, 6) || memcmp(frame + 10, bssid, 6)) return false;
+  if (frame[0] != 0xd0 || (frame[1] & 0xc7) != 0 || (frame[22] & 15) != 0) return false;
+  if (memcmp(frame + 4, own, 6) || memcmp(frame + 10, bssid, 6) ||
+      memcmp(frame + 16, bssid, 6)) return false;
   if (!kvrFcsOk(frame, lengthWithFcs)) return false;
   return frame[24] == category && frame[25] == action;
 }
@@ -409,6 +425,12 @@ int kvrSelftest(void) {
   KVR_TEST_CHECK(kvrParseNeighborIe(cleanIe, 13, &ni) == 1 && !ni.inconsistent);
   cleanIe[10] = 130; cleanIe[11] = 11;
   KVR_TEST_CHECK(kvrParseNeighborIe(cleanIe, 13, &ni) == 1 && ni.inconsistent);
+  for (uint8_t oc = 1; oc <= 5; oc++) {
+    cleanIe[10] = oc; cleanIe[11] = 36;
+    KVR_TEST_CHECK(kvrParseNeighborIe(cleanIe, 13, &ni) == 1 && !ni.inconsistent);
+    cleanIe[11] = 6;
+    KVR_TEST_CHECK(kvrParseNeighborIe(cleanIe, 13, &ni) == 1 && ni.inconsistent);
+  }
   puts("PASS: kvr Neighbor Report IE fixed fields, bounds and band consistency");
 
   uint8_t body[2048], frame[2200];
@@ -450,6 +472,25 @@ int kvrSelftest(void) {
     frame[1] |= 0x40;
     KVR_TEST_CHECK(kvrParseNeighborFrame(frame, flen, own, ap, out, &truncated) == 0);
     frame[1] &= ~0x40;
+    {
+      uint8_t badBits[] = {0x01, 0x02, 0x04, 0x80};
+      for (unsigned bi = 0; bi < sizeof(badBits); bi++) {
+        frame[1] |= badBits[bi];
+        uint32_t crc = (uint32_t)crc32(0, frame, (uInt)(flen - 4));
+        WPA_PUT_LE32(frame + flen - 4, crc);
+        KVR_TEST_CHECK(kvrParseNeighborFrame(frame, flen, own, ap, out, &truncated) == 0);
+        frame[1] &= (uint8_t)~badBits[bi];
+      }
+      frame[22] |= 0x01;
+      WPA_PUT_LE32(frame + flen - 4, (uint32_t)crc32(0, frame, (uInt)(flen - 4)));
+      KVR_TEST_CHECK(kvrParseNeighborFrame(frame, flen, own, ap, out, &truncated) == 0);
+      frame[22] &= 0xf0;
+      frame[16] ^= 0x02;
+      WPA_PUT_LE32(frame + flen - 4, (uint32_t)crc32(0, frame, (uInt)(flen - 4)));
+      KVR_TEST_CHECK(kvrParseNeighborFrame(frame, flen, own, ap, out, &truncated) == 0);
+      frame[16] ^= 0x02;
+      WPA_PUT_LE32(frame + flen - 4, (uint32_t)crc32(0, frame, (uInt)(flen - 4)));
+    }
     frame[24] = WLAN_ACTION_WNM;
     KVR_TEST_CHECK(kvrParseNeighborFrame(frame, flen, own, ap, out, &truncated) == 0);
     frame[24] = WLAN_ACTION_RADIO_MEASUREMENT;

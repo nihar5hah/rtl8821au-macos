@@ -213,7 +213,10 @@ static bool tkipCountermeasuresBlocked(uint64_t nowMs) {
 // 60s countermeasures (disconnect/deauth + lockout) on a second failure within 60,000 ms.
 static bool tkipHandleMicFailure(struct WpaSession *w, bool pairwise, uint64_t nowMs) {
   if (!w || !w->wpa1 || w->state == WPA_DISCONNECTED) return false;
-  if (w->sm) wpa_sm_key_request(w->sm, 1, pairwise ? 1 : 0);
+  if (w->sm) {
+    if (!w->pendingLength) wpa_sm_key_request(w->sm, 1, pairwise ? 1 : 0);
+    else w->tkipMicFailQueuedMask |= (uint8_t)(pairwise ? 2u : 1u);
+  }
   if (w->tkipMicFailValid &&
       (nowMs == UINT64_MAX || nowMs < w->tkipMicFailMs || nowMs - w->tkipMicFailMs <= 60000u)) {
     uint64_t until = (nowMs == UINT64_MAX || nowMs > UINT64_MAX - 60000u)
@@ -350,7 +353,9 @@ static int tkipSetKey(struct WpaSession *w, enum wpa_alg alg, const uint8_t *add
   if (pairwise && w->keySet[slot]) {
     forced_memzero(&w->previousPairwise, sizeof(w->previousPairwise));
     memcpy(w->previousPairwise.key, w->keys[slot], 16);
+    memcpy(w->previousPairwise.tkipRxMic, w->tkipRxMic[slot], 8);
     memcpy(w->previousPairwise.rxPn, w->rxPn[slot], sizeof(w->rxPn[slot]));
+    w->previousPairwise.cipher = w->keyCipher[slot];
     w->previousPairwise.installedAt = now;
     w->previousPairwise.valid = true;
   }
@@ -477,35 +482,60 @@ static size_t tkipDecrypt(struct WpaSession *w, const uint8_t *frame, size_t len
   unsigned tid = qos ? (frame[24] & 15u) : 16u;
   uint64_t tsc = (uint64_t)iv[2] | ((uint64_t)iv[0] << 8) | ((uint64_t)iv[4] << 16) |
                  ((uint64_t)iv[5] << 24) | ((uint64_t)iv[6] << 32) | ((uint64_t)iv[7] << 40);
-  if (!tsc || tsc <= w->rxPn[slot][tid]) return 0;
+  if (!tsc) return 0;
   size_t payloadLen = length - header - 24u;
   if (!payloadLen || payloadLen > 4084u) return 0;
 
   uint8_t scratch[4096], rc4key[16], calcMic[8], icvBytes[4];
   uint16_t ttak[5];
   size_t result = 0;
-  memcpy(scratch, iv + 8, payloadLen + 12u);
-  tkipPhase1(ttak, w->keys[slot], frame + 10, (uint32_t)(tsc >> 16));
-  tkipPhase2(rc4key, w->keys[slot], ttak, (uint16_t)(tsc & 0xffffu));
-  tkipRc4(rc4key, scratch, payloadLen + 12u);
-
-  uint32_t calcIcv = (uint32_t)crc32(0, scratch, (uInt)(payloadLen + 8u));
-  WPA_PUT_LE32(icvBytes, calcIcv);
-  if (!tkipConstEq(icvBytes, scratch + payloadLen + 8u, 4u)) goto out;
-
+  bool primaryMicFailed = false;
   uint8_t prio = qos ? (uint8_t)(frame[24] & 7u) : 0;
-  michaelMicFrame(w->tkipRxMic[slot], frame + 4, frame + 16, prio, scratch, payloadLen, calcMic);
-  if (!tkipConstEq(calcMic, scratch + payloadLen, 8u)) {
-    (void)tkipHandleMicFailure(w, !group, nowMs);
-    goto out;
+  if (tsc > w->rxPn[slot][tid]) {
+    memcpy(scratch, iv + 8, payloadLen + 12u);
+    tkipPhase1(ttak, w->keys[slot], frame + 10, (uint32_t)(tsc >> 16));
+    tkipPhase2(rc4key, w->keys[slot], ttak, (uint16_t)(tsc & 0xffffu));
+    tkipRc4(rc4key, scratch, payloadLen + 12u);
+    uint32_t calcIcv = (uint32_t)crc32(0, scratch, (uInt)(payloadLen + 8u));
+    WPA_PUT_LE32(icvBytes, calcIcv);
+    if (tkipConstEq(icvBytes, scratch + payloadLen + 8u, 4u)) {
+      michaelMicFrame(w->tkipRxMic[slot], frame + 4, frame + 16, prio, scratch, payloadLen, calcMic);
+      if (tkipConstEq(calcMic, scratch + payloadLen, 8u)) {
+        w->rxPn[slot][tid] = tsc;
+        if (!group) forced_memzero(&w->previousPairwise, sizeof(w->previousPairwise));
+        rxFragClearMatch(&w->rxFrag, frame + 10, frame + 4, (uint8_t)tid,
+                         (uint16_t)(WPA_GET_LE16(frame + 22) >> 4));
+        memcpy(plain, scratch, payloadLen);
+        result = payloadLen;
+        goto out;
+      }
+      primaryMicFailed = true;
+    }
   }
-
-  w->rxPn[slot][tid] = tsc;
-  if (!group) forced_memzero(&w->previousPairwise, sizeof(w->previousPairwise));
-  rxFragClearMatch(&w->rxFrag, frame + 10, frame + 4, (uint8_t)tid,
-                   (uint16_t)(WPA_GET_LE16(frame + 22) >> 4));
-  memcpy(plain, scratch, payloadLen);
-  result = payloadLen;
+  if (!group && previousPairwiseAlive(w, nowMs) &&
+      w->previousPairwise.cipher == WPA_CIPHER_TKIP &&
+      tsc > w->previousPairwise.rxPn[tid]) {
+    memcpy(scratch, iv + 8, payloadLen + 12u);
+    tkipPhase1(ttak, w->previousPairwise.key, frame + 10, (uint32_t)(tsc >> 16));
+    tkipPhase2(rc4key, w->previousPairwise.key, ttak, (uint16_t)(tsc & 0xffffu));
+    tkipRc4(rc4key, scratch, payloadLen + 12u);
+    uint32_t calcIcv = (uint32_t)crc32(0, scratch, (uInt)(payloadLen + 8u));
+    WPA_PUT_LE32(icvBytes, calcIcv);
+    if (tkipConstEq(icvBytes, scratch + payloadLen + 8u, 4u)) {
+      michaelMicFrame(w->previousPairwise.tkipRxMic, frame + 4, frame + 16, prio,
+                      scratch, payloadLen, calcMic);
+      if (tkipConstEq(calcMic, scratch + payloadLen, 8u)) {
+        w->previousPairwise.rxPn[tid] = tsc;
+        rxFragClearMatch(&w->rxFrag, frame + 10, frame + 4, (uint8_t)tid,
+                         (uint16_t)(WPA_GET_LE16(frame + 22) >> 4));
+        memcpy(plain, scratch, payloadLen);
+        result = payloadLen;
+        goto out;
+      }
+      primaryMicFailed = true;
+    }
+  }
+  if (primaryMicFailed) (void)tkipHandleMicFailure(w, !group, nowMs);
 out:
   forced_memzero(scratch, payloadLen + 12u);
   forced_memzero(ttak, sizeof(ttak));
@@ -731,6 +761,29 @@ static int tkipSelftest(void) {
   forced_memzero(&sta.previousPairwise, sizeof(sta.previousPairwise));
   sta.keySet[4] = false;
   TKIP_CHECK(tkipSetKey(&sta, WPA_ALG_TKIP, bssid, 0, zeroRsc, 6, ptk32, 32, KEY_FLAG_PAIRWISE_RX_TX) == 0);
+  // Rekey overlap: late frame under old key decrypts via previousPairwise.tkipRxMic.
+  {
+    uint8_t oldWire[4096], oldPlain[4096];
+    const uint8_t ovPay[] = {0xaa,0xaa,3,0,0,0,8,0,0x45,0,0,28,9,8,7,6,5,4,3,2};
+    size_t ovN = tkipEncryptWithSlot(&apSide, 4u, 0u, own, bssid, bssid, own, bssid,
+                                     0x02u, ovPay, sizeof(ovPay), -1, oldWire, 42);
+    size_t ovMpdu = ovN - 40;
+    memmove(oldWire, oldWire + 40, ovMpdu);
+    WPA_PUT_LE32(oldWire + ovMpdu, (uint32_t)crc32(0, oldWire, (uInt)ovMpdu));
+    uint8_t rekeyPtk[32];
+    memcpy(rekeyPtk, ptk32, 32);
+    rekeyPtk[0] ^= 0x55; rekeyPtk[24] ^= 0xaa;
+    TKIP_CHECK(tkipSetKey(&sta, WPA_ALG_TKIP, bssid, 0, zeroRsc, 6, rekeyPtk, 32,
+                          KEY_FLAG_PAIRWISE_RX_TX) == 0);
+    TKIP_CHECK(sta.previousPairwise.valid && sta.previousPairwise.cipher == WPA_CIPHER_TKIP);
+    TKIP_CHECK(tkipDecrypt(&sta, oldWire, ovMpdu + 4, oldPlain) == sizeof(ovPay));
+    TKIP_CHECK(!memcmp(oldPlain, ovPay, sizeof(ovPay)));
+    TKIP_CHECK(tkipDecrypt(&sta, oldWire, ovMpdu + 4, oldPlain) == 0); // replay rejected
+    // Restore original ptk32 cleanly.
+    forced_memzero(&sta.previousPairwise, sizeof(sta.previousPairwise));
+    sta.keySet[4] = false;
+    TKIP_CHECK(tkipSetKey(&sta, WPA_ALG_TKIP, bssid, 0, zeroRsc, 6, ptk32, 32, KEY_FLAG_PAIRWISE_RX_TX) == 0);
+  }
 
   // Unicast STA TX (non-QoS) and AP->STA RX (non-QoS + QoS TID 0 and TID 5).
   static const uint8_t payload[] = {0xaa,0xaa,3,0,0,0,8,0,0x45,0,0,28,1,2,3,4,5,6,7,8};

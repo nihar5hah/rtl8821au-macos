@@ -183,12 +183,13 @@ static bool decodeRa(const uint8_t *snap, size_t length, struct RaInfo *out) {
     } else if (optType == 5 && optLen == 8) {
       uint32_t m = WPA_GET_BE32(icmp + off + 4);
       if (m >= 1280 && m <= 1500) out->mtu = m;
-    } else if (optType == 25 && optLen >= 24 && WPA_GET_BE32(icmp + off + 4) > 0) {
+    } else if (optType == 25 && optLen >= 24 && ((optLen - 8) % 16) == 0 &&
+               WPA_GET_BE32(icmp + off + 4) > 0) {
       for (size_t d = 8; d + 16 <= optLen && out->dnsCount < 2; d += 16) {
         struct in6_addr cand;
         memcpy(cand.s6_addr, icmp + off + d, 16);
         if (!IN6_IS_ADDR_UNSPECIFIED(&cand) && !IN6_IS_ADDR_LOOPBACK(&cand) &&
-            !IN6_IS_ADDR_MULTICAST(&cand))
+            !IN6_IS_ADDR_MULTICAST(&cand) && !IN6_IS_ADDR_V4MAPPED(&cand))
           out->dns[out->dnsCount++] = cand;
       }
     }
@@ -361,6 +362,31 @@ static int ipv6Selftest(void) {
   V6_CHECK(!memcmp(&info.dns[0], &d1, 16) && !memcmp(&info.dns[1], &d2, 16));
   // Bad hop-limit must fail.
   ip[7] = 64; V6_CHECK(!decodeRa(ra, 48 + payLen, &info)); ip[7] = 255;
+
+  // IPv4-mapped IPv6 RDNSS must be ignored; valid entry still parsed.
+  struct in6_addr v4m;
+  inet_pton(AF_INET6, "::ffff:1.2.3.4", &v4m);
+  memcpy(icmp + o + 8, v4m.s6_addr, 16);
+  memcpy(icmp + o + 24, d1.s6_addr, 16);
+  WPA_PUT_BE16(icmp + 2, 0);
+  WPA_PUT_BE16(icmp + 2, icmp6Checksum(&peerLl, &allNodes, icmp, payLen));
+  V6_CHECK(decodeRa(ra, 48 + payLen, &info) && info.dnsCount == 1 &&
+           !memcmp(&info.dns[0], &d1, 16));
+  // Malformed RDNSS option length ((32 - 8) % 16 != 0) must be ignored.
+  size_t badPayLen = 16 + 8 + 32 + 8 + 32;
+  WPA_PUT_BE16(ip + 4, (uint16_t)badPayLen);
+  icmp[o + 1] = 4; // 32 bytes
+  WPA_PUT_BE16(icmp + 2, 0);
+  WPA_PUT_BE16(icmp + 2, icmp6Checksum(&peerLl, &allNodes, icmp, badPayLen));
+  V6_CHECK(decodeRa(ra, 48 + badPayLen, &info) && info.dnsCount == 0);
+  // Restore original RA bytes for downstream checks.
+  WPA_PUT_BE16(ip + 4, (uint16_t)payLen);
+  icmp[o + 1] = 5;
+  memcpy(icmp + o + 8, d1.s6_addr, 16);
+  memcpy(icmp + o + 24, d2.s6_addr, 16);
+  WPA_PUT_BE16(icmp + 2, 0);
+  WPA_PUT_BE16(icmp + 2, icmp6Checksum(&peerLl, &allNodes, icmp, payLen));
+  V6_CHECK(decodeRa(ra, 48 + payLen, &info) && info.dnsCount == 2);
 
   // Global EUI-64 + Darwin utun AF_INET6=30 outbound/inbound framing.
   eui64Global(info.prefix, mac, &v6.global6);

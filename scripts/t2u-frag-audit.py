@@ -3,8 +3,9 @@
 
 Stdlib-only. Pure builders produce fragmented 802.11 Data/QoS Data MPDUs (More
 Fragments FC bit 0x0400 in LE16 Frame Control, 12-bit sequence + 4-bit fragment
-number in Sequence Control), A-MPDU aggregates (4-byte delimiters with CRC-8
-poly 0x07 / init 0xFF / no final XOR and 4-byte alignment padding) and A-MSDU
+number in Sequence Control), A-MPDU aggregates (4-byte IEEE 802.11-2020 §9.7.3.2
+delimiters: 12-bit LE length in bits 4..15, CRC-8 poly 0x07 reflected 0xE0 / init
+0xFF / final XOR 0xFF, signature 0x4E, and 4-byte alignment padding) and A-MSDU
 subframe payloads (14-byte DA/SA/Length header + 4-byte subframe alignment
 padding except the last subframe).
 
@@ -30,6 +31,7 @@ import sys
 MAX_INCL_LEN = 4 * 1024 * 1024
 MAX_FRAME_SIZE = 4056
 MAX_ACTIVE_REASSEMBLY = 8192
+MAX_PROTECTED_TAS = 8192
 MAX_REASSEMBLED_BYTES = 1024 * 1024
 MAX_ANOMALIES = 50_000
 REASSEMBLY_TIMEOUT = 2.0
@@ -82,7 +84,7 @@ def parse_mac(val):
     return bytes(out)
 
 
-def open_regular_output(path, mode=0o644, binary=False):
+def open_regular_output(path, mode=0o600, binary=False):
     if not path or path == "-":
         raise FragError("invalid output file path")
     flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -169,7 +171,7 @@ def build_fragment_mpdu(payload, seq_num, frag_num, more_fragments,
     if protected:
         fc |= FC_PROTECTED
     seq_ctrl = ((seq_num & 0xFFF) << 4) | (frag_num & 0xF)
-    hdr = struct.pack("<HH", fc, duration & 0x3FFF) + a1 + a2 + a3 + struct.pack("<H", seq_ctrl)
+    hdr = struct.pack("<HH", fc, duration & 0x7FFF) + a1 + a2 + a3 + struct.pack("<H", seq_ctrl)
     if (subtype & 8) or qos:
         qos_ctrl = 0x80 if amsdu else 0x00  # A-MSDU Present is bit 7 of QoS Control byte 0
         hdr += bytes([qos_ctrl, 0x00])
@@ -210,26 +212,30 @@ def build_fragments(msdu, seq_num=0, addr1=b"\x02\x00\x00\x00\x00\x01",
     return out
 
 
+AMPDU_SIGNATURE = 0x4E
+
+
 def ampdu_crc8(data):
-    """802.11 A-MPDU delimiter CRC-8: x^8 + x^2 + x + 1 (poly 0x07), init 0xFF,
-    non-reflected MSB-first, no final XOR. Computed over delimiter bytes 0..2."""
+    """IEEE 802.11-2020 A-MPDU delimiter CRC-8: poly x^8 + x^2 + x + 1
+    (reflected 0xE0), init 0xFF, LSB-first, final XOR 0xFF over bytes 0..1."""
     crc = 0xFF
     for b in data:
         crc ^= b & 0xFF
         for _ in range(8):
-            if crc & 0x80:
-                crc = ((crc << 1) ^ 0x07) & 0xFF
+            if crc & 1:
+                crc = ((crc >> 1) ^ 0xE0) & 0xFF
             else:
-                crc = (crc << 1) & 0xFF
-    return crc
+                crc = (crc >> 1) & 0xFF
+    return crc ^ 0xFF
 
 
 def build_ampdu_delimiter(length):
-    """Build 4-byte A-MPDU delimiter: reserved(1) + 14-bit LE length(2) + CRC-8(1)."""
-    if length < 0 or length > 0x3FFF:
-        raise ValueError("A-MPDU delimiter length out of 14-bit range")
-    first3 = bytes([0x00, length & 0xFF, (length >> 8) & 0x3F])
-    return first3 + bytes([ampdu_crc8(first3)])
+    """Build 4-byte IEEE 802.11-2020 §9.7.3.2 A-MPDU delimiter:
+    bits 0..3 EOF/reserved, bits 4..15 12-bit LE length, CRC-8(1), signature 0x4E(1)."""
+    if length < 0 or length > 0xFFF:
+        raise ValueError("A-MPDU delimiter length out of 12-bit range")
+    first2 = struct.pack("<H", (length & 0xFFF) << 4)
+    return first2 + bytes([ampdu_crc8(first2), AMPDU_SIGNATURE])
 
 
 def build_ampdu(mpdu_list):
@@ -238,8 +244,8 @@ def build_ampdu(mpdu_list):
     out = bytearray()
     for mpdu in mpdu_list:
         m = bytes(mpdu)
-        if len(m) > 0x3FFF:
-            raise ValueError("MPDU exceeds A-MPDU delimiter 14-bit length")
+        if len(m) > 0xFFF:
+            raise ValueError("MPDU exceeds A-MPDU delimiter 12-bit length")
         out += build_ampdu_delimiter(len(m))
         out += m
         pad = (-len(m)) % 4
@@ -257,11 +263,13 @@ def parse_ampdu(buf):
         if pos + 4 > n:
             errors.append("trailing_bytes_after_last_delimiter")
             break
-        b0, b1, b2, crc = buf[pos:pos + 4]
-        calc = ampdu_crc8(buf[pos:pos + 3])
+        b0, b1, crc, sig = buf[pos:pos + 4]
+        if sig != AMPDU_SIGNATURE:
+            errors.append(f"bad_delimiter_signature_at_{pos}")
+        calc = ampdu_crc8(buf[pos:pos + 2])
         if crc != calc:
             errors.append(f"bad_delimiter_crc_at_{pos}")
-        length = ((b2 & 0x3F) << 8) | b1
+        length = struct.unpack_from("<H", buf, pos)[0] >> 4
         pos += 4
         if pos + length > n:
             errors.append("truncated_ampdu_mpdu")
@@ -403,7 +411,6 @@ def iter_pcap_frames(stream, stats):
         raise FragError("unrecognized PCAP magic")
     endian, is_ns = PCAP_MAGICS[gh[:4]]
     _maj, _min, _tz, _sig, _snap, linktype = struct.unpack(endian + "HHiIII", gh[4:24])
-    linktype &= 0xFFFF
     if linktype not in (105, 127):
         raise FragError(f"unsupported PCAP linktype {linktype} (expected 127 or 105)")
     scale = 1e-9 if is_ns else 1e-6
@@ -529,7 +536,7 @@ class FragAuditor:
             self.stats["parse_errors"] += 1
 
     def _feed_frame(self, ts, frame):
-        if len(frame) < 2 or ((frame[0] >> 2) & 3) != 2:
+        if len(frame) < 24 or ((frame[0] >> 2) & 3) != 2:
             return
         self.stats["data_frames"] += 1
         fc = struct.unpack_from("<H", frame, 0)[0]
@@ -557,7 +564,8 @@ class FragAuditor:
             return
 
         if protected:
-            self.protected_tas.add(ta)
+            if len(self.protected_tas) < MAX_PROTECTED_TAS:
+                self.protected_tas.add(ta)
             # Encrypted payload cannot be inspected for inner A-MSDU structure;
             # fragment-level flags (MF, seq, protected) are still checked below.
         else:
@@ -723,8 +731,8 @@ def build_test_set(out_dir, ssid="FragLab", count=1, frag_size=512, payload_size
         raise ValueError("frag_size must be 2..4096 and payload_size 0..65535")
     try:
         os.makedirs(out_dir, mode=0o700, exist_ok=True)
-        st = os.stat(out_dir)
-        if not stat.S_ISDIR(st.st_mode):
+        st = os.lstat(out_dir)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
             raise FragError(f"--out is not a directory: {out_dir}")
         os.chmod(out_dir, 0o700)
     except OSError as exc:
@@ -800,7 +808,7 @@ def build_test_set(out_dir, ssid="FragLab", count=1, frag_size=512, payload_size
         "file_count": len(written),
         "groups": groups,
     }
-    with open_regular_output(os.path.join(out_dir, "manifest.json"), 0o644) as fh:
+    with open_regular_output(os.path.join(out_dir, "manifest.json"), 0o600) as fh:
         json.dump(manifest, fh, indent=2)
         fh.write("\n")
     return manifest
@@ -830,7 +838,7 @@ def build_parser():
     pa.add_argument("file", nargs="?", help="PCAP file (DLT 127 or DLT 105), '-' for stdin")
     pa.add_argument("--frames", metavar="NDJSON", help="additional/alternative NDJSON monitor frames file")
     pa.add_argument("--json", action="store_true", help="print JSON report to stdout")
-    pa.add_argument("--json-out", metavar="PATH", help="write JSON report to PATH (0644, O_NOFOLLOW)")
+    pa.add_argument("--json-out", metavar="PATH", help="write JSON report to PATH (0600, O_NOFOLLOW)")
 
     pb = sub.add_parser("build", help="generate raw MPDU fragment/A-MPDU/A-MSDU test files + manifest.json")
     pb.add_argument("--out", "--emit-dir", dest="out", required=True, help="output directory")
@@ -851,7 +859,7 @@ def main(argv=None):
                 p.error("analyze requires PCAP FILE or --frames NDJSON")
             report = analyze_path(args.file, args.frames)
             if args.json_out:
-                with open_regular_output(args.json_out, 0o644) as fh:
+                with open_regular_output(args.json_out, 0o600) as fh:
                     json.dump(report, fh, indent=2)
                     fh.write("\n")
             if args.json:

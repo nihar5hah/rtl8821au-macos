@@ -479,7 +479,7 @@ struct ApSta {
   bool ftInitial;
   int ftAkm;
   bool wpsActive;
-  bool keyRun, keyAvailable, eapPendingStart; // 802.1X EAPOL authenticator variables
+  bool keyRun, keyAvailable; // 802.1X EAPOL authenticator variables
   uint8_t eapMsk[64];
   size_t eapMskLen;
   uint8_t wpsEapId;
@@ -489,6 +489,7 @@ struct ApSta {
   uint64_t mgmtTxPn, mgmtRxPn; // CCMP-protected robust management frame PN counters
   uint16_t saQueryMid;
   uint64_t saQueryAtMs; // AP-initiated SA Query transaction ID / rate limit
+  bool saQueryPending;
   struct sae_data sae;
   uint8_t saePmkid[16];
   uint8_t mac[6], rsn[257], rsnxe[18];
@@ -540,6 +541,9 @@ struct ApSession {
     void *wrap;
   } eapStas[AP_MAX_STAS];
   bool hasPassphrase, open, oweMode, wdsMode, pmfEnabled, extraPmfEnabled, hwCryptoActive, gtkCamDirty;
+  uint32_t camClearMask;
+  uint8_t extraRsn[257];
+  size_t extraRsnLen;
   uint8_t oweTransBssid[6], oweTransSsid[32], oweTransSsidLen;
   uint8_t oweTransRsn[257];
   size_t oweTransRsnLen;
@@ -582,14 +586,14 @@ static const uint8_t apWmmParamIe[26] = {
 
 static size_t apAppendHtWmmIes(uint8_t *frame, size_t offset, size_t capacity,
                                const struct Beacon *ap) {
-  if (!ap || offset + 28 + 24 + 26 > capacity) return offset;
+  if (!ap || !frame || offset > capacity || capacity - offset < 28 + 24 + 26) return offset;
   bool wide40 = ap->ht40 || apCfg.width >= 40;
   bool wide80 = ap->vht80 || (apCfg.width == 80 && !band24(ap->channel));
   bool cloneIes = apCfg.cloneActive && apCfg.cloneUseSecurity;
   if (cloneIes && apCfg.cloneHtCapLen == sizeof(apCfg.cloneHtCap)) {
-    if (offset + apCfg.cloneHtCapLen > capacity) return offset;
+    if (capacity - offset < apCfg.cloneHtCapLen) return offset;
     memcpy(frame + offset, apCfg.cloneHtCap, apCfg.cloneHtCapLen); offset += apCfg.cloneHtCapLen;
-  } else if (!cloneIes && ap->hasHt) {
+  } else if (!cloneIes && ap->hasHt && capacity - offset >= 28) {
     // HT Capabilities: 20/40 MHz, Short GI 20/40, SMPS disabled (0x0c), 1SS MCS0..7.
     uint16_t cap = wide40 ? 0x006e : 0x002c; // SUP_WIDTH_20_40(0x02) + SGI20(0x20) + SGI40(0x40) + SMPS(0x0c)
     uint8_t htCap[28] = {45, 26, (uint8_t)(cap & 0xff), (uint8_t)(cap >> 8), 0x1f, 0xff};
@@ -597,9 +601,9 @@ static size_t apAppendHtWmmIes(uint8_t *frame, size_t offset, size_t capacity,
     memcpy(frame + offset, htCap, sizeof(htCap)); offset += sizeof(htCap);
   }
   if (cloneIes && apCfg.cloneHtOpLen == sizeof(apCfg.cloneHtOp)) {
-    if (offset + apCfg.cloneHtOpLen > capacity) return offset;
+    if (capacity - offset < apCfg.cloneHtOpLen) return offset;
     memcpy(frame + offset, apCfg.cloneHtOp, apCfg.cloneHtOpLen); offset += apCfg.cloneHtOpLen;
-  } else if (!cloneIes && ap->hasHt) {
+  } else if (!cloneIes && ap->hasHt && capacity - offset >= 24) {
     // HT Operation: primary channel, secondary channel offset & STA channel width.
     uint8_t htOp[24] = {61, 22, ap->channel};
     if (wide40) {
@@ -612,34 +616,34 @@ static size_t apAppendHtWmmIes(uint8_t *frame, size_t offset, size_t capacity,
     memcpy(frame + offset, htOp, sizeof(htOp)); offset += sizeof(htOp);
   }
   if (cloneIes && apCfg.cloneVhtCapLen == sizeof(apCfg.cloneVhtCap)) {
-    if (offset + apCfg.cloneVhtCapLen > capacity) return offset;
+    if (capacity - offset < apCfg.cloneVhtCapLen) return offset;
     memcpy(frame + offset, apCfg.cloneVhtCap, apCfg.cloneVhtCapLen); offset += apCfg.cloneVhtCapLen;
-  } else if (!cloneIes && (ap->vht || wide80) && !band24(ap->channel) && offset + 14 + 7 <= capacity) {
+  } else if (!cloneIes && (ap->vht || wide80) && !band24(ap->channel) && capacity - offset >= 14 + 7) {
     // VHT Capabilities (IE 191, 12B): SGI-80 (0x20), MAX_AMPDU_EXP=3 (64KB), 1SS MCS0..9 (433 Mbps).
     uint8_t vhtCap[14] = {191, 12, 0x20, 0x00, 0x80, 0x01, 0xfe, 0xff, 0xb1, 0x01, 0xfe, 0xff, 0xb1, 0x01};
     memcpy(frame + offset, vhtCap, sizeof(vhtCap)); offset += sizeof(vhtCap);
   }
   if (cloneIes && apCfg.cloneVhtOpLen == sizeof(apCfg.cloneVhtOp)) {
-    if (offset + apCfg.cloneVhtOpLen > capacity) return offset;
+    if (capacity - offset < apCfg.cloneVhtOpLen) return offset;
     memcpy(frame + offset, apCfg.cloneVhtOp, apCfg.cloneVhtOpLen); offset += apCfg.cloneVhtOpLen;
-  } else if (!cloneIes && (ap->vht || wide80) && !band24(ap->channel) && offset + 7 <= capacity) {
+  } else if (!cloneIes && (ap->vht || wide80) && !band24(ap->channel) && capacity - offset >= 7) {
     // VHT Operation (IE 192, 5B): width=1 (80MHz) or 0 (20/40MHz), center freq seg0, basic MCS 1SS.
     unsigned center80 = 0, sub80 = 0;
     bool ok80 = wide80 && capturePlan(ap->channel, 80, &center80, &sub80);
     uint8_t vhtOp[7] = {192, 5, ok80 ? 1 : 0, ok80 ? (uint8_t)center80 : 0, 0, 0xfc, 0xff};
     memcpy(frame + offset, vhtOp, sizeof(vhtOp)); offset += sizeof(vhtOp);
   }
-  if (!ap->open && (apCfg.wpa3Mode || apCfg.transitionMode) && offset + 3 <= capacity) {
+  if (!ap->open && (apCfg.wpa3Mode || apCfg.transitionMode) && capacity - offset >= 3) {
     static const uint8_t rsnxe[3] = {244, 1, 0x20}; // WLAN_EID_RSNX, SAE H2E supported.
     memcpy(frame + offset, rsnxe, sizeof(rsnxe)); offset += sizeof(rsnxe);
   }
-  if (ap->hasWmm) {
+  if (ap->hasWmm && capacity - offset >= sizeof(apWmmParamIe)) {
     memcpy(frame + offset, apWmmParamIe, sizeof(apWmmParamIe)); offset += sizeof(apWmmParamIe);
   }
-  if (apP2pIeLen && offset + apP2pIeLen <= capacity) {
+  if (apP2pIeLen && apP2pIeLen <= capacity - offset) {
     memcpy(frame + offset, apP2pIe, apP2pIeLen); offset += apP2pIeLen;
   }
-  if (!band24(ap->channel) && offset + 4 <= capacity) {
+  if (!band24(ap->channel) && capacity - offset >= 4) {
     uint8_t tpc[4];
     size_t tpcLen = apTpcReportIe(tpc, AP_DEFAULT_TPC_DBM);
     memcpy(frame + offset, tpc, tpcLen); offset += tpcLen;
@@ -692,9 +696,14 @@ static void apBeaconOptsFromSession(const struct ApSession *s, bool isProbeResp,
     memcpy(out->extraSsid, s->extraSsid, s->extraSsidLen);
     out->extraSsidLen = s->extraSsidLen;
     out->extraOpen = s->open;
-    if (!s->open && s->ap.rsnLength) {
-      out->extraRsn = s->ap.rsn;
-      out->extraRsnLen = s->ap.rsnLength;
+    if (!s->open) {
+      if (s->extraRsnLen) {
+        out->extraRsn = s->extraRsn;
+        out->extraRsnLen = s->extraRsnLen;
+      } else if (!s->ftMode && s->ap.rsnLength) {
+        out->extraRsn = s->ap.rsn;
+        out->extraRsnLen = s->ap.rsnLength;
+      }
     }
   }
   if (!band24(s->ap.channel)) {
@@ -914,6 +923,8 @@ static void apResetSta(struct ApSession *s, struct ApSta *sta) {
   if (!sta) return;
   if (s && s->wpsPeerActive && !memcmp(sta->mac, s->wpsPeer.peerMac, 6)) apWpsStop(s);
   if (s) apFtClearSta(s, sta->mac);
+  if (s && sta->aid >= 1 && sta->aid <= AP_MAX_STAS)
+    s->camClearMask |= (1u << (sta->aid - 1));
   if (s && s->wpa3EntMode && sta->aid >= 1 && sta->aid <= AP_MAX_STAS) {
     struct ApEapSta *es = &s->eapStas[sta->aid - 1];
     if (es->wrap) t2uEapServerDestroy(es->wrap);
@@ -1045,6 +1056,9 @@ static int apSessionKey(void *ctx, int vlan, enum wpa_alg algorithm,
     sta->authorized = false;
     sta->mgmtTxPn = 0;
     sta->mgmtRxPn = 0;
+    sta->camDirty = true;
+    if (sta->aid >= 1 && sta->aid <= AP_MAX_STAS)
+      s->camClearMask |= (1u << (sta->aid - 1));
     forced_memzero(sta->queued, sizeof(sta->queued));
     sta->queuedLength = 0;
     return 0;
@@ -1085,6 +1099,7 @@ static int apSessionKey(void *ctx, int vlan, enum wpa_alg algorithm,
       return 0;
     }
     if (flags == KEY_FLAG_PAIRWISE_RX_TX) {
+      bool sameKey = (sta->pairwise == 2 && !memcmp(sta->ptk, key, 16));
       if (sta->pairwise == 2 && memcmp(sta->ptk, key, 16)) {
         memcpy(sta->prevPtk, sta->ptk, 16);
         memcpy(sta->prevRxPn, sta->rxPn, sizeof(sta->rxPn));
@@ -1092,15 +1107,17 @@ static int apSessionKey(void *ctx, int vlan, enum wpa_alg algorithm,
         sta->prevPtkValid = true;
         sta->txPn = 0;
         memset(sta->rxPn, 0, sizeof(sta->rxPn));
-      } else if (sta->pairwise == 1 && sta->prevPtkValid) {
+      } else if ((sta->pairwise == 1 && sta->prevPtkValid) || !sta->pairwise) {
         sta->txPn = 0;
         memset(sta->rxPn, 0, sizeof(sta->rxPn));
       }
       memcpy(sta->ptk, key, 16);
       sta->pairwise = 2;
-      sta->mgmtTxPn = 0;
-      sta->mgmtRxPn = 0;
-      sta->camDirty = true;
+      if (!sameKey) {
+        sta->mgmtTxPn = 0;
+        sta->mgmtRxPn = 0;
+        sta->camDirty = true;
+      }
       return 0;
     }
     return -1;
@@ -1274,12 +1291,18 @@ static size_t apMgmtUnprotect(struct ApSta *sta, const uint8_t *frame, size_t le
 // IEEE 802.11w BIP-CMAC-128 for a group-addressed robust management frame (AP -> broadcast).
 // Appends the 18B MMIE (EID 76, keyid 4/5, 6B IPN, 8B MIC) to frame (lenNoFcs) and consumes
 // one IPN from the active IGTK slot. Layout matches the station's bipVerify().
-static size_t apBipProtect(struct ApSession *s, uint8_t *frame, size_t lenNoFcs, size_t capacity) {
-  if (!s || !frame || lenNoFcs < 26 || lenNoFcs + 18 > capacity || !s->igtkActiveSet ||
-      s->igtkActive > 1) return 0;
-  unsigned slot = s->igtkActive;
-  if (!s->igtkSet[slot] || s->igtkIpn[slot] >= UINT64_C(0xffffffffffff)) return 0;
-  uint64_t ipn = s->igtkIpn[slot] + 1;
+static size_t apBipProtectBss(struct ApSession *s, uint8_t bssIndex,
+                              uint8_t *frame, size_t lenNoFcs, size_t capacity) {
+  if (!s || !frame || lenNoFcs < 26 || capacity < 18 || lenNoFcs > capacity - 18) return 0;
+  bool extra = bssIndex == 1 && apHasBss1(s);
+  bool activeSet = extra ? s->extraIgtkActiveSet : s->igtkActiveSet;
+  unsigned slot = extra ? s->extraIgtkActive : s->igtkActive;
+  if (!activeSet || slot > 1) return 0;
+  bool *setArr = extra ? s->extraIgtkSet : s->igtkSet;
+  uint64_t *ipnArr = extra ? s->extraIgtkIpn : s->igtkIpn;
+  const uint8_t *key = extra ? s->extraIgtk[slot] : s->igtk[slot];
+  if (!setArr[slot] || ipnArr[slot] >= UINT64_C(0xffffffffffff)) return 0;
+  uint64_t ipn = ipnArr[slot] + 1;
   uint8_t *mmie = frame + lenNoFcs;
   mmie[0] = 76; mmie[1] = 16; // WLAN_EID_MMIE
   WPA_PUT_LE16(mmie + 2, (uint16_t)(4u + slot));
@@ -1292,12 +1315,16 @@ static size_t apBipProtect(struct ApSession *s, uint8_t *frame, size_t lenNoFcs,
   const uint8_t *addr[2] = {aad, frame + 24};
   size_t len[2] = {sizeof(aad), (lenNoFcs - 24) + 18};
   uint8_t mac[16];
-  int macErr = omac1_aes_128_vector(s->igtk[slot], 2, addr, len, mac);
+  int macErr = omac1_aes_128_vector(key, 2, addr, len, mac);
   if (!macErr) memcpy(mmie + 10, mac, 8);
   forced_memzero(mac, sizeof(mac));
   if (macErr) return 0;
-  s->igtkIpn[slot] = ipn;
+  ipnArr[slot] = ipn;
   return lenNoFcs + 18;
+}
+
+static size_t apBipProtect(struct ApSession *s, uint8_t *frame, size_t lenNoFcs, size_t capacity) {
+  return apBipProtectBss(s, 0, frame, lenNoFcs, capacity);
 }
 
 // Plaintext Deauth (0xc0) / Disassoc (0xa0) body, 24B header + 2B reason, no FCS.
@@ -1319,7 +1346,8 @@ static size_t apDeauthToSta(struct ApSession *s, struct ApSta *sta, uint16_t rea
   uint8_t raw[26];
   const uint8_t *bssid = apStaBssid(s, sta);
   size_t rawLen = apDisconnectRaw(raw, sta->mac, bssid, 0xc0, reason);
-  if (sta->pmfActive) return apMgmtProtect(sta, raw, rawLen, buffer, s->ap.channel, 18);
+  if (sta->pmfActive && sta->pairwise == 2)
+    return apMgmtProtect(sta, raw, rawLen, buffer, s->ap.channel, 18);
   memset(buffer, 0, 80);
   memcpy(buffer + 40, raw, rawLen);
   txDescriptor(buffer, rawLen, s->ap.channel, 18);
@@ -1373,6 +1401,38 @@ static size_t apSaQueryResponse(struct ApSession *s, struct ApSta *sta, const ui
   raw[24] = 8; raw[25] = 1;
   raw[26] = reqPlain[26]; raw[27] = reqPlain[27];
   return apMgmtProtect(sta, raw, sizeof(raw), buffer, s->ap.channel, 18);
+}
+
+enum { AP_SA_QUERY_TIMEOUT_MS = 1000 };
+
+static size_t apMaybeStartSaQuery(struct ApSession *s, struct ApSta *sta,
+                                  uint64_t now, uint8_t txBuffer[4096]) {
+  if (!s || !sta || !sta->pmfActive || sta->pairwise != 2 || !txBuffer || now == UINT64_MAX)
+    return 0;
+  if (sta->saQueryPending) return 0;
+  if (sta->saQueryAtMs && now >= sta->saQueryAtMs && now - sta->saQueryAtMs < AP_SA_QUERY_TIMEOUT_MS)
+    return 0;
+  sta->saQueryMid++;
+  size_t n = apSaQueryRequest(s, sta, sta->saQueryMid, txBuffer);
+  if (n) {
+    sta->saQueryAtMs = now;
+    sta->saQueryPending = true;
+  }
+  return n;
+}
+
+static bool apSaQueryHandleResponse(struct ApSta *sta, const uint8_t *dec, size_t decLen) {
+  if (!sta || !dec || decLen < 28 || dec[0] != 0xd0 || dec[24] != 8 || dec[25] != 1)
+    return false;
+  if (!sta->saQueryPending || WPA_GET_LE16(dec + 26) != sta->saQueryMid)
+    return false;
+  sta->saQueryPending = false;
+  return true;
+}
+
+static bool apSaQueryTimedOut(const struct ApSta *sta, uint64_t now) {
+  return sta && sta->saQueryPending && now != UINT64_MAX &&
+         now >= sta->saQueryAtMs && now - sta->saQueryAtMs >= AP_SA_QUERY_TIMEOUT_MS;
 }
 
 static size_t apWriteNeighborIe(uint8_t *out, size_t cap, const struct ApNeighbor *n) {
@@ -1549,9 +1609,11 @@ static size_t apCsaBroadcastFrame(struct ApSession *s, const uint8_t bssid[6], u
   uint8_t raw[64], bcast[6];
   memset(bcast, 0xff, 6);
   size_t rawLen = apCsaActionRaw(raw, bcast, bssid, channel, count);
-  if (s->pmfEnabled) {
-    if (!s->igtkActiveSet) return 0;
-    rawLen = apBipProtect(s, raw, rawLen, sizeof(raw));
+  bool isBss1 = apHasBss1(s) && bssid && !memcmp(bssid, apBss1Bssid(s), 6);
+  bool pmf = isBss1 ? s->extraPmfEnabled : s->pmfEnabled;
+  if (pmf) {
+    if (!(isBss1 ? s->extraIgtkActiveSet : s->igtkActiveSet)) return 0;
+    rawLen = apBipProtectBss(s, isBss1 ? 1 : 0, raw, rawLen, sizeof(raw));
     if (!rawLen) return 0;
   }
   memset(buffer, 0, 80);
@@ -1739,6 +1801,7 @@ static size_t apFtBuildAuthResp(const struct ApSession *s, const uint8_t peer[6]
 }
 
 // Over-the-Air IEEE 802.11r FT Authentication Request (alg=2, seq=1 -> seq=2).
+static bool apOpenAuthBlocked(const struct ApSta *sta);
 static size_t apHandleFtAuth(struct ApSession *s, const uint8_t *frame, size_t lenNoFcs,
                              uint8_t txBuffer[512]) {
   if (!s || !frame || !txBuffer || lenNoFcs < 30 || frame[0] != 0xb0) return 0;
@@ -1787,6 +1850,10 @@ static size_t apHandleFtAuth(struct ApSession *s, const uint8_t *frame, size_t l
   if (!e || !e->valid || e->akm != rsnData.key_mgmt ||
       os_memcmp_const(rsnData.pmkid, e->pmkR0Name, WPA_PMK_NAME_LEN) != 0)
     return apFtBuildAuthResp(s, peer, WLAN_STATUS_INVALID_PMKID, NULL, 0, txBuffer);
+  uint64_t now = monotonicMs();
+  if (e->authPending && apOpenAuthBlocked(apFindSta(s, peer)) &&
+      now != UINT64_MAX && now >= e->authAtMs && now - e->authAtMs < AP_AUTH_TIMEOUT_MS)
+    return apFtBuildAuthResp(s, peer, WLAN_STATUS_ASSOC_REJECTED_TEMPORARILY, NULL, 0, txBuffer);
   uint8_t anonce[WPA_NONCE_LEN], ptkName[WPA_PMK_NAME_LEN];
   struct wpa_ptk ptk;
   if (os_get_random(anonce, sizeof(anonce)) != 0 ||
@@ -1931,6 +1998,7 @@ static size_t apHandleFtReassoc(struct ApSession *s, const uint8_t *frame, size_
     }
   }
   bool reqRsnxeUsed = parse.fte_rsnxe_used;
+  (void)reqRsnxeUsed;
   wpa_ft_parse_ies_free(&parse);
   if (errStatus)
     return apFtBuildReassocResp(s, peer, errStatus, 0, NULL, 0, txBuffer);
@@ -2011,7 +2079,7 @@ static size_t apHandleFtReassoc(struct ApSession *s, const uint8_t *frame, size_
   off += mdLen;
   uint8_t elemCount = (uint8_t)(3u + (rsnxeLen ? 1u : 0u));
   uint8_t *respFtie = respIes + off;
-  bool outRsnxeUsed = reqRsnxeUsed && apRsnxe;
+  bool outRsnxeUsed = rsnxeLen != 0;
   size_t ftLen = apBuildFtIe(respFtie, sizeof(respIes) - off, elemCount, outRsnxeUsed,
                              NULL, e->anonce, e->snonce, s->ap.bssid,
                              s->ftR0khId, s->ftR0khIdLen,
@@ -2075,8 +2143,12 @@ static size_t apHandleFtReassoc(struct ApSession *s, const uint8_t *frame, size_
   memcpy(sta->ptk, e->ptk.tk, 16);
   sta->txPn = 0;
   memset(sta->rxPn, 0, sizeof(sta->rxPn));
+  memset(sta->prevRxPn, 0, sizeof(sta->prevRxPn));
   sta->mgmtTxPn = 0;
   sta->mgmtRxPn = 0;
+  sta->saQueryAtMs = 0;
+  sta->saQueryMid = 0;
+  sta->saQueryPending = false;
   sta->camDirty = true;
   sta->pmfActive = pmfActive;
   sta->authAt = now;
@@ -2566,6 +2638,15 @@ static int startApSession(struct ApSession *s, const struct Beacon *ap, const ui
     s->extraPmfEnabled = s->pmfEnabled;
     s->extraAuth = wpa_init(s->extraBssid, &extraCfg, activeCallbacks, &s->authCtx[1]);
     if (!s->extraAuth) { stopApSession(s); return LIBUSB_ERROR_NO_MEM; }
+    size_t extraIeLen = 0;
+    const uint8_t *extraIe = wpa_auth_get_wpa_ie(s->extraAuth, &extraIeLen);
+    if (!extraIe || extraIeLen < 2 || extraIe[0] != WLAN_EID_RSN ||
+        (size_t)extraIe[1] + 2u > extraIeLen || (size_t)extraIe[1] + 2u > sizeof(s->extraRsn)) {
+      stopApSession(s); return LIBUSB_ERROR_IO;
+    }
+    size_t extraRsnLen = (size_t)extraIe[1] + 2u;
+    memcpy(s->extraRsn, extraIe, extraRsnLen);
+    s->extraRsnLen = extraRsnLen;
   }
   size_t length;
   const uint8_t *ie = wpa_auth_get_wpa_ie(s->auth, &length);
@@ -2687,8 +2768,10 @@ static size_t apHandleSaeAuth(struct ApSession *s, const uint8_t *frame, size_t 
   uint16_t seq = WPA_GET_LE16(frame + 26);
   uint16_t status = WPA_GET_LE16(frame + 28);
   if (alg != 3 || (seq != 1 && seq != 2)) return 0;
+  struct ApSta *existing = apFindSta(s, frame + 10);
+  if (apOpenAuthBlocked(existing)) return 0;
   uint64_t now = monotonicMs();
-  struct ApSta *sta = apAllocSta(s, frame + 10, now);
+  struct ApSta *sta = (seq == 1) ? apAllocSta(s, frame + 10, now) : existing;
   if (!sta) return 0;
   struct wpabuf *resp = wpabuf_alloc(512);
   if (!resp) return 0;
@@ -2740,7 +2823,7 @@ static size_t apHandleSaeAuth(struct ApSession *s, const uint8_t *frame, size_t 
       txDescriptor(txBuffer, 30 + bodyLen, s->ap.channel, 18);
       outLen = 40 + 30 + bodyLen;
     }
-  } else if (seq == 2 && sta->saeUsed) {
+  } else if (seq == 2 && sta->saeUsed && (extra ? 1 : 0) == sta->bssIndex) {
     if (sae_check_confirm(&sta->sae, frame + 30, lenNoFcs - 30, NULL) == 0) {
       sae_write_confirm(&sta->sae, resp);
       memcpy(sta->saePmkid, sta->sae.pmkid, 16);
@@ -2812,6 +2895,20 @@ static int associateApStaEx(struct ApSession *s, const uint8_t peer[6], uint8_t 
   sta->wpsActive = false;
   sta->associated = false; sta->authorized = false; sta->pairwise = 0;
   sta->queuedLength = 0; sta->queuedEncrypted = false;
+  forced_memzero(sta->ptk, sizeof(sta->ptk));
+  forced_memzero(sta->prevPtk, sizeof(sta->prevPtk));
+  sta->prevPtkValid = false;
+  sta->txPn = 0;
+  memset(sta->rxPn, 0, sizeof(sta->rxPn));
+  memset(sta->prevRxPn, 0, sizeof(sta->prevRxPn));
+  sta->mgmtTxPn = 0;
+  sta->mgmtRxPn = 0;
+  sta->saQueryAtMs = 0;
+  sta->saQueryMid = 0;
+  sta->saQueryPending = false;
+  sta->camDirty = true;
+  if (sta->aid >= 1 && sta->aid <= AP_MAX_STAS)
+    s->camClearMask |= (1u << (sta->aid - 1));
   if (s->wpa3EntMode) {
     struct ApEapSta *es = apEapStaFor(s, sta);
     if (es) {
@@ -2823,20 +2920,13 @@ static int associateApStaEx(struct ApSession *s, const uint8_t peer[6], uint8_t 
   if (sta->sm) {
     wpa_auth_sta_deinit(sta->sm);
     sta->sm = NULL;
-    forced_memzero(sta->ptk, sizeof(sta->ptk));
-    forced_memzero(sta->prevPtk, sizeof(sta->prevPtk));
     forced_memzero(sta->owePub, sizeof(sta->owePub));
     forced_memzero(sta->owePmk, sizeof(sta->owePmk));
     forced_memzero(sta->owePmkid, sizeof(sta->owePmkid));
     sta->oweDerived = false;
-    sta->prevPtkValid = false;
     sta->pairwise = 0;
     sta->authorized = false;
     sta->pmfActive = false;
-    sta->mgmtTxPn = 0;
-    sta->mgmtRxPn = 0;
-    sta->saQueryAtMs = 0;
-    sta->saQueryMid = 0;
     sta->queuedLength = 0;
     sta->disconnectPending = false;
     sta->sleeping = false;
@@ -3043,7 +3133,8 @@ static size_t apEncryptEx(struct ApSession *s, const uint8_t source[6],
   memcpy(frame + 10, sta ? apStaBssid(s, sta) : grpBssid, 6);
   memcpy(frame + 16, source, 6);
   size_t mpduLen = header + length;
-  bool hwOffload = !bssOpen && s->hwCryptoActive;
+  bool hwOffload = !bssOpen && s->hwCryptoActive &&
+                   !(group ? (extraGroup || s->gtkCamDirty) : (sta->camDirty || sta->bssIndex != 0));
   if (bssOpen) {
     memcpy(frame + header, payload, length);
   } else {
@@ -3126,27 +3217,30 @@ static size_t apEncryptWds(struct ApSession *s, const uint8_t peerRa[6],
   if (!s || !s->wdsMode || s->failure || !peerRa || !sa || !da || !payload || !buffer ||
       !unicastMac(peerRa) || !length || length > 3992) return 0;
   struct ApSta *sta = apFindSta(s, peerRa);
-  if (!sta || !sta->authorized || (!s->open && sta->pairwise != 2)) return 0;
+  if (!sta || !sta->authorized) return 0;
+  bool bssOpen = apBssIsOpen(s, sta->bssIndex);
+  if (!bssOpen && sta->pairwise != 2) return 0;
   bool useQos = sta->qos;
   size_t header = useQos ? 32 : 30;
   memset(buffer, 0, 88);
   uint8_t *frame = buffer + 40;
   frame[0] = useQos ? 0x88 : 0x08;
-  frame[1] = (s->open ? 0x03 : 0x43) | (moreData ? 0x20 : 0); // ToDS=1 | FromDS=1
+  frame[1] = (bssOpen ? 0x03 : 0x43) | (moreData ? 0x20 : 0); // ToDS=1 | FromDS=1
   memcpy(frame + 4, peerRa, 6);
   memcpy(frame + 10, apStaBssid(s, sta), 6);
   memcpy(frame + 16, da, 6);
   memcpy(frame + 24, sa, 6);
+  uint16_t seq = 0;
   if (useQos) {
-    uint16_t seq = sta->txSeq[0];
+    seq = sta->txSeq[0];
     sta->txSeq[0] = (seq + 1) & 0xfff;
     WPA_PUT_LE16(frame + 22, seq << 4);
     frame[30] = 0;
     frame[31] = 0;
   }
   size_t mpduLen = header + length;
-  bool hwOffload = !s->open && s->hwCryptoActive;
-  if (s->open) {
+  bool hwOffload = !bssOpen && s->hwCryptoActive && !sta->camDirty && sta->bssIndex == 0;
+  if (bssOpen) {
     memcpy(frame + header, payload, length);
   } else {
     if (sta->txPn >= UINT64_C(0xffffffffffff)) return 0;
@@ -3168,6 +3262,11 @@ static size_t apEncryptWds(struct ApSession *s, const uint8_t peerRa[6],
   }
   txDescriptor(buffer, mpduLen, s->ap.channel, 0);
   if (hwOffload) WPA_PUT_LE32(buffer + 4, WPA_GET_LE32(buffer + 4) | (3u << 22));
+  if (useQos) {
+    WPA_PUT_LE32(buffer, WPA_GET_LE32(buffer) & ~(1u << 31));
+    WPA_PUT_LE32(buffer + 32, 0);
+    WPA_PUT_LE32(buffer + 36, (uint32_t)seq << 12);
+  }
   txChecksum(buffer);
   return 40 + mpduLen;
 }
@@ -3235,7 +3334,7 @@ static int receiveApEapol(struct ApSession *s, const uint8_t *frame, size_t leng
     memcpy(ebuf, payload, size);
     int er = apWpa3EntHandleEapol(s, sta, ebuf, size);
     forced_memzero(ebuf, sizeof(ebuf));
-    return er < 0 ? s->failure : er;
+    return er < 0 ? (s->failure ? s->failure : er) : er;
   }
   if (!sta->sm || !apStaAuth(s, sta)) return 0;
   uint8_t message[2048];
@@ -3303,6 +3402,7 @@ static size_t apDecryptWds(struct ApSession *s, const uint8_t *frame, size_t len
       if (eapolHandled) *eapolHandled = true;
       return 0;
     }
+    if (!sta->authorized) return 0;
     if (outSta) *outSta = sta;
     if (outSa) memcpy(outSa, isWds ? frame + 24 : frame + 10, 6);
     if (outDa) memcpy(outDa, frame + 16, 6);
@@ -3847,24 +3947,57 @@ static int flushAllApEapol(libusb_device_handle *usb, struct ApSession *s, uint8
 static int apSyncCam(libusb_device_handle *usb, struct ApSession *s) {
   if (!usb || !s || !hwCryptoCfg.enabled || s->open) return 0;
   static const uint8_t bcast[6] = {0xff,0xff,0xff,0xff,0xff,0xff};
-  bool any = s->gtkCamDirty;
-  for (unsigned i = 0; !any && i < AP_MAX_STAS; i++)
-    if (s->stas[i].inUse && s->stas[i].camDirty) any = true;
-  if (!any) return 0;
-  if (!s->hwCryptoActive) TRY(camClearAll(usb));
+  bool needEnable = s->gtkCamDirty && s->installed && (s->groupIndex == 1 || s->groupIndex == 2);
+  for (unsigned i = 0; !needEnable && i < AP_MAX_STAS; i++)
+    if (s->stas[i].inUse && s->stas[i].camDirty && s->stas[i].pairwise == 2 &&
+        s->stas[i].bssIndex == 0)
+      needEnable = true;
+  if (!s->hwCryptoActive) {
+    s->camClearMask = 0;
+    if (!needEnable) return 0;
+    TRY(camClearAll(usb));
+  }
+  bool anyClear = s->camClearMask != 0;
+  if (!needEnable && !anyClear) {
+    for (unsigned i = 0; i < AP_MAX_STAS; i++) {
+      if (s->stas[i].inUse && s->stas[i].camDirty && s->stas[i].pairwise != 2) {
+        anyClear = true;
+        break;
+      }
+    }
+    if (!anyClear) return 0;
+  }
+  uint32_t cleared = 0;
+  for (unsigned i = 0; i < AP_MAX_STAS; i++) {
+    if (!(s->camClearMask & (1u << i))) continue;
+    TRY(camClearEntry(usb, 4u + i));
+    s->camClearMask &= ~(1u << i);
+    cleared |= (1u << i);
+  }
   if (s->gtkCamDirty && s->installed && (s->groupIndex == 1 || s->groupIndex == 2)) {
+    if (s->hwCryptoActive) TRY(camClearEntry(usb, s->groupIndex == 1 ? 2u : 1u));
     TRY(camWriteEntry(usb, s->groupIndex, bcast, s->groupIndex, true, s->gtk));
     s->gtkCamDirty = false;
   }
   for (unsigned i = 0; i < AP_MAX_STAS; i++) {
     struct ApSta *sta = &s->stas[i];
-    if (!sta->inUse || !sta->camDirty || sta->pairwise != 2) continue;
+    if (!sta->inUse || !sta->camDirty) continue;
     unsigned slot = 3u + sta->aid; // Slots 4..19
+    if (sta->pairwise != 2) {
+      if (s->hwCryptoActive && sta->aid >= 1 && sta->aid <= AP_MAX_STAS &&
+          !(cleared & (1u << (sta->aid - 1))))
+        TRY(camClearEntry(usb, slot));
+      sta->camDirty = false;
+      continue;
+    }
+    if (sta->bssIndex != 0) continue;
     TRY(camWriteEntry(usb, slot, sta->mac, 0, false, sta->ptk));
     sta->camDirty = false;
   }
-  TRY(camEnableEngine(usb, true));
-  s->hwCryptoActive = true;
+  if (needEnable || !s->hwCryptoActive) {
+    TRY(camEnableEngine(usb, true));
+    s->hwCryptoActive = true;
+  }
   return 0;
 }
 
@@ -4079,12 +4212,17 @@ static int apRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
             sta->shareAdded = true;
           }
         }
-        if (now >= sta->lastRxMs && now - sta->lastRxMs >= AP_INACTIVITY_MS) {
+        if (apSaQueryTimedOut(sta, now)) {
+          printf("AP station AID=%u SA Query timed out; disconnecting\n", sta->aid);
+          sta->disconnectPending = true; sta->disconnectReason = 2;
+        } else if (now >= sta->lastRxMs && now - sta->lastRxMs >= AP_INACTIVITY_MS) {
           printf("AP station AID=%u timed out (idle %us); disconnecting\n", sta->aid, AP_INACTIVITY_MS / 1000);
           sta->disconnectPending = true; sta->disconnectReason = 4;
         }
       } else if (now >= sta->authAt &&
-                 now - sta->authAt >= (sta->wpsActive ? AP_WPS_TIMEOUT_MS : AP_AUTH_TIMEOUT_MS)) {
+                 now - sta->authAt >= (sta->wpsActive ? AP_WPS_TIMEOUT_MS :
+                                       (s.wpa3EntMode && sta->associated) ? AP_EAP_TIMEOUT_MS :
+                                       AP_AUTH_TIMEOUT_MS)) {
         printf("AP station AID=%u timed out before authorization; cleared\n", sta->aid);
         if (sta->wpsActive) apWpsDisableRegistrar(&s, true);
         if (apShareMode && sta->shareAdded) (void)apShareControlClient('D', sta->mac);
@@ -4225,6 +4363,7 @@ static int apRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
     }
     (void)apWpa3EntTick(&s, now);
     result = flushAllApEapol(usb, &s, txBuffer);
+    if (!result && usb && s.hwCryptoActive) result = apSyncCam(usb, &s);
     if (result) break;
     int received = 0;
     int read = rxRead(usb, &rxBuffer, &received, apShare.fd, apShareMode ? apShare.control : -1, 100);
@@ -4290,9 +4429,9 @@ static int apRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
             printf("AP station AID=%u disconnected (%s%s)\n", sta->aid,
                    frame[0] == 0xa0 ? "disassoc" : "deauth",
                    sta->pmfActive ? ", PMF-protected" : "");
-            if (s.hwCryptoActive && usb) (void)camClearEntry(usb, 3u + sta->aid);
             if (apShareMode && sta->shareAdded) (void)apShareControlClient('D', sta->mac);
             apResetSta(&s, sta);
+            if (s.hwCryptoActive && usb) (void)apSyncCam(usb, &s);
             if (!apLocalMode && !apShareMode) { result = SESSION_LINK_LOST; break; }
           }
         }
@@ -4320,6 +4459,8 @@ static int apRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
             if (dec[24] == 8 && dec[25] == 0) {
               size_t n = apSaQueryResponse(&s, sta, dec, txBuffer);
               if (n) result = transmitFrame(usb, 0x09, txBuffer, n);
+            } else if (dec[24] == 8 && dec[25] == 1) {
+              (void)apSaQueryHandleResponse(sta, dec, decLen - 4);
             } else if (dec[24] == WLAN_ACTION_RADIO_MEASUREMENT &&
                        dec[25] == WLAN_RRM_NEIGHBOR_REPORT_REQUEST && decLen >= 31) {
               size_t n = apNeighborReportResponse(&s, sta, dec, decLen - 4, txBuffer);
@@ -4361,13 +4502,22 @@ static int apRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
       } else if (request == 4) {
         size_t saeLen = apHandleSaeAuth(&s, frame, rx.length - 4, reqBssIdx, txBuffer);
         if (saeLen) { seen.auths++; result = transmitFrame(usb, 0x09, txBuffer, saeLen); }
+        else {
+          // A client that lost its keys restarts with SAE; SA Query frees the old association.
+          struct ApSta *blocked = apFindSta(&s, frame + 10);
+          size_t sq = apOpenAuthBlocked(blocked) ? apMaybeStartSaQuery(&s, blocked, rxTime, txBuffer) : 0;
+          if (sq) result = transmitFrame(usb, 0x09, txBuffer, sq);
+        }
       } else if (request == 1) {
         if (apCfg.wpa3Mode && !apCfg.transitionMode) {
           size_t rej = apManagementReplyEx(txBuffer, &reqAp, reqBssid, frame + 10, false, 13, 0, NULL);
           if (rej) result = transmitFrame(usb, 0x09, txBuffer, rej);
           seen.rejected++; continue;
         }
-        if (apOpenAuthBlocked(apFindSta(&s, frame + 10))) {
+        struct ApSta *blocked = apFindSta(&s, frame + 10);
+        if (apOpenAuthBlocked(blocked)) {
+          size_t sq = apMaybeStartSaQuery(&s, blocked, rxTime, txBuffer);
+          if (sq) result = transmitFrame(usb, 0x09, txBuffer, sq);
           seen.rejected++; continue;
         }
         struct ApSta *sta = apAllocSta(&s, frame + 10, rxTime);
@@ -4379,6 +4529,17 @@ static int apRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
         sta->associated = false; sta->authorized = false; sta->pairwise = 0;
         sta->queuedLength = 0; sta->queuedEncrypted = false;
         sta->keyRun = false; sta->keyAvailable = false;
+        forced_memzero(sta->ptk, sizeof(sta->ptk));
+        forced_memzero(sta->prevPtk, sizeof(sta->prevPtk));
+        sta->prevPtkValid = false;
+        sta->txPn = 0;
+        memset(sta->rxPn, 0, sizeof(sta->rxPn));
+        memset(sta->prevRxPn, 0, sizeof(sta->prevRxPn));
+        sta->mgmtTxPn = 0; sta->mgmtRxPn = 0;
+        sta->saQueryAtMs = 0; sta->saQueryMid = 0; sta->saQueryPending = false;
+        sta->camDirty = true;
+        if (sta->aid >= 1 && sta->aid <= AP_MAX_STAS)
+          s.camClearMask |= (1u << (sta->aid - 1));
         if (s.wpa3EntMode) {
           struct ApEapSta *es = apEapStaFor(&s, sta);
           if (es) {
@@ -4391,8 +4552,7 @@ static int apRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
           if (apShareMode && sta->shareAdded) { (void)apShareControlClient('D', sta->mac); sta->shareAdded = false; }
           wpa_auth_sta_deinit(sta->sm); sta->sm = NULL;
           sta->authorized = false; sta->pairwise = 0; sta->announced = false;
-          sta->pmfActive = false; sta->mgmtTxPn = 0; sta->mgmtRxPn = 0;
-          sta->saQueryAtMs = 0; sta->saQueryMid = 0;
+          sta->pmfActive = false;
           sta->oweDerived = false;
           forced_memzero(sta->owePub, sizeof(sta->owePub));
           forced_memzero(sta->owePmk, sizeof(sta->owePmk));
@@ -4405,6 +4565,7 @@ static int apRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
         seen.auths++;
         size_t length = apManagementReplyEx(txBuffer, &reqAp, reqBssid, sta->mac, false, 0, 0, NULL);
         result = length ? transmitFrame(usb, 0x09, txBuffer, length) : LIBUSB_ERROR_IO;
+        if (!result && usb && s.hwCryptoActive) result = apSyncCam(usb, &s);
       } else if (request == 2 || request == 3) {
         if (request == 3 && reqBssIdx == 0 && s.ftMode && elems.mdie && elems.ftie) {
           size_t ftLen = apHandleFtReassoc(&s, frame, rx.length - 4, &elems, txBuffer);
@@ -4420,6 +4581,8 @@ static int apRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
           status = 12; // Unauthenticated (or wrong BSS)
         } else if (apOpenAuthBlocked(sta)) {
           status = WLAN_STATUS_ASSOC_REJECTED_TEMPORARILY;
+          size_t sq = apMaybeStartSaQuery(&s, sta, rxTime, txBuffer);
+          if (sq) (void)transmitFrame(usb, 0x09, txBuffer, sq); // The reject below reports USB errors.
         } else {
           const uint8_t *rsn = elems.rsn_ie ? elems.rsn_ie - 2 : NULL;
           size_t rsnLen = elems.rsn_ie ? elems.rsn_ie_len + 2 : 0;
@@ -4485,6 +4648,7 @@ static int apRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
         if (accepted > 0) {
           seen.eapol++;
           result = flushAllApEapol(usb, &s, txBuffer);
+          if (!result && usb) result = apSyncCam(usb, &s);
         }
         if (accepted < 0) result = accepted;
         if (accepted || result) continue;
@@ -4497,6 +4661,7 @@ static int apRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
         if (eapolHandled) {
           seen.eapol++;
           result = flushAllApEapol(usb, &s, txBuffer);
+          if (!result && usb) result = apSyncCam(usb, &s);
           continue;
         }
         if (!size || !srcSta) continue;

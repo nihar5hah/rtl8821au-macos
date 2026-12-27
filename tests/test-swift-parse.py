@@ -292,6 +292,92 @@ class TestSwiftMenuHelpers(unittest.TestCase):
         self.assertIn("private let lock = NSLock()", text)
         self.assertIn("isAllowedCaptiveRedirectURL", text)
 
+    def test_audit_fixes_present(self):
+        text = SRC.read_text()
+        # 1. Share helper v5 ('5' / 0x35) greeting with v4 compat + EINTR retry, no global umask.
+        share_start = text.index("final class ShareBrokerSession {")
+        share_end = text.index("// MARK: - Subprocess Runner")
+        share_src = text[share_start:share_end]
+        self.assertIn("greeting == 0x35 || greeting == 0x34", share_src)
+        self.assertIn("errno == EINTR", share_src)
+        self.assertNotIn("umask(", share_src)
+        self.assertIn("chmod(path, 0o600) == 0", share_src)
+        self.assertIn("err == EPERM", share_src)
+        self.assertIn("func cleanupSynchronously()", share_src)
+
+        # 2. Quit / power-off wait synchronously without double SIGINT in actionQuit.
+        term_src = text[text.index("func applicationWillTerminate"):text.index("@objc private func handleWillSleep")]
+        self.assertIn("stopSynchronously(timeoutSeconds: 2.0)", term_src)
+        self.assertIn("cleanupSynchronously()", term_src)
+        poff_src = text[text.index("@objc private func handleWillPowerOff"):text.index("private func scheduleWakeReconnectAttempt")]
+        self.assertIn("stopSynchronously(timeoutSeconds: 2.0)", poff_src)
+        self.assertIn("cleanupSynchronously()", poff_src)
+        quit_src = text[text.index("@objc private func actionQuit()"):text.index("@objc private func toggleAutoConnect()")]
+        self.assertNotIn("stopGracefully", quit_src)
+        self.assertNotIn("terminateSynchronously", quit_src)
+        self.assertIn("NSApp.terminate(nil)", quit_src)
+
+        # 3. Dashboard uses --port 0 and parses stdout URL instead of TOCTOU pickFreeLoopbackPort.
+        self.assertNotIn("pickFreeLoopbackPort", text)
+        self.assertIn('args: [script, "--port", "0"]', text)
+        self.assertIn("dashboardStartupTimeout", text)
+
+        # 4. Leading-'-' and modal validation guards.
+        mon_src = text[text.index("@objc private func actionStartMonitor()"):text.index("@objc private func actionWireshark()")]
+        self.assertIn('!ch.hasPrefix("-")', mon_src)
+        self.assertIn('!ch.contains("/")', mon_src)
+        self.assertIn('!ch.contains("..")', mon_src)
+        self.assertIn("3_600_000", mon_src)
+        self.assertIn('!bpf.hasPrefix("-")', mon_src)
+
+        p2p_src = text[text.index("@objc private func actionP2pGo()"):text.index("@objc private func actionIbss()")]
+        self.assertIn('!name.hasPrefix("-")', p2p_src)
+        self.assertIn("name.utf8.count <= 22", p2p_src)
+        self.assertIn('!ch.hasPrefix("-")', p2p_src)
+        self.assertIn("pw.utf8.count <= 63", p2p_src)
+
+        survey_src = text[text.index("@objc private func actionRunSurvey()"):text.index("@objc private func actionOpenDashboard()")]
+        self.assertIn('!ch.hasPrefix("-")', survey_src)
+
+        ibss_src = text[text.index("@objc private func actionIbss()"):text.index("@objc private func actionChooseSidecarPcap()")]
+        self.assertNotIn("?? 6", ibss_src)
+        self.assertIn("guard let ch = Int(chStr)", ibss_src)
+
+        hs_src = text[text.index("private func promptAndStartHotspot("):text.index("@objc private func hotspotSecurityChanged(")]
+        self.assertIn("1_000_000", hs_src)
+        self.assertIn("pw.utf8.count <= 63", hs_src)
+        self.assertIn("isHexPmk", hs_src)
+
+        ws_src = text[text.index("@objc private func actionWireshark()"):text.index("@objc private func actionP2pScan()")]
+        self.assertIn("replacingOccurrences(of: \"'\", with: \"'\\\\''\")", ws_src)
+
+        # 5. Auto-connect uses cached secret presence and saves the BSSID it actually joins.
+        ac_src = text[text.index("private func scheduleAutoConnectIfEligible()"):text.index("private func cancelCaptivePortalProbe()")]
+        self.assertNotIn("KeychainStore.load", ac_src)
+        self.assertIn("KeychainStore.hasSavedSecret", ac_src)
+        self.assertIn("target.bssid = best.network.bssid", ac_src)
+
+        # 6. Station toggles take effect cleanly without OR-ing stale saved flags.
+        conn_src = text[text.index("private func connectToNetwork("):text.index("private func connectWithProfile(")]
+        self.assertNotIn("existing?.dfsClient", conn_src)
+        self.assertNotIn("existing?.powerSave", conn_src)
+        self.assertNotIn("existing?.ft", conn_src)
+        self.assertNotIn("existing?.pmf", conn_src)
+
+        # 7. Captive probe retries on nil statusCode and logs blocked redirects via callback.
+        cap_src = text[text.index("private func runCaptivePortalProbeIfNeeded()"):text.index("private func resetLiveState()")]
+        self.assertIn("self.captivePortalFailures >= 3", cap_src)
+        self.assertNotIn("else {\n                        if let redirect", cap_src)
+
+        # 8. Memory caps, menu throttling, cached DateFormatter, and KeychainStore.delete check.
+        self.assertIn("private let maxNetworks = 256", text)
+        self.assertIn("private let maxP2pPeers = 128", text)
+        self.assertIn("private let maxNeighborBssids = 128", text)
+        self.assertIn("private func scheduleRebuildMenu()", text)
+        self.assertIn("private let timestampFormatter: DateFormatter", text)
+        self.assertIn("private let maxLines = 2000", text)
+        self.assertIn("let deleted = KeychainStore.delete(ssid: ssid)", text)
+
 
 if __name__ == "__main__":
     unittest.main()

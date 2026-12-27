@@ -19,7 +19,9 @@ from collections import defaultdict
 import errno
 import fcntl
 import json
+import math
 import os
+import re
 import stat
 import struct
 import sys
@@ -27,6 +29,8 @@ import sys
 MAX_INCL_LEN = 4 * 1024 * 1024
 MAX_BSS = 2048
 MAX_UNPROT_EVENTS = 4096
+MAX_UNPROT_EVENTS_PER_BSS = 512
+MAC_RE = re.compile(r"^[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}$")
 OUI_WFA_RSN = b"\x00\x0f\xac"
 OUI_MSFT_WPA = b"\x00\x50\xf2"
 
@@ -193,7 +197,7 @@ def parse_radiotap(data):
             g = w_idx * 32 + b
             if not (w & (1 << b)) or b == 31:
                 continue
-            if g in (29, 30):
+            if b in (29, 30):
                 return None, "namespace"
             if 23 <= g <= 28:
                 return None, "unsupported"
@@ -412,12 +416,12 @@ def classify_bss_from_ndjson(obj):
 
 
 def has_bip_mme(frame, subtype, bss_info=None):
-    """Return True if a group-addressed mgmt frame on a PMF-capable BSS carries a structurally valid trailing BIP MME (ID 76, len 16). Note: BIP MIC is not cryptographically verified without IGTK."""
+    """Return True if a group-addressed mgmt frame on a PMF-capable BSS carries a structurally valid trailing BIP MME (ID 76, len 16 or 24). Note: BIP MIC is not cryptographically verified without IGTK."""
     if not (frame[4] & 1) or len(frame) < 44:
         return False
     if bss_info is None or not bss_info.get("mfpc"):
         return False
-    if subtype in (10, 12):  # Disassoc / Deauth: fixed 2B reason code at 24..25, IEs start at 26.
+    if subtype in (10, 12, 13):  # Disassoc/Deauth (2B reason) or Action (cat + action): walk IEs from offset 26.
         pos = 26
         last_eid = None
         last_elen = None
@@ -428,8 +432,8 @@ def has_bip_mme(frame, subtype, bss_info=None):
                 return False
             pos += elen
             last_eid, last_elen = eid, elen
-        return pos == len(frame) and last_eid == 76 and last_elen == 16
-    return frame[-18] == 76 and frame[-17] == 16
+        return pos == len(frame) and last_eid == 76 and last_elen in (16, 24)
+    return False
 
 
 def _md_escape(val):
@@ -464,8 +468,9 @@ class ConformanceAuditor:
     def _record_unprot(self, bssid, kind, ts):
         if bssid in self.unprot_counts or len(self.unprot_counts) < MAX_BSS:
             self.unprot_counts[bssid][kind] += 1
-        if self._unprot_event_total < MAX_UNPROT_EVENTS:
-            self.unprot_events[(bssid, kind)].append(ts)
+        bucket = self.unprot_events[(bssid, kind)]
+        if len(bucket) < MAX_UNPROT_EVENTS_PER_BSS and self._unprot_event_total < MAX_UNPROT_EVENTS:
+            bucket.append(ts)
             self._unprot_event_total += 1
 
     def feed_pcap_record(self, ts, data):
@@ -540,6 +545,40 @@ class ConformanceAuditor:
             if prev is None and len(self.bss) >= MAX_BSS:
                 return
             frames = (prev["frames"] + 1) if prev else 1
+            mfpc = rsn["mfpc"] if rsn else False
+            mfpr = rsn["mfpr"] if rsn else False
+            group_mgmt_cipher = rsn["group_mgmt_cipher"] if rsn else None
+            if prev is not None:
+                downgrades = []
+                if prev["mfpr"] and not mfpr:
+                    mfpr = True
+                    downgrades.append("MFPR")
+                if prev["mfpc"] and not mfpc:
+                    mfpc = True
+                    downgrades.append("MFPC")
+                if prev["rsnxe_present"] and not has_rsnxe:
+                    has_rsnxe = True
+                    downgrades.append("RSNXE")
+                if prev["sae_h2e"] and not sae_h2e:
+                    sae_h2e = True
+                    downgrades.append("SAE-H2E")
+                if downgrades:
+                    tier = prev["tier"]
+                    pmf_status = prev["pmf"]
+                    group_mgmt_cipher = group_mgmt_cipher or prev["group_mgmt_cipher"]
+                    seen_codes = {f["code"] for f in prev["findings"]}
+                    merged_findings = list(prev["findings"])
+                    for f in findings:
+                        if f["code"] not in seen_codes:
+                            merged_findings.append(f)
+                            seen_codes.add(f["code"])
+                    if "capability_downgrade" not in seen_codes:
+                        merged_findings.append({
+                            "code": "capability_downgrade",
+                            "severity": "high",
+                            "message": f"Later beacon/probe-resp stripped previously seen {', '.join(downgrades)}",
+                        })
+                    findings = merged_findings
             self.bss[bssid] = {
                 "bssid": bssid,
                 "ssid": ssid or (prev["ssid"] if prev else ""),
@@ -547,15 +586,15 @@ class ConformanceAuditor:
                 "source": "pcap",
                 "tier": tier,
                 "pmf": pmf_status,
-                "mfpc": rsn["mfpc"] if rsn else False,
-                "mfpr": rsn["mfpr"] if rsn else False,
+                "mfpc": mfpc,
+                "mfpr": mfpr,
                 "rsnxe_present": has_rsnxe,
                 "sae_h2e": sae_h2e,
-                "owe_transition": owe_transition,
-                "pairwise_ciphers": rsn["pairwise_ciphers"] if rsn else [],
-                "group_cipher": rsn["group_cipher"] if rsn else None,
-                "group_mgmt_cipher": rsn["group_mgmt_cipher"] if rsn else None,
-                "akms": rsn["akms"] if rsn else [],
+                "owe_transition": owe_transition or (prev["owe_transition"] if prev else False),
+                "pairwise_ciphers": rsn["pairwise_ciphers"] if rsn else (prev["pairwise_ciphers"] if prev else []),
+                "group_cipher": rsn["group_cipher"] if rsn else (prev["group_cipher"] if prev else None),
+                "group_mgmt_cipher": group_mgmt_cipher,
+                "akms": rsn["akms"] if rsn else (prev["akms"] if prev else []),
                 "has_wpa1": has_wpa1,
                 "frames": frames,
                 "findings": findings,
@@ -583,18 +622,20 @@ class ConformanceAuditor:
             return
         if not isinstance(obj, dict) or obj.get("type") != "beacon":
             return
-        bssid = str(obj.get("bssid", "")).lower()
-        if not bssid:
+        raw_bssid = obj.get("bssid")
+        if not isinstance(raw_bssid, str) or not MAC_RE.match(raw_bssid):
             return
+        bssid = raw_bssid.lower()
         self.stats["beacons"] += 1
         tier, pmf_status, findings = classify_bss_from_ndjson(obj)
         prev = self.bss.get(bssid)
         if prev is None and len(self.bss) >= MAX_BSS:
             return
         frames = (prev["frames"] + 1) if prev else 1
+        raw_ssid = obj.get("ssid")
         self.bss[bssid] = {
             "bssid": bssid,
-            "ssid": str(obj.get("ssid", "")),
+            "ssid": "" if raw_ssid is None else str(raw_ssid),
             "channel": obj.get("channel"),
             "source": "ndjson",
             "tier": tier,
@@ -788,7 +829,7 @@ def build_parser():
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
-    if args.burst_threshold < 1 or args.window <= 0:
+    if args.burst_threshold < 1 or not math.isfinite(args.window) or args.window <= 0:
         print("t2u-conformance-audit: error: invalid threshold or window", file=sys.stderr)
         return 2
     auditor = ConformanceAuditor(burst_threshold=args.burst_threshold, window=args.window)

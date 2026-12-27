@@ -17,6 +17,7 @@ import signal
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 INTERFACE = "t2u0"
@@ -30,9 +31,18 @@ CHANNELS = (
 )
 CHANNEL_SPEC_MAX = 128
 FILTER_MAX = 1024
-REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_FIRMWARE = REPO_ROOT / "references" / "rtw88" / "firmware" / "rtw8821a_fw.bin"
-DEFAULT_DRIVER = REPO_ROOT / "build" / "t2u"
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent
+_SIBLING_FIRMWARE = SCRIPT_DIR / "rtw8821a_fw.bin"
+_SIBLING_DRIVER = SCRIPT_DIR / "t2u"
+DEFAULT_FIRMWARE = (
+    _SIBLING_FIRMWARE if _SIBLING_FIRMWARE.is_file()
+    else REPO_ROOT / "references" / "rtw88" / "firmware" / "rtw8821a_fw.bin"
+)
+DEFAULT_DRIVER = (
+    _SIBLING_DRIVER if _SIBLING_DRIVER.is_file()
+    else REPO_ROOT / "build" / "t2u"
+)
 
 
 def resolve_driver() -> Path:
@@ -221,20 +231,10 @@ def cmd_capture(args: argparse.Namespace) -> int:
         return 1
 
     fifo_path = args.fifo
+    # Open FIFO directly with O_NOFOLLOW and verify via fstat to avoid stat->open TOCTOU.
+    # (Blocks until Wireshark/reader opens read end, then hands fd directly to t2u.)
     try:
-        st = os.stat(fifo_path)
-    except OSError as exc:
-        print(f"cannot stat fifo {fifo_path}: {exc}", file=sys.stderr)
-        return 2
-    if not stat.S_ISFIFO(st.st_mode):
-        print(f"fifo path is not a named pipe: {fifo_path}", file=sys.stderr)
-        return 2
-
-    # Open FIFO for writing (blocks until Wireshark/reader opens read end),
-    # then hand it directly to t2u as stdout while keeping stderr separate so
-    # only PCAP bytes reach the FIFO.
-    try:
-        fifo_fd = os.open(fifo_path, os.O_WRONLY)
+        fifo_fd = os.open(fifo_path, os.O_WRONLY | os.O_NOFOLLOW)
     except OSError as exc:
         print(f"cannot open fifo {fifo_path}: {exc}", file=sys.stderr)
         return 2
@@ -249,6 +249,7 @@ def cmd_capture(args: argparse.Namespace) -> int:
         print(f"fifo path is not a named pipe: {fifo_path}", file=sys.stderr)
         return 2
     pending_signal = 0
+    stop_deadline: float | None = None
 
     def forward_signal(signum: int, _frame: object) -> None:
         nonlocal pending_signal
@@ -282,6 +283,18 @@ def cmd_capture(args: argparse.Namespace) -> int:
                     proc.send_signal(sig)
                 except OSError:
                     pass
+                if stop_deadline is None:
+                    stop_deadline = time.monotonic() + 3.0
+        if stop_deadline is not None and time.monotonic() >= stop_deadline and proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                code = proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                code = -signal.SIGKILL
+            break
         try:
             code = proc.wait(timeout=0.05)
             break

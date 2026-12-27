@@ -13,6 +13,7 @@ import errno
 import fcntl
 import io
 import json
+import math
 import os
 import stat
 import struct
@@ -20,6 +21,14 @@ import sys
 import zlib
 
 MAX_INCL_LEN = 4 * 1024 * 1024
+MAX_CLIENTS = 4096
+MAX_BSSIDS = 4096
+MAX_SSIDS_PER_BSSID = 64
+MAX_SSIDS_GLOBAL = 4096
+MAX_FREQS_PER_BSSID = 64
+MAX_DEAUTH_PAIRS = 4096
+MAX_DEAUTH_EVENTS_PER_PAIR = 1024
+MAX_SESSIONS = 4096
 EAPOL_LLC = b"\xaa\xaa\x03\x00\x00\x00\x88\x8e"
 
 # Small built-in OUI table for common vendors seen in probe requests.
@@ -167,7 +176,7 @@ def parse_radiotap(data):
                 continue
             if b == 31:  # EXT chain bit, not a field
                 continue
-            if g in (29, 30):
+            if b in (29, 30):
                 return None, "namespace"
             if 23 <= g <= 28:
                 return None, "unsupported"
@@ -219,14 +228,14 @@ def decode_ssid(raw):
     return raw.decode("utf-8", errors="replace")
 
 
-def classify_key_frame(key_info, descriptor_type):
+def classify_key_frame(key_info, descriptor_type, key_nonce=None):
     """Return ('M1'|'M2'|'M3'|'M4'|'group'|None)."""
     if key_info & K_REQUEST:
         return None
-    if not (key_info & K_KEY_TYPE):
-        return "group"
     if descriptor_type != 2:
         return None
+    if not (key_info & K_KEY_TYPE):
+        return "group"
     ack = bool(key_info & K_ACK)
     mic = bool(key_info & K_MIC)
     install = bool(key_info & K_INSTALL)
@@ -236,7 +245,12 @@ def classify_key_frame(key_info, descriptor_type):
     if ack and mic and install:
         return "M3"
     if not ack and mic:
-        return "M4" if secure else "M2"
+        if secure:
+            # During PTK rekeying both M2 and M4 set Secure=1; M2 carries a non-zero SNonce.
+            if key_nonce is not None and any(key_nonce):
+                return "M2"
+            return "M4"
+        return "M2"
     return None
 
 
@@ -250,12 +264,12 @@ class Analyzer:
         self.unsupported_radiotap = 0
         self.namespace_skipped = 0
         self.bad_fcs = 0
-        self.bad_fcs_crc_unconfirmed = 0
         self.encrypted_data = 0
         self.beacons = 0
         self.probe_requests = 0
         self.deauth_frames = 0
         self.disassoc_frames = 0
+        self.protected_deauth_frames = 0
         self.eapol_frames = 0
         self.group_key_frames = 0
         self.msg_counts = {"M1": 0, "M2": 0, "M3": 0, "M4": 0}
@@ -277,6 +291,8 @@ class Analyzer:
         key = mac_str(mac)
         c = self.clients.get(key)
         if c is None:
+            if len(self.clients) >= MAX_CLIENTS:
+                return None
             c = {
                 "mac": key, "probes": 0, "data_frames": 0, "frames": 0,
                 "ssids": set(), "first_ts": ts, "last_ts": ts,
@@ -297,6 +313,7 @@ class Analyzer:
             c["rssi_max"] = rssi if c["rssi_max"] is None else max(c["rssi_max"], rssi)
             c["rssi_sum"] += rssi
             c["rssi_n"] += 1
+        return c
 
     def feed(self, ts, data):
         self.records += 1
@@ -321,11 +338,6 @@ class Analyzer:
 
         if flags & FLAG_F_BADFCS:
             self.bad_fcs += 1
-            if flags & FLAG_F_FCS and len(frame) >= 4:
-                calc = zlib.crc32(frame[:-4]) & 0xFFFFFFFF
-                stored = struct.unpack_from("<I", frame, len(frame) - 4)[0]
-                if calc == stored:
-                    self.bad_fcs_crc_unconfirmed += 1
             return  # skip bad-FCS frames from inventory, beacons, and anomalies
 
         if flags & FLAG_F_FCS:
@@ -346,25 +358,40 @@ class Analyzer:
                 self.probe_requests += 1
                 if is_unicast(sa):
                     ssid = decode_ssid(find_tag_ssid(frame[24:]) if len(frame) >= 24 else None)
-                    self._touch_client(sa, ts, rssi, True)
-                    if ssid is not None:
-                        self.clients[mac_str(sa)]["ssids"].add(ssid)
+                    client = self._touch_client(sa, ts, rssi, True)
+                    if client is not None and ssid is not None and len(client["ssids"]) < MAX_SSIDS_PER_BSSID:
+                        client["ssids"].add(ssid)
             elif subtype == 8:  # Beacon
                 self.beacons += 1
                 bmac = mac_str(bssid)
                 ssid = decode_ssid(find_tag_ssid(frame[36:]) if len(frame) >= 36 else None)
                 if ssid is not None:
-                    self.bssid_ssids[bmac].add(ssid)
-                    self.ssid_bssids[ssid].add(bmac)
-                if freq is not None:
-                    self.bssid_freq_beacons[bmac][freq] += 1
+                    if bmac in self.bssid_ssids or len(self.bssid_ssids) < MAX_BSSIDS:
+                        sset = self.bssid_ssids[bmac]
+                        if ssid in sset or len(sset) < MAX_SSIDS_PER_BSSID:
+                            sset.add(ssid)
+                    if ssid in self.ssid_bssids or len(self.ssid_bssids) < MAX_SSIDS_GLOBAL:
+                        bset = self.ssid_bssids[ssid]
+                        if bmac in bset or len(bset) < MAX_BSSIDS:
+                            bset.add(bmac)
+                if freq is not None and (bmac in self.bssid_freq_beacons or len(self.bssid_freq_beacons) < MAX_BSSIDS):
+                    fmap = self.bssid_freq_beacons[bmac]
+                    if freq in fmap or len(fmap) < MAX_FREQS_PER_BSSID:
+                        fmap[freq] += 1
             elif subtype in (10, 12):  # Disassoc (10) / Deauth (12)
                 src, dst = sa, da
+                is_prot = bool(frame[1] & 0x40)
                 reason = (
-                    None if (frame[1] & 0x40) or len(frame) < 26
+                    None if is_prot or len(frame) < 26
                     else struct.unpack_from("<H", frame, 24)[0]
                 )
-                self.deauth_events[(src, dst)].append((ts, reason, subtype))
+                pair = (src, dst)
+                if pair in self.deauth_events or len(self.deauth_events) < MAX_DEAUTH_PAIRS:
+                    elist = self.deauth_events[pair]
+                    if len(elist) < MAX_DEAUTH_EVENTS_PER_PAIR:
+                        elist.append((ts, reason, subtype, is_prot))
+                if is_prot:
+                    self.protected_deauth_frames += 1
                 if subtype == 12:
                     self.deauth_frames += 1
                 else:
@@ -410,7 +437,8 @@ class Analyzer:
             return
         descriptor_type = frame[off + 4]
         key_info = struct.unpack_from(">H", frame, off + 5)[0]
-        kind = classify_key_frame(key_info, descriptor_type)
+        key_nonce = frame[off + 17:off + 49] if len(frame) >= off + 49 else None
+        kind = classify_key_frame(key_info, descriptor_type, key_nonce)
         if kind is None:
             return
         self.eapol_frames += 1
@@ -419,7 +447,9 @@ class Analyzer:
             return
         self.msg_counts[kind] += 1
         if bssid is not None and sta is not None and is_unicast(sta):
-            self.sessions[(bssid, sta)].add(kind)
+            skey = (bssid, sta)
+            if skey in self.sessions or len(self.sessions) < MAX_SESSIONS:
+                self.sessions[skey].add(kind)
 
     def finalize(self):
         # Deauth/disassoc bursts per (source, target)
@@ -434,13 +464,17 @@ class Analyzer:
                 while j < n and ts[j] - ts[i] <= self.opts.window + 1e-9:
                     j += 1
                 if j - i > self.opts.deauth_threshold:
-                    reasons = sorted({e[1] for e in events[i:j] if e[1] is not None})
-                    subtypes = sorted({e[2] for e in events[i:j]})
+                    burst_ev = events[i:j]
+                    reasons = sorted({e[1] for e in burst_ev if e[1] is not None})
+                    subtypes = sorted({e[2] for e in burst_ev})
+                    prot_count = sum(1 for e in burst_ev if e[3])
                     deauth_bursts.append({
                         "type": "deauth_burst",
                         "source": mac_str(src),
                         "target": mac_str(dst),
                         "count": j - i,
+                        "protected_count": prot_count,
+                        "unprotected_count": (j - i) - prot_count,
                         "window_span": round(ts[j - 1] - ts[i], 6),
                         "start_ts": ts[i],
                         "end_ts": ts[j - 1],
@@ -547,6 +581,7 @@ class Analyzer:
             "beacons": self.beacons,
             "deauth_frames": self.deauth_frames,
             "disassoc_frames": self.disassoc_frames,
+            "protected_deauth_frames": self.protected_deauth_frames,
             "client_count": len(clients_out),
             "clients": clients_out,
             "anomaly_count": len(deauth_bursts) + len(ssid_churn) + len(shared_ssids) + len(channel_hops),
@@ -620,18 +655,20 @@ def analyze_stream(stream, opts, pcap_name="-"):
 
 
 def _csv_cell(val):
-    s = str(val)
-    return "'" + s if s[:1] in ("=", "+", "-", "@", "\t", "\r") else s
+    s = "" if val is None else str(val)
+    prefixes = ("=", "+", "-", "@", "\t", "\r", "\n")
+    return "'" + s if s[:1] in prefixes or s.lstrip(" ")[:1] in prefixes else s
 
 
 def _open_regular_output(path, mode=0o644):
-    flags = os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    flags = os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     if hasattr(os, "O_CLOEXEC"):
         flags |= os.O_CLOEXEC
     fd = os.open(path, flags, mode)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError(errno.EINVAL, f"refusing non-regular output path: {path}")
+        os.ftruncate(fd, 0)
         cur = fcntl.fcntl(fd, fcntl.F_GETFL)
         fcntl.fcntl(fd, fcntl.F_SETFL, cur & ~os.O_NONBLOCK)
         return fd
@@ -816,8 +853,8 @@ def main(argv=None):
                       ("--min-beacons-per-channel", args.min_beacons_per_channel)):
         if val < 1:
             p.error(f"{name} must be >= 1")
-    if args.window <= 0:
-        p.error("--window must be > 0")
+    if not math.isfinite(args.window) or args.window <= 0:
+        p.error("--window must be finite and > 0")
 
     try:
         if args.pcap == "-":

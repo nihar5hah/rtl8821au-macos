@@ -127,20 +127,13 @@ static void karmaDefaultBssid(unsigned channel, uint8_t bssid[6]) {
   bssid[3] = 0x52; bssid[4] = 0x4d; bssid[5] = (uint8_t)channel;
 }
 
-// Parse a Probe Request (FC 0x0040), optionally carrying a Radiotap header.
+// Parse a raw Probe Request MPDU (FC 0x0040) without Radiotap stripping.
 // Returns 1 for a valid Probe Request with an SSID IE, 0 for another frame,
 // -1 for a malformed Probe Request or information element length.
-static int karmaParseProbeRequest(const uint8_t *frame, size_t length,
-                                  struct KarmaProbeRequest *out) {
+static int karmaParseProbeRequestMpdu(const uint8_t *frame, size_t length,
+                                      struct KarmaProbeRequest *out) {
   if (!frame || !out) return -1;
   memset(out, 0, sizeof(*out));
-  // Strip Radiotap only when the header fully validates (version 0, length,
-  // present-field bitmap and field bounds). Raw MPDUs stay untouched.
-  struct RadiotapTx rt;
-  if (length >= 8 && frame[0] == 0 && parseRadiotapTx(frame, length, &rt)) {
-    frame = rt.mpdu;
-    length = rt.length;
-  }
   if (length < 24) return 0;
   if (frame[0] != 0x40 || (frame[1] & 0xc7) != 0 || (frame[22] & 15) != 0) return 0;
   if (!unicastMac(frame + 10)) return -1;
@@ -168,6 +161,21 @@ static int karmaParseProbeRequest(const uint8_t *frame, size_t length,
   if (!out->hasSsid) return -1;
   out->wildcard = out->ssidLen == 0;
   return 1;
+}
+
+// Parse a Probe Request (FC 0x0040), optionally carrying a Radiotap header.
+static int karmaParseProbeRequest(const uint8_t *frame, size_t length,
+                                  struct KarmaProbeRequest *out) {
+  if (!frame || !out) return -1;
+  memset(out, 0, sizeof(*out));
+  // Strip Radiotap only when the header fully validates (version 0, length,
+  // present-field bitmap and field bounds). Raw MPDUs stay untouched.
+  struct RadiotapTx rt;
+  if (length >= 8 && frame[0] == 0 && parseRadiotapTx(frame, length, &rt)) {
+    frame = rt.mpdu;
+    length = rt.length;
+  }
+  return karmaParseProbeRequestMpdu(frame, length, out);
 }
 
 // Build a Probe Response MPDU (no FCS, no TX descriptor). IEs are emitted in
@@ -406,6 +414,7 @@ static int karmaRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
   if (!result) result = setRadioChannelDir(usb, efuse, channel, width, 0, &l1);
   if (!result) result = programChannelTxPower(usb, efuse, channel, width, 0);
   if (!result) result = calibrateRadio(usb, channel, width);
+  if (!result) forceDfsTxNotice(channel);
   if (!result) result = writeReg(usb, 0x51b, 1, band24(channel) ? 20 : 9);
   if (!result) result = updateReg(usb, 0x440, 4, 0xfffff, band24(channel) ? 0x15f : 0x150);
   if (!result) result = writeReg(usb, 0x522, 1, 0x6f);
@@ -470,9 +479,9 @@ static int karmaRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
       offset += rx.consumed;
       if (rx.c2h || rx.bad || rx.crcError) continue;
       struct KarmaProbeRequest req;
-      // APP_FCS keeps the 4-byte FCS in rx.frame; parse only the MPDU body.
+      // APP_FCS keeps the 4-byte FCS in rx.frame; parse only the raw MPDU body (no Radiotap strip).
       size_t frameLen = rx.length > 4 ? rx.length - 4 : 0;
-      int parsed = karmaParseProbeRequest(rx.frame, frameLen, &req);
+      int parsed = karmaParseProbeRequestMpdu(rx.frame, frameLen, &req);
       if (parsed < 0) { st.malformed++; continue; }
       if (parsed == 0) continue;
       st.probes++;
@@ -495,7 +504,7 @@ static int karmaRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
       uint16_t seq = (uint16_t)(st.seq++ & 0x0fffu);
       struct KarmaProbeResponseSpec spec = {
         .ssidLen = ssidLen, .channel = (uint8_t)channel, .seq = seq,
-        .privacy = cfg->privacy, .includeRsn = cfg->privacy, .includeTim = true
+        .privacy = cfg->privacy, .includeRsn = cfg->privacy, .includeTim = false
       };
       memcpy(spec.bssid, bssid, 6);
       memcpy(spec.requester, req.requester, 6);
@@ -513,7 +522,6 @@ static int karmaRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
   }
   result = afterCleanup(result, rxStop());
   result = afterCleanup(result, writeReg(usb, 0x522, 1, 0xff));
-  if (result == 0 && interrupted) result = 0; // Ctrl-C is a clean exit for the responder.
   fprintf(stderr, "karma summary: probes=%llu replies=%llu beacons=%llu ssids=%u ssids_dropped=%llu rate_limited=%llu malformed=%llu\n",
           (unsigned long long)st.probes, (unsigned long long)st.replies,
           (unsigned long long)st.beacons, st.ssidCount,
@@ -869,10 +877,12 @@ static int karmaSelftest(void) {
   rawWithLen[2] = 8; rawWithLen[3] = 0;
   if (karmaParseProbeRequest(rawWithLen, p, &req) != 1 || req.ssidLen != 7 ||
       memcmp(req.ssid, "HomeNet", 7) || req.wildcard) return 1;
-  // Radiotap-wrapped Probe Request (minimal header).
+  // Radiotap-wrapped Probe Request (minimal header) accepted by karmaParseProbeRequest(),
+  // ignored by raw-MPDU karmaParseProbeRequestMpdu().
   uint8_t rtProbe[128] = {0};
   rtProbe[0] = 0; rtProbe[2] = 8; memcpy(rtProbe + 8, probe, p);
   if (karmaParseProbeRequest(rtProbe, 8 + p, &req) != 1 || req.ssidLen != 7) return 1;
+  if (karmaParseProbeRequestMpdu(rtProbe, 8 + p, &req) != 0) return 1;
   // Radiotap-wrapped Probe Request with FLAGS+RATE+CHANNEL present fields.
   uint8_t rtFull[160] = {0};
   rtFull[0] = 0; rtFull[2] = 14;

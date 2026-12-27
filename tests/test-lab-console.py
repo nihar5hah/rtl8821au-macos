@@ -490,6 +490,50 @@ class SessionLogTests(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn("symlink", r.stderr)
 
+    def test_redaction_fifo_fd_equals_and_firmware_help(self):
+        log = self.dir / "redact.jsonl"
+        r = run_lab([
+            "--json", "--dry-run", "--log", str(log), "--scripts-dir", str(self.scripts),
+            "wps", "pixie", "--pin", "12345670", "--device-password=deadbeef",
+            "--dh-private=cafebabe", "--passphrase=supersecret", "--passphrase-fd=5",
+        ])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for secret in ("12345670", "deadbeef", "cafebabe", "supersecret"):
+            self.assertNotIn(secret, r.stdout)
+            self.assertNotIn(secret, log.read_text())
+        obj = json.loads(r.stdout)
+        self.assertIn("[redacted]", obj["argv"])
+        self.assertIn("--device-password=[redacted]", obj["argv"])
+        self.assertIn("--dh-private=[redacted]", obj["argv"])
+        self.assertIn("--passphrase=[redacted]", obj["argv"])
+
+        # Real --json run also redacts stdout.
+        r_real = run_lab(["--json", "--binary", str(self.bin), "deauth", "--pin=99887766"])
+        self.assertEqual(r_real.returncode, 3)
+        self.assertNotIn("99887766", r_real.stdout)
+        self.assertIn("--pin=[redacted]", json.loads(r_real.stdout)["argv"])
+
+        # FIFO log path is rejected without hanging.
+        fifo = self.dir / "lab.fifo"
+        os.mkfifo(str(fifo))
+        r_fifo = run_lab(["--dry-run", "--log", str(fifo), "monitor", "fw.bin"], timeout=5)
+        self.assertEqual(r_fifo.returncode, 2, r_fifo.stderr)
+
+        # inherited_fds parses --passphrase-fd=N syntax.
+        import importlib.util
+        s = importlib.util.spec_from_file_location("t2u_lab", LAB)
+        lab_mod = importlib.util.module_from_spec(s)
+        s.loader.exec_module(lab_mod)
+        self.assertEqual(lab_mod.inherited_fds(["--passphrase-fd=5", "--ap-passphrase-fd", "6"]), (5, 6))
+        self.assertFalse(hasattr(lab_mod, "tool_location"))
+
+        # Help uses FIRMWARE instead of IFACE for binary commands.
+        rh = run_lab(["help"])
+        self.assertEqual(rh.returncode, 0)
+        self.assertIn("t2u inject FIRMWARE", rh.stdout)
+        self.assertIn("t2u monitor FIRMWARE", rh.stdout)
+        self.assertNotIn("t2u inject IFACE", rh.stdout)
+
 
 # ---------------------------------------------------------------------------
 # pcap-analyze --devices-json

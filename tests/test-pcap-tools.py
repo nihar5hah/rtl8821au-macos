@@ -340,6 +340,33 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(r_sym.returncode, 2)
         self.assertEqual(target.read_bytes(), b"untouched")
 
+    def test_inplace_hardlink_and_spill_merge(self):
+        orig = make_pcap([(F(b"H2", 2), 200, 0), (F(b"H0", 0), 100, 0), (F(b"H1", 1), 150, 0)])
+        src = self.put("src.pcap", orig)
+        link = self.dir / "hard.pcap"
+        os.link(src, link)
+
+        # Output aliasing input directly or via hardlink must not truncate input.
+        r = run_tool(MERGE, ["-o", link, src])
+        self.assertEqual(r.returncode, 0, r.stderr.decode())
+        parsed = parse_pcap(link.read_bytes())
+        self.assertEqual([rec["sec"] for rec in parsed["records"]], [100, 150, 200])
+
+        # Spilled external-sort runs preserve exact order when run_max_bytes is tiny.
+        import importlib.util, io
+        spec = importlib.util.spec_from_file_location("t2u_pcap_merge", MERGE)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        entries = [(F(bytes([i]), i % 3), 500 - i, 0) for i in range(12)]
+        raw = make_pcap(entries)
+        fh = io.BytesIO(raw[24:])
+        info = mod.parse_global_header(raw[:24], "mem")
+        stats = {"records_read": 0, "truncated_tail": 0, "out_of_order": 0, "min_ts": None, "max_ts": None}
+        items = list(mod.iter_records(fh, info, False, 0, stats, run_max_bytes=64))
+        self.assertEqual([k[0] for k, _ in items], list(range(489, 501)))
+        self.assertEqual(stats["records_read"], 12)
+        self.assertEqual(stats["out_of_order"], 11)
+
 
 # ===========================================================================
 # t2u-remote-pcap.py
@@ -809,6 +836,61 @@ class RemoteTests(unittest.TestCase):
                 {"endian": "<", "is_ns": False},
                 {"records": 0, "bytes_written": 0, "truncated_tail": 0}, False,
             )
+
+    def test_resync_skips_midstream_wrong_linktype_and_validation(self):
+        # Garbage followed by a magic+v2+linktype=105 collision, then real DLT 127 header.
+        real_hdr = global_header(linktype=127)
+        rec = record_bytes(F(b"OK", 1), 123, 0)
+        fake_hdr = global_header(linktype=105)
+        wire = b"\xaa\xbb\xcc" + fake_hdr + b"\xde\xad" + real_hdr + rec
+        port, state = self.raw_server([wire])
+        out = self.dir / "mid_resync.pcap"
+        r = self.run_client("127.0.0.1:%d" % port, "-w", out, timeout=15)
+        state["done"].wait(timeout=10)
+        self.assertEqual(r.returncode, 0, r.stderr.decode())
+        self.assertEqual(out.read_bytes(), real_hdr + rec)
+
+        # Port 0 rejected for --connect, NaN/Inf rejected on float flags.
+        for bad_args in (
+            ["--connect", "127.0.0.1:0"],
+            ["--connect", "127.0.0.1:9999", "--connect-timeout", "inf"],
+            ["--listen", "127.0.0.1:0", "--replay", self.put("x.pcap", real_hdr), "--speed", "nan"],
+        ):
+            r = run_tool(REMOTE, bad_args, timeout=10)
+            self.assertEqual(r.returncode, 2, bad_args)
+
+        # LiveHub.stream_to exits cleanly (no deadlock) if hub closes before header.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("t2u_remote_pcap", REMOTE)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        hub = mod.LiveHub(16)
+        done = threading.Event()
+        threading.Thread(target=lambda: (hub.stream_to(None), done.set()), daemon=True).start()
+        time.sleep(0.05)
+        hub.close()
+        self.assertTrue(done.wait(timeout=2.0), "LiveHub.stream_to deadlocked on early close")
+
+    def test_replay_serves_multiple_clients_concurrently(self):
+        data = make_pcap([(F(b"M0", 1), 1000, 0), (F(b"M1", 2), 1000, 100)])
+        src = self.put("multi.pcap", data)
+        proc, port = self.start_replay_server(src, "--loop", "--max-clients", "2", "--max-active-clients", "4")
+        c1 = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self._sockets.append(c1)
+        # Keep c1 connected and idle while c2 connects and receives full replay stream.
+        c2 = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self._sockets.append(c2)
+        c2.settimeout(5)
+        buf = bytearray()
+        while len(buf) < len(data):
+            chunk = c2.recv(4096)
+            if not chunk:
+                break
+            buf.extend(chunk)
+        self.assertEqual(bytes(buf[:len(data)]), data)
+        c1.close()
+        c2.close()
+        self.assertEqual(proc.wait(timeout=10), 0)
 
 
 if __name__ == "__main__":

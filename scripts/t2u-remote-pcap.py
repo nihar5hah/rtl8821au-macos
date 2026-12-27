@@ -18,11 +18,15 @@ Kismet / Wireshark usage notes: see --kismet-notes or the KISMET_NOTES text.
 """
 
 import argparse
+import errno
+import fcntl
 import ipaddress
 import json
+import math
 import os
 import shlex
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -95,7 +99,27 @@ def log(message):
     sys.stderr.flush()
 
 
-def parse_hostport(text, default_host=DEFAULT_HOST):
+def _open_regular(path, flags, mode=0o644, truncate=False):
+    """Open a regular file safely with O_NOFOLLOW | O_NONBLOCK and S_ISREG check."""
+    open_flags = flags | os.O_NOFOLLOW | os.O_NONBLOCK
+    if hasattr(os, "O_CLOEXEC"):
+        open_flags |= os.O_CLOEXEC
+    fd = os.open(path, open_flags, mode)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file")
+        if truncate:
+            os.ftruncate(fd, 0)
+        cur = fcntl.fcntl(fd, fcntl.F_GETFL)
+        fcntl.fcntl(fd, fcntl.F_SETFL, cur & ~os.O_NONBLOCK)
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def parse_hostport(text, default_host=DEFAULT_HOST, allow_port_zero=True):
     """Parse 'HOST:PORT', '[v6]:PORT', or 'PORT' into (host, port)."""
     text = text.strip()
     if not text:
@@ -119,7 +143,8 @@ def parse_hostport(text, default_host=DEFAULT_HOST):
         port = int(port_text, 10)
     except ValueError:
         raise RemotePcapError("invalid port in %r" % text)
-    if not 0 <= port <= 65535:
+    min_port = 0 if allow_port_zero else 1
+    if not min_port <= port <= 65535:
         raise RemotePcapError("port %d out of range in %r" % (port, text))
     return host, port
 
@@ -217,10 +242,15 @@ def read_global_header(stream):
                     )
                     if major == 2:
                         if linktype != DLT_IEEE802_11_RADIO:
-                            raise RemotePcapError(
-                                "stream linktype %d is not 127 "
-                                "(DLT_IEEE802_11_RADIO)" % linktype
-                            )
+                            # Reject a coherent wrong-linktype header at stream start;
+                            # skip magic collisions encountered mid-stream while resyncing.
+                            if dropped == 0 and i == 0:
+                                raise RemotePcapError(
+                                    "stream linktype %d is not 127 "
+                                    "(DLT_IEEE802_11_RADIO)" % linktype
+                                )
+                            i += 1
+                            continue
                         if i:
                             dropped += i
                             del buf[:i]
@@ -253,7 +283,8 @@ def read_global_header(stream):
 def load_replay(path):
     """Load and validate a pcap file for replay. Returns header+raw records."""
     try:
-        with open(path, "rb") as fh:
+        fd = _open_regular(path, os.O_RDONLY)
+        with os.fdopen(fd, "rb") as fh:
             data = fh.read()
     except OSError as exc:
         raise RemotePcapError(
@@ -376,23 +407,50 @@ def run_listen_replay(args, host, port):
     bound_host, bound_port = bound[0], bound[1]
     log("listening on %s:%d" % (bound_host, bound_port))
     served = 0
+    lock = threading.Lock()
+    active = [0]
+    srv.settimeout(0.2)
+
+    def handle(conn):
+        try:
+            serve_replay_connection(conn, replay, args)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+            with lock:
+                active[0] -= 1
+
     try:
         while args.max_clients == 0 or served < args.max_clients:
             try:
                 conn, _addr = srv.accept()
-            except InterruptedError:
+            except (socket.timeout, InterruptedError):
                 continue
+            with lock:
+                if active[0] >= args.max_active_clients:
+                    log(
+                        "max active clients (%d) reached; rejecting connection"
+                        % args.max_active_clients
+                    )
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                    continue
+                active[0] += 1
             conn.settimeout(5.0)
             served += 1
-            try:
-                serve_replay_connection(conn, replay, args)
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-                pass
-            finally:
-                try:
-                    conn.close()
-                except OSError:
-                    pass
+            threading.Thread(target=handle, args=(conn,), daemon=True).start()
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            with lock:
+                if active[0] == 0:
+                    break
+            time.sleep(0.01)
     except KeyboardInterrupt:
         pass
     finally:
@@ -450,10 +508,12 @@ class LiveHub:
 
     def stream_to(self, conn):
         with self.cond:
-            while self.header is None and self.fatal is None:
+            while self.header is None and self.fatal is None and not self.closed:
                 self.cond.wait()
             if self.fatal is not None:
                 raise RemotePcapError(self.fatal)
+            if self.header is None:
+                return
             header = self.header
             cursor = self.ring[0][0] if self.ring else self.next_seq
         conn.sendall(header)
@@ -517,7 +577,20 @@ def open_live_source(args):
             read_fn = getattr(fh, "read1", fh.read)
             return read_fn, (lambda: None), "stdin"
         try:
-            fh = open(args.fifo, "rb", buffering=0)
+            open_flags = os.O_RDONLY | os.O_NOFOLLOW
+            if hasattr(os, "O_CLOEXEC"):
+                open_flags |= os.O_CLOEXEC
+            fd = os.open(args.fifo, open_flags)
+            try:
+                st = os.fstat(fd)
+                if not (stat.S_ISFIFO(st.st_mode) or stat.S_ISREG(st.st_mode)):
+                    raise RemotePcapError(
+                        "cannot open FIFO %s: not a FIFO or regular file" % args.fifo
+                    )
+                fh = os.fdopen(fd, "rb", buffering=0)
+            except Exception:
+                os.close(fd)
+                raise
         except OSError as exc:
             raise RemotePcapError(
                 "cannot open FIFO %s: %s" % (args.fifo, exc.strerror or exc)
@@ -546,7 +619,7 @@ def open_live_source(args):
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=2)
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired):
             pass
         try:
             if proc.stdout is not None:
@@ -666,8 +739,8 @@ def _open_client_output(out_path):
     if out_path in (None, "-"):
         return sys.stdout.buffer, False
     try:
-        fd = os.open(
-            out_path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW, 0o644
+        fd = _open_regular(
+            out_path, os.O_CREAT | os.O_WRONLY, 0o644, truncate=True
         )
     except OSError as exc:
         raise RemotePcapError(
@@ -710,7 +783,7 @@ def stream_client_records(stream, info, out_fh, out_info, stats, convert):
 
 
 def run_connect(args):
-    host, port = parse_hostport(args.connect)
+    host, port = parse_hostport(args.connect, allow_port_zero=False)
     out_path = args.write
     out_fh = None
     close_out = False
@@ -770,6 +843,7 @@ def run_connect(args):
         while True:
             try:
                 sock = socket.create_connection((host, port), timeout=args.connect_timeout)
+                sock.settimeout(None)
             except OSError as exc:
                 if not wait_for_retry("cannot connect to %s:%d: %s" % (host, port, exc)):
                     break
@@ -926,22 +1000,27 @@ def main(argv=None):
         return 0
     if (args.listen is None) == (args.connect is None):
         parser.error("exactly one of --listen or --connect is required")
-    if args.speed < 0:
-        parser.error("--speed must be >= 0")
+    if not math.isfinite(args.speed) or args.speed < 0:
+        parser.error("--speed must be finite and >= 0")
     if args.max_clients < 0:
         parser.error("--max-clients must be >= 0")
     if args.max_active_clients < 1:
         parser.error("--max-active-clients must be >= 1")
     if args.ring < 1:
         parser.error("--ring must be >= 1")
-    if args.chunk_size < 0 or args.chunk_delay < 0:
-        parser.error("--chunk-size/--chunk-delay must be >= 0")
+    if args.chunk_size < 0 or not math.isfinite(args.chunk_delay) or args.chunk_delay < 0:
+        parser.error("--chunk-size/--chunk-delay must be finite and >= 0")
     if args.reconnect_attempts < 0:
         parser.error("--reconnect-attempts must be >= 0")
-    if args.reconnect_delay < 0 or args.reconnect_max_delay < 0:
-        parser.error("--reconnect-delay/--reconnect-max-delay must be >= 0")
-    if args.connect_timeout <= 0:
-        parser.error("--connect-timeout must be > 0")
+    if (
+        not math.isfinite(args.reconnect_delay)
+        or not math.isfinite(args.reconnect_max_delay)
+        or args.reconnect_delay < 0
+        or args.reconnect_max_delay < 0
+    ):
+        parser.error("--reconnect-delay/--reconnect-max-delay must be finite and >= 0")
+    if not math.isfinite(args.connect_timeout) or args.connect_timeout <= 0:
+        parser.error("--connect-timeout must be finite and > 0")
 
     if args.listen is not None:
         if args.write != "-":

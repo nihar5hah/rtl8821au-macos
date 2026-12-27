@@ -20,15 +20,21 @@ Usage:
 """
 
 import argparse
+import errno
+import fcntl
 import heapq
 import json
 import os
+import stat
 import struct
 import sys
+import tempfile
 
 MAX_RECORD_LEN = 4 * 1024 * 1024
+RUN_MAX_BYTES = 32 * 1024 * 1024
 GLOBAL_HEADER_LEN = 24
 RECORD_HEADER_LEN = 16
+SPILL_HEADER_STRUCT = struct.Struct("<IIQQI")
 
 # file magic bytes -> (struct endianness, nanosecond resolution)
 PCAP_MAGICS = {
@@ -89,61 +95,106 @@ def convert_frac(frac, in_ns, out_ns):
     return frac * 1000
 
 
-def iter_records(fh, info, out_ns, file_idx, stats):
+def _spill_run(run):
+    run.sort(key=lambda item: item[0])
+    tf = tempfile.TemporaryFile()
+    for (ts_sec, frac_out, file_idx, pkt_idx), raw_rec in run:
+        tf.write(SPILL_HEADER_STRUCT.pack(ts_sec, frac_out, file_idx, pkt_idx, len(raw_rec)))
+        tf.write(raw_rec)
+    tf.flush()
+    tf.seek(0)
+    return tf
+
+
+def _iter_spilled_run(tf):
+    try:
+        while True:
+            hdr = tf.read(SPILL_HEADER_STRUCT.size)
+            if not hdr:
+                break
+            ts_sec, frac_out, file_idx, pkt_idx, rec_len = SPILL_HEADER_STRUCT.unpack(hdr)
+            raw_rec = tf.read(rec_len)
+            if len(raw_rec) < rec_len:
+                raise MergeError("corrupt temporary merge run")
+            yield ((ts_sec, frac_out, file_idx, pkt_idx), raw_rec)
+    finally:
+        tf.close()
+
+
+def iter_records(fh, info, out_ns, file_idx, stats, run_max_bytes=RUN_MAX_BYTES):
     """Yield ((ts_sec, ts_frac_out, file_idx, pkt_idx), raw_record_bytes).
 
     Stats records_read / truncated_tail / out_of_order are updated in place
     as the generator is consumed.  Each input is sorted by its merge key
-    before yielding so slightly out-of-order records inside one capture are
-    still merged correctly (a plain heapq.merge over unsorted per-file
-    streams would hold back an earlier timestamp that follows a later one).
+    before yielding so out-of-order records inside one capture are still
+    merged correctly; runs larger than run_max_bytes spill to temp files.
     """
-    # ponytail: one input is buffered and sorted in memory; stream lazily if
-    # multi-GB captures ever need merging.
     pending = []
+    pending_bytes = 0
+    spilled = []
     pkt_idx = 0
     prev_ts = None
     in_ns = info["is_ns"]
     endian = info["endian"]
     read = fh.read
-    while True:
-        head = read(RECORD_HEADER_LEN)
-        if not head:
-            break
-        if len(head) < RECORD_HEADER_LEN:
-            stats["truncated_tail"] += 1
-            break
-        ts_sec, ts_frac, incl_len, orig_len = struct.unpack(endian + "IIII", head)
-        if incl_len > MAX_RECORD_LEN:
-            stats["truncated_tail"] += 1
-            break
-        payload = read(incl_len)
-        if len(payload) < incl_len:
-            stats["truncated_tail"] += 1
-            break
-        frac_limit = 1_000_000_000 if in_ns else 1_000_000
-        if ts_frac >= frac_limit:
-            ts_sec += ts_frac // frac_limit
-            ts_frac %= frac_limit
-            if ts_sec > 0xFFFFFFFF:
+    try:
+        while True:
+            head = read(RECORD_HEADER_LEN)
+            if not head:
+                break
+            if len(head) < RECORD_HEADER_LEN:
                 stats["truncated_tail"] += 1
                 break
-        frac_out = convert_frac(ts_frac, in_ns, out_ns)
-        cur_ts = (ts_sec, frac_out)
-        if prev_ts is not None and cur_ts < prev_ts:
-            stats["out_of_order"] += 1
-        prev_ts = cur_ts
-        if stats["min_ts"] is None or cur_ts < tuple(stats["min_ts"]):
-            stats["min_ts"] = list(cur_ts)
-        if stats["max_ts"] is None or cur_ts > tuple(stats["max_ts"]):
-            stats["max_ts"] = list(cur_ts)
-        stats["records_read"] += 1
-        out_head = struct.pack("<IIII", ts_sec, frac_out, incl_len, orig_len)
-        pending.append(((ts_sec, frac_out, file_idx, pkt_idx), out_head + payload))
-        pkt_idx += 1
-    pending.sort(key=lambda item: item[0])
-    for item in pending:
-        yield item
+            ts_sec, ts_frac, incl_len, orig_len = struct.unpack(endian + "IIII", head)
+            if incl_len > MAX_RECORD_LEN:
+                stats["truncated_tail"] += 1
+                break
+            payload = read(incl_len)
+            if len(payload) < incl_len:
+                stats["truncated_tail"] += 1
+                break
+            frac_limit = 1_000_000_000 if in_ns else 1_000_000
+            if ts_frac >= frac_limit:
+                ts_sec += ts_frac // frac_limit
+                ts_frac %= frac_limit
+                if ts_sec > 0xFFFFFFFF:
+                    stats["truncated_tail"] += 1
+                    break
+            frac_out = convert_frac(ts_frac, in_ns, out_ns)
+            cur_ts = (ts_sec, frac_out)
+            if prev_ts is not None and cur_ts < prev_ts:
+                stats["out_of_order"] += 1
+            prev_ts = cur_ts
+            if stats["min_ts"] is None or cur_ts < tuple(stats["min_ts"]):
+                stats["min_ts"] = list(cur_ts)
+            if stats["max_ts"] is None or cur_ts > tuple(stats["max_ts"]):
+                stats["max_ts"] = list(cur_ts)
+            stats["records_read"] += 1
+            raw_rec = struct.pack("<IIII", ts_sec, frac_out, incl_len, orig_len) + payload
+            pending.append(((ts_sec, frac_out, file_idx, pkt_idx), raw_rec))
+            pending_bytes += len(raw_rec)
+            pkt_idx += 1
+            if pending_bytes >= run_max_bytes:
+                spilled.append(_spill_run(pending))
+                pending.clear()
+                pending_bytes = 0
+        pending.sort(key=lambda item: item[0])
+        if not spilled:
+            for item in pending:
+                yield item
+            return
+        if pending:
+            spilled.append(_spill_run(pending))
+            pending.clear()
+        run_iters = [_iter_spilled_run(tf) for tf in spilled]
+        for item in heapq.merge(*run_iters):
+            yield item
+    finally:
+        for tf in spilled:
+            try:
+                tf.close()
+            except OSError:
+                pass
 
 
 def open_inputs(inputs):
@@ -160,7 +211,19 @@ def open_inputs(inputs):
                 should_close = False
             else:
                 try:
-                    fh = open(path, "rb")
+                    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                    if hasattr(os, "O_CLOEXEC"):
+                        flags |= os.O_CLOEXEC
+                    fd = os.open(path, flags)
+                    try:
+                        if not stat.S_ISREG(os.fstat(fd).st_mode):
+                            raise MergeError("refusing non-regular input %s" % path)
+                        cur = fcntl.fcntl(fd, fcntl.F_GETFL)
+                        fcntl.fcntl(fd, fcntl.F_SETFL, cur & ~os.O_NONBLOCK)
+                        fh = os.fdopen(fd, "rb")
+                    except Exception:
+                        os.close(fd)
+                        raise
                 except OSError as exc:
                     raise MergeError("cannot open %s: %s" % (path, exc.strerror or exc))
                 should_close = True
@@ -283,23 +346,28 @@ def main(argv=None):
     opened = []
     out_fh = None
     close_out = False
+    tmp_path = None
     try:
-        # Open and validate every input once before creating/truncating output.
+        # Open and validate every input once before creating/replacing output.
         opened = open_inputs(args.inputs)
         if args.output == "-":
             out_fh = sys.stdout.buffer
         else:
+            if os.path.lexists(args.output):
+                st = os.lstat(args.output)
+                if stat.S_ISLNK(st.st_mode):
+                    raise MergeError("refusing symlink output %s" % args.output)
+                if not stat.S_ISREG(st.st_mode):
+                    raise MergeError("refusing non-regular output %s" % args.output)
+            parent = os.path.dirname(os.path.abspath(args.output)) or "."
             try:
-                fd = os.open(
-                    args.output,
-                    os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW,
-                    0o644,
-                )
+                fd, tmp_path = tempfile.mkstemp(dir=parent, suffix=".tmp")
             except OSError as exc:
                 raise MergeError(
                     "cannot open output %s: %s" % (args.output, exc.strerror or exc)
                 )
             try:
+                os.fchmod(fd, 0o644)
                 out_fh = os.fdopen(fd, "wb")
             except Exception:
                 os.close(fd)
@@ -307,8 +375,13 @@ def main(argv=None):
             close_out = True
         stats = merge(args.inputs, out_fh, args.nano, opened=opened)
         if close_out:
+            os.fsync(out_fh.fileno())
             out_fh.close()
             close_out = False
+            close_opened(opened)
+            opened = []
+            os.replace(tmp_path, args.output)
+            tmp_path = None
         else:
             out_fh.flush()
         if args.stats:
@@ -336,6 +409,11 @@ def main(argv=None):
         if close_out and out_fh is not None:
             try:
                 out_fh.close()
+            except OSError:
+                pass
+        if tmp_path is not None and os.path.lexists(tmp_path):
+            try:
+                os.unlink(tmp_path)
             except OSError:
                 pass
 

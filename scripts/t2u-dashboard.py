@@ -17,6 +17,7 @@ import errno
 import fcntl
 import ipaddress
 import json
+import math
 import os
 import select
 import shlex
@@ -35,6 +36,8 @@ MAX_SSE_CLIENTS = 16
 MAX_RSSI_SAMPLES = 120
 MAX_EVENTS = 100
 MAX_ALERTS = 50
+MAX_STR_LEN = 256
+SSE_MIN_INTERVAL = 0.15
 
 INDEX_HTML = """<!doctype html>
 <html lang="en">
@@ -144,6 +147,7 @@ svg.chart { width: 100%; height: 150px; background: #0c1015; border: 1px solid v
   <section class="card span-8">
     <h2>RSSI Time Series</h2>
     <svg id="rssi-svg" class="chart" viewBox="0 0 600 150" preserveAspectRatio="none"></svg>
+    <svg id="rssi-raw-svg" class="chart" style="margin-top:8px;height:110px" viewBox="0 0 600 110" preserveAspectRatio="none"></svg>
   </section>
 
   <section class="card span-4">
@@ -210,10 +214,11 @@ svg.chart { width: 100%; height: 150px; background: #0c1015; border: 1px solid v
     addMetric(grid, "Thermal", s.thermal);
   }
 
-  function renderRssiChart(series) {
-    const svg = document.getElementById("rssi-svg");
+  function renderRssiSeries(svgId, series, emptyLabel, defaultMin, defaultMax, strokeColor, height) {
+    const svg = document.getElementById(svgId);
+    if (!svg) return;
     clearEl(svg);
-    const W = 600, H = 150, PAD = 16;
+    const W = 600, H = height, PAD = 16;
     for (let i = 0; i <= 4; i++) {
       const y = PAD + ((H - 2 * PAD) * i) / 4;
       const line = document.createElementNS(SVG_NS, "line");
@@ -232,13 +237,13 @@ svg.chart { width: 100%; height: 150px; background: #0c1015; border: 1px solid v
       txt.setAttribute("fill", "#8b9bb0");
       txt.setAttribute("text-anchor", "middle");
       txt.setAttribute("font-size", "12");
-      txt.textContent = "Waiting for RSSI samples";
+      txt.textContent = emptyLabel;
       svg.appendChild(txt);
       return;
     }
     const vals = series.map(function (p) { return p.value; });
-    const minV = Math.min.apply(null, vals.concat([-95]));
-    const maxV = Math.max.apply(null, vals.concat([minV + 10]));
+    const minV = Math.min.apply(null, vals.concat([defaultMin]));
+    const maxV = Math.max.apply(null, vals.concat([defaultMax, minV + 10]));
     const span = maxV - minV || 1;
     const pts = series.map(function (p, idx) {
       const x = series.length === 1 ? W / 2 : PAD + ((W - 2 * PAD) * idx) / (series.length - 1);
@@ -247,7 +252,7 @@ svg.chart { width: 100%; height: 150px; background: #0c1015; border: 1px solid v
     }).join(" ");
     const poly = document.createElementNS(SVG_NS, "polyline");
     poly.setAttribute("fill", "none");
-    poly.setAttribute("stroke", "#38bdf8");
+    poly.setAttribute("stroke", strokeColor);
     poly.setAttribute("stroke-width", "2");
     poly.setAttribute("points", pts);
     svg.appendChild(poly);
@@ -261,6 +266,11 @@ svg.chart { width: 100%; height: 150px; background: #0c1015; border: 1px solid v
     lbl.setAttribute("font-size", "11");
     lbl.textContent = "latest: " + last.value + " " + (last.unit || "") + " (range " + minV + ".." + maxV + ")";
     svg.appendChild(lbl);
+  }
+
+  function renderRssiChart(st) {
+    renderRssiSeries("rssi-svg", st.rssi_dbm_series, "Waiting for dBm RSSI samples", -95, -20, "#38bdf8", 150);
+    renderRssiSeries("rssi-raw-svg", st.rssi_raw_series, "Waiting for raw RSSI samples", 0, 100, "#34d399", 110);
   }
 
   function renderSurvey(surveyMap) {
@@ -355,7 +365,7 @@ svg.chart { width: 100%; height: 150px; background: #0c1015; border: 1px solid v
   function render(st) {
     document.getElementById("event-count").textContent = (st.events_total || 0) + " events";
     renderStatus(st);
-    renderRssiChart(st.rssi_series);
+    renderRssiChart(st);
     renderAlerts(st.alerts);
     renderSurvey(st.survey);
     renderEventLog(st.event_log);
@@ -390,6 +400,34 @@ svg.chart { width: 100%; height: 150px; background: #0c1015; border: 1px solid v
 """
 
 
+def _clean_num(val):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    if isinstance(val, float) and not math.isfinite(val):
+        return None
+    return val
+
+
+def _clean_str(val):
+    if val is None:
+        return ""
+    return str(val)[:MAX_STR_LEN]
+
+
+def _sanitize_json(val):
+    if isinstance(val, float):
+        return val if math.isfinite(val) else None
+    if isinstance(val, str):
+        return val[:MAX_STR_LEN]
+    if isinstance(val, dict):
+        return {_clean_str(k): _sanitize_json(v) for k, v in list(val.items())[:64]}
+    if isinstance(val, list):
+        return [_sanitize_json(x) for x in val[:64]]
+    if val is None or isinstance(val, (bool, int)):
+        return val
+    return _clean_str(val)
+
+
 class DashboardState:
     def __init__(self):
         self._lock = threading.Lock()
@@ -399,11 +437,13 @@ class DashboardState:
         self.parse_errors = 0
         self.source_done = False
         self.station = {}
-        self.rssi_series = deque(maxlen=MAX_RSSI_SAMPLES)
+        self.rssi_raw_series = deque(maxlen=MAX_RSSI_SAMPLES)
+        self.rssi_dbm_series = deque(maxlen=MAX_RSSI_SAMPLES)
         self.survey = {}
         self.networks = {}
         self.event_log = deque(maxlen=MAX_EVENTS)
         self.alerts = deque(maxlen=MAX_ALERTS)
+        self._last_dropped_alert = None
 
     def ingest_line(self, raw_line):
         line = raw_line.strip()
@@ -419,66 +459,74 @@ class DashboardState:
             return
 
         now = round(time.time(), 3)
-        etype = str(obj.get("type", ""))
+        etype = _clean_str(obj.get("type", ""))
         with self._cond:
             self.events_total += 1
             self.seq += 1
 
             if etype == "status":
+                rssi = _clean_num(obj.get("rssi_raw"))
+                dropped = _clean_num(obj.get("dropped"))
                 self.station.update({
-                    "state": obj.get("state"),
-                    "channel": obj.get("channel"),
-                    "width": obj.get("width"),
-                    "rssi_raw": obj.get("rssi_raw"),
-                    "ra_rate": obj.get("ra_rate"),
-                    "ra_sgi": obj.get("ra_sgi"),
-                    "tx_packets": obj.get("tx_packets"),
-                    "rx_packets": obj.get("rx_packets"),
-                    "dropped": obj.get("dropped"),
-                    "igi": obj.get("igi"),
-                    "fa": obj.get("fa"),
-                    "thermal": obj.get("thermal"),
+                    "state": _clean_str(obj.get("state")) or None,
+                    "channel": _clean_num(obj.get("channel")),
+                    "width": _clean_num(obj.get("width")),
+                    "rssi_raw": rssi,
+                    "ra_rate": _clean_num(obj.get("ra_rate")),
+                    "ra_sgi": _sanitize_json(obj.get("ra_sgi")),
+                    "tx_packets": _clean_num(obj.get("tx_packets")),
+                    "rx_packets": _clean_num(obj.get("rx_packets")),
+                    "dropped": dropped,
+                    "igi": _clean_num(obj.get("igi")),
+                    "fa": _clean_num(obj.get("fa")),
+                    "thermal": _clean_num(obj.get("thermal")),
                 })
-                rssi = obj.get("rssi_raw")
-                if isinstance(rssi, (int, float)) and not isinstance(rssi, bool) and rssi >= 0:
-                    self.rssi_series.append({"t": now, "value": rssi, "unit": "raw", "ch": obj.get("channel")})
-                dropped = obj.get("dropped")
-                if isinstance(dropped, int) and not isinstance(dropped, bool) and dropped >= 100:
-                    self._add_alert("dropped", "warn", f"High dropped packet count: {dropped}")
+                if rssi is not None and rssi >= 0:
+                    self.rssi_raw_series.append({"t": now, "value": rssi, "unit": "raw", "ch": _clean_num(obj.get("channel"))})
+                if isinstance(dropped, int) and dropped >= 100:
+                    if self._last_dropped_alert is None or dropped > self._last_dropped_alert:
+                        self._add_alert("dropped", "warn", f"High dropped packet count: {dropped}")
+                        self._last_dropped_alert = dropped
+                elif isinstance(dropped, int) and dropped < 100:
+                    self._last_dropped_alert = None
 
             elif etype == "tunnel":
+                iface = _clean_str(obj.get("iface"))
+                ipv4 = _clean_str(obj.get("ipv4"))
+                remote = _clean_str(obj.get("remote"))
                 self.station.update({
-                    "iface": obj.get("iface"),
-                    "ipv4": obj.get("ipv4"),
-                    "remote": obj.get("remote"),
+                    "iface": iface or None,
+                    "ipv4": ipv4 or None,
+                    "remote": remote or None,
                 })
-                self.event_log.append({"t": now, "kind": "tunnel", "summary": f"iface={obj.get('iface')} ip={obj.get('ipv4')}"})
+                self.event_log.append({"t": now, "kind": "tunnel", "summary": f"iface={iface} ip={ipv4}"})
 
             elif etype == "beacon":
-                bssid = str(obj.get("bssid", "")).lower()
+                bssid = _clean_str(obj.get("bssid")).lower()
                 if bssid:
                     prev = self.networks.get(bssid)
                     seen = (prev["seen_count"] + 1) if prev else 1
                     if len(self.networks) >= MAX_NETWORKS and bssid not in self.networks:
                         oldest = next(iter(self.networks))
                         del self.networks[oldest]
+                    sig = _clean_num(obj.get("signal_dbm"))
+                    ch = _clean_num(obj.get("channel"))
                     self.networks[bssid] = {
                         "bssid": bssid,
-                        "ssid": str(obj.get("ssid", "")),
-                        "channel": obj.get("channel"),
-                        "signal_dbm": obj.get("signal_dbm"),
-                        "security": str(obj.get("security", "")),
-                        "pmf": str(obj.get("pmf", "")),
-                        "privacy": obj.get("privacy"),
+                        "ssid": _clean_str(obj.get("ssid")),
+                        "channel": ch,
+                        "signal_dbm": sig,
+                        "security": _clean_str(obj.get("security")),
+                        "pmf": _clean_str(obj.get("pmf")),
+                        "privacy": _sanitize_json(obj.get("privacy")),
                         "ht": bool(obj.get("ht")),
                         "vht": bool(obj.get("vht")),
                         "wmm": bool(obj.get("wmm")),
                         "seen_count": seen,
                         "last_seen": now,
                     }
-                    sig = obj.get("signal_dbm")
-                    if isinstance(sig, (int, float)) and not isinstance(sig, bool) and not self.station.get("state"):
-                        self.rssi_series.append({"t": now, "value": sig, "unit": "dBm", "ch": obj.get("channel")})
+                    if sig is not None:
+                        self.rssi_dbm_series.append({"t": now, "value": sig, "unit": "dBm", "ch": ch})
 
             elif etype == "survey":
                 ch = obj.get("channel")
@@ -487,81 +535,96 @@ class DashboardState:
                     if len(self.survey) >= MAX_SURVEY and ch_key not in self.survey:
                         oldest = next(iter(self.survey))
                         del self.survey[oldest]
+                    sig = _clean_num(obj.get("rssi_dbm"))
                     self.survey[ch_key] = {
                         "channel": ch,
-                        "width": obj.get("width"),
-                        "dwell_ms": obj.get("dwell_ms"),
-                        "busy_pct": obj.get("busy_pct"),
-                        "fa": obj.get("fa"),
-                        "fa_rate_per_s": obj.get("fa_rate_per_s"),
-                        "cca": obj.get("cca"),
-                        "rssi_dbm": obj.get("rssi_dbm"),
-                        "noise_dbm": obj.get("noise_dbm"),
-                        "frames": obj.get("frames"),
+                        "width": _clean_num(obj.get("width")),
+                        "dwell_ms": _clean_num(obj.get("dwell_ms")),
+                        "busy_pct": _clean_num(obj.get("busy_pct")),
+                        "fa": _clean_num(obj.get("fa")),
+                        "fa_rate_per_s": _clean_num(obj.get("fa_rate_per_s")),
+                        "cca": _clean_num(obj.get("cca")),
+                        "rssi_dbm": sig,
+                        "noise_dbm": _clean_num(obj.get("noise_dbm")),
+                        "frames": _clean_num(obj.get("frames")),
                     }
-                    sig = obj.get("rssi_dbm")
-                    if isinstance(sig, (int, float)) and not isinstance(sig, bool):
-                        self.rssi_series.append({"t": now, "value": sig, "unit": "dBm", "ch": ch})
+                    if sig is not None:
+                        self.rssi_dbm_series.append({"t": now, "value": sig, "unit": "dBm", "ch": ch})
 
             elif etype == "neighbor":
-                bssid = obj.get("bssid", "")
-                ch = obj.get("channel")
+                bssid = _clean_str(obj.get("bssid"))
+                ch = _clean_num(obj.get("channel"))
+                op = _clean_num(obj.get("op_class"))
                 incons = bool(obj.get("inconsistent"))
                 self.event_log.append({
                     "t": now,
                     "kind": "11k-neighbor",
-                    "summary": f"bssid={bssid} ch={ch} op={obj.get('op_class')} inconsistent={incons}",
+                    "summary": f"bssid={bssid} ch={ch} op={op} inconsistent={incons}",
                 })
                 if incons:
                     self._add_alert("11k-inconsistent", "warn", f"Inconsistent neighbor {bssid} ch={ch}")
 
             elif etype == "btm_request":
-                cands = obj.get("candidates") or []
+                cands = obj.get("candidates") if isinstance(obj.get("candidates"), list) else []
                 self.event_log.append({
                     "t": now,
                     "kind": "11v-btm",
-                    "summary": f"token={obj.get('dialog_token')} mode={obj.get('mode')} timer={obj.get('disassoc_timer')} cands={len(cands)}",
+                    "summary": (
+                        f"token={_clean_num(obj.get('dialog_token'))} "
+                        f"mode={_clean_num(obj.get('mode'))} "
+                        f"timer={_clean_num(obj.get('disassoc_timer'))} cands={len(cands)}"
+                    ),
                 })
 
             elif etype in ("csa_switch", "ap_csa"):
                 self.event_log.append({
                     "t": now,
                     "kind": "csa",
-                    "summary": f"event={obj.get('event', 'switch')} ch={obj.get('channel', obj.get('to'))} width={obj.get('width', '')}",
+                    "summary": (
+                        f"event={_clean_str(obj.get('event') or 'switch')} "
+                        f"ch={_clean_num(obj.get('channel', obj.get('to')))} "
+                        f"width={_clean_num(obj.get('width'))}"
+                    ),
                 })
 
             elif etype in ("dfs", "dfs_event", "radar"):
-                msg = f"ch={obj.get('channel')} event={obj.get('event', etype)}"
+                msg = f"ch={_clean_num(obj.get('channel'))} event={_clean_str(obj.get('event') or etype)}"
                 self.event_log.append({"t": now, "kind": "dfs", "summary": msg})
                 self._add_alert("dfs", "high", msg)
 
             elif etype in ("deauth_burst", "ssid_bssid_churn", "shared_ssid_bssid_count", "bssid_channel_hop", "alert", "anomaly"):
-                msg = obj.get("message") or self._format_anomaly(etype, obj)
-                sev = str(obj.get("severity", "high" if etype == "deauth_burst" else "warn"))
+                msg = _clean_str(obj.get("message")) or self._format_anomaly(etype, obj)
+                sev = _clean_str(obj.get("severity") or ("high" if etype == "deauth_burst" else "warn"))
                 self._add_alert(etype, sev, msg)
                 self.event_log.append({"t": now, "kind": etype, "summary": msg})
 
             elif etype in ("ap_ready", "ap_client", "p2p_peer", "monitor_summary", "scan_done"):
+                sanitized = {k: _sanitize_json(v) for k, v in obj.items() if k != "type"}
                 self.event_log.append({
                     "t": now,
                     "kind": etype,
-                    "summary": json.dumps({k: v for k, v in obj.items() if k != "type"}, separators=(",", ":")),
+                    "summary": json.dumps(sanitized, separators=(",", ":"), allow_nan=False)[:MAX_STR_LEN],
                 })
 
             self._cond.notify_all()
 
     def _add_alert(self, kind, severity, message):
-        self.alerts.append({"kind": kind, "severity": severity, "message": str(message)})
+        self.alerts.append({
+            "kind": _clean_str(kind),
+            "severity": _clean_str(severity),
+            "message": _clean_str(message),
+        })
 
     @staticmethod
     def _format_anomaly(etype, obj):
         if etype == "deauth_burst":
-            return f"{obj.get('source', '?')} -> {obj.get('target', '?')} count={obj.get('count', '?')}"
+            return f"{_clean_str(obj.get('source', '?'))} -> {_clean_str(obj.get('target', '?'))} count={_clean_num(obj.get('count'))}"
         if etype == "ssid_bssid_churn":
-            return f"{obj.get('bssid', '?')} ssids={obj.get('ssid_count', '?')}"
+            return f"{_clean_str(obj.get('bssid', '?'))} ssids={_clean_num(obj.get('ssid_count'))}"
         if etype == "bssid_channel_hop":
-            return f"{obj.get('bssid', '?')} multi-channel"
-        return json.dumps({k: v for k, v in obj.items() if k != "type"}, separators=(",", ":"))
+            return f"{_clean_str(obj.get('bssid', '?'))} multi-channel"
+        sanitized = {k: _sanitize_json(v) for k, v in obj.items() if k != "type"}
+        return json.dumps(sanitized, separators=(",", ":"), allow_nan=False)[:MAX_STR_LEN]
 
     def mark_done(self):
         with self._cond:
@@ -570,13 +633,17 @@ class DashboardState:
 
     def snapshot(self):
         with self._lock:
+            raw_list = list(self.rssi_raw_series)
+            dbm_list = list(self.rssi_dbm_series)
             return {
                 "seq": self.seq,
                 "events_total": self.events_total,
                 "parse_errors": self.parse_errors,
                 "source_done": self.source_done,
                 "station": dict(self.station),
-                "rssi_series": list(self.rssi_series),
+                "rssi_series": dbm_list if dbm_list else raw_list,
+                "rssi_dbm_series": dbm_list,
+                "rssi_raw_series": raw_list,
                 "survey": dict(self.survey),
                 "networks": dict(self.networks),
                 "event_log": list(self.event_log),
@@ -644,7 +711,7 @@ def make_handler(state, stop_event):
                 return
 
             if path == "/api/state":
-                body = json.dumps(state.snapshot()).encode("utf-8")
+                body = json.dumps(state.snapshot(), allow_nan=False).encode("utf-8")
                 self._send_headers(200, "application/json; charset=utf-8", {
                     "Content-Length": str(len(body)),
                     "Cache-Control": "no-store",
@@ -673,19 +740,28 @@ def make_handler(state, stop_event):
                     self.end_headers()
                     snap = state.snapshot()
                     last_seq = snap["seq"]
-                    self.wfile.write(f"id: {last_seq}\nevent: state\ndata: {json.dumps(snap)}\n\n".encode("utf-8"))
+                    self.wfile.write(
+                        f"id: {last_seq}\nevent: state\ndata: {json.dumps(snap, allow_nan=False)}\n\n".encode("utf-8")
+                    )
                     self.wfile.flush()
                     last_ping = time.monotonic()
+                    last_push = last_ping
                     while not stop_event.is_set():
                         cur = state.wait_after(last_seq, timeout=0.5)
                         if cur > last_seq:
+                            elapsed = time.monotonic() - last_push
+                            if elapsed < SSE_MIN_INTERVAL:
+                                stop_event.wait(SSE_MIN_INTERVAL - elapsed)
+                                if stop_event.is_set():
+                                    break
                             snap = state.snapshot()
                             last_seq = snap["seq"]
                             self.wfile.write(
-                                f"id: {last_seq}\nevent: update\ndata: {json.dumps(snap)}\n\n".encode("utf-8")
+                                f"id: {last_seq}\nevent: update\ndata: {json.dumps(snap, allow_nan=False)}\n\n".encode("utf-8")
                             )
                             self.wfile.flush()
                             last_ping = time.monotonic()
+                            last_push = last_ping
                         elif time.monotonic() - last_ping >= 15.0:
                             self.wfile.write(b": keepalive\n\n")
                             self.wfile.flush()
@@ -774,8 +850,8 @@ def main(argv=None):
         host = validate_loopback_host(args.host)
         if not (0 <= args.port <= 65535):
             raise ValueError(f"port out of range: {args.port}")
-        if args.replay_delay < 0:
-            raise ValueError("--replay-delay must be >= 0")
+        if not math.isfinite(args.replay_delay) or args.replay_delay < 0:
+            raise ValueError("--replay-delay must be finite and >= 0")
         cmd_argv = None
         if args.cmd is not None:
             cmd_argv = shlex.split(args.cmd)
@@ -831,7 +907,17 @@ def main(argv=None):
                     if stop_event.is_set():
                         break
                     state.ingest_line(line)
-                proc.wait(timeout=2.0)
+                if proc.poll() is None:
+                    if stop_event.is_set():
+                        proc.terminate()
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        try:
+                            proc.wait(timeout=1.0)
+                        except subprocess.TimeoutExpired:
+                            pass
             else:
                 for line in sys.stdin:
                     if stop_event.is_set():
@@ -844,7 +930,6 @@ def main(argv=None):
 
     def _shutdown(signum, frame):
         stop_event.set()
-        threading.Thread(target=server.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGINT, _shutdown)
     signal.signal(signal.SIGTERM, _shutdown)
@@ -852,11 +937,12 @@ def main(argv=None):
     reader = threading.Thread(target=_ingest_stream, daemon=True)
     reader.start()
 
+    server.timeout = 0.2
     try:
-        server.serve_forever(poll_interval=0.2)
+        while not stop_event.is_set():
+            server.handle_request()
     finally:
         stop_event.set()
-        server.server_close()
         proc = proc_holder[0]
         if proc is not None and proc.poll() is None:
             proc.terminate()
@@ -864,8 +950,17 @@ def main(argv=None):
                 proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
                 proc.kill()
-                proc.wait(timeout=1.0)
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+        if proc is not None and proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
         reader.join(timeout=1.0)
+        server.server_close()
     return 0
 
 

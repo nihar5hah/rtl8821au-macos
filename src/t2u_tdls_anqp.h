@@ -364,7 +364,7 @@ static int anqpParseGasResponse(const uint8_t *frame, size_t lenWithFcs,
                                 uint8_t dialogToken, bool checkFcs,
                                 struct GasResponse *out) {
   if (!frame || !own || !bssid || !out || lenWithFcs < 24u + 13u + 4u) return -1;
-  if (frame[0] != 0xd0 || (frame[1] & 0x40)) return -1;
+  if (frame[0] != 0xd0 || (frame[1] & 0xc7) != 0 || (frame[22] & 15) != 0) return -1;
   if (memcmp(frame + 4, own, 6) || memcmp(frame + 10, bssid, 6) || memcmp(frame + 16, bssid, 6))
     return -1;
   size_t end = lenWithFcs - 4u;
@@ -823,7 +823,7 @@ static void anqpPrintSummary(const uint8_t bssid[6], const struct AnqpBeaconInfo
   if (bi && bi->hasRoamingConsortium) {
     printf(" beacon_ois=%u", bi->numAnqpOis);
     for (unsigned i = 0; i < bi->rcOiCount; i++) {
-      putchar(i ? ',' : '=');
+      putchar(i ? ',' : ':');
       anqpPrintOiHex(bi->rcOi[i], bi->rcOiLen[i]);
     }
   }
@@ -1649,7 +1649,7 @@ static int tdlsParseDiscoveryResp(const uint8_t *frame, size_t lenWithFcs,
                                   const uint8_t own[6], const uint8_t bssid[6],
                                   bool checkFcs, struct TdlsParsedFrame *out) {
   if (!frame || !own || !bssid || !out || lenWithFcs < 24u + 5u + 20u + 4u) return -1;
-  if (frame[0] != 0xd0 || (frame[1] & 0x43) != 0) return -1; // ToDS=0, FromDS=0, unprotected
+  if (frame[0] != 0xd0 || (frame[1] & 0xc7) != 0 || (frame[22] & 15) != 0) return -1; // ToDS=0, FromDS=0, unfrag, unprotected
   if (memcmp(frame + 4, own, 6) || memcmp(frame + 16, bssid, 6)) return -1;
   size_t end = lenWithFcs - 4u;
   if (checkFcs && (uint32_t)crc32(0, frame, (uInt)end) != WPA_GET_LE32(frame + end)) return -1;
@@ -1692,8 +1692,10 @@ static int tdlsProcessEncapFrame(struct TdlsPeer *p, const uint8_t *srcMac,
   }
   if (f.action == WLAN_TDLS_SETUP_REQUEST) {
     if (p->state == TDLS_ACTIVE) return 0;
+    if (p->state == TDLS_SETUP_SENT && memcmp(p->ownMac, p->peerMac, 6) < 0) return 0;
     if (!tdlsValidRsnIe(f.rsnIe, f.rsnLen) || !f.ftie || f.ftieLen < 84 ||
-        !f.timeoutIe || f.timeoutLen != 7 ||
+        !f.timeoutIe || f.timeoutLen != 7 || f.timeoutIe[2] != 2 ||
+        WPA_GET_LE32(f.timeoutIe + 3) == 0 ||
         !tdlsLinkIdMatches(f.linkIdIe, f.linkIdLen, p->bssid, p->peerMac, p->ownMac))
       return 0;
     if (os_get_random(p->rnonce, 32)) return 0;
@@ -1715,7 +1717,8 @@ static int tdlsProcessEncapFrame(struct TdlsPeer *p, const uint8_t *srcMac,
     if (p->state != TDLS_SETUP_SENT || f.dialogToken != p->dialogToken) return 0;
     if (f.statusOrReason != 0) { p->state = TDLS_IDLE; return 0; }
     if (!tdlsValidRsnIe(f.rsnIe, f.rsnLen) || !f.ftie || f.ftieLen < 84 ||
-        !f.timeoutIe || f.timeoutLen != 7 ||
+        !f.timeoutIe || f.timeoutLen != 7 || f.timeoutIe[2] != 2 ||
+        WPA_GET_LE32(f.timeoutIe + 3) == 0 ||
         !tdlsLinkIdMatches(f.linkIdIe, f.linkIdLen, p->bssid, p->ownMac, p->peerMac))
       return 0;
     if (memcmp(f.ftie + 52, p->inonce, 32)) return 0;
@@ -1758,6 +1761,7 @@ static int tdlsProcessEncapFrame(struct TdlsPeer *p, const uint8_t *srcMac,
     if (!f.rsnIe || !p->ownRsnLen || f.rsnLen != p->ownRsnLen ||
         memcmp(f.rsnIe, p->ownRsn, p->ownRsnLen) ||
         !f.ftie || f.ftieLen < 84 || !f.timeoutIe || f.timeoutLen != 7 ||
+        f.timeoutIe[2] != 2 || WPA_GET_LE32(f.timeoutIe + 3) == 0 ||
         !tdlsLinkIdMatches(f.linkIdIe, f.linkIdLen, p->bssid, p->peerMac, p->ownMac))
       return 0;
     if (memcmp(f.ftie + 20, p->rnonce, 32) || memcmp(f.ftie + 52, p->inonce, 32))
@@ -2060,6 +2064,15 @@ static int tdlsAnqpSelftest(void) {
     return 1;
   // Wrong dialog token rejected.
   if (!anqpParseGasResponse(initResp, 41, own, bssid, 8, true, &gr)) return 1;
+  // DS/MoreFrag/Order/fragNum rejected in GAS response.
+  initResp[1] = 0x04;
+  WPA_PUT_LE32(initResp + 37, (uint32_t)crc32(0, initResp, 37));
+  if (!anqpParseGasResponse(initResp, 41, own, bssid, 7, true, &gr)) return 1;
+  initResp[1] = 0; initResp[22] = 0x01;
+  WPA_PUT_LE32(initResp + 37, (uint32_t)crc32(0, initResp, 37));
+  if (!anqpParseGasResponse(initResp, 41, own, bssid, 7, true, &gr)) return 1;
+  initResp[22] = 0;
+  WPA_PUT_LE32(initResp + 37, (uint32_t)crc32(0, initResp, 37));
 
   size_t split = apOff / 2;
   struct AnqpGasBuffer gb = {0};
@@ -2200,6 +2213,39 @@ static int tdlsAnqpSelftest(void) {
     if (tdlsProcessEncapFrame(&respP, own, f1, s1Len) || !respP.active ||
         memcmp(respP.tpk.tk, savedTk, 16))
       return 1;
+  }
+  // Simultaneous TDLS_SETUP_SENT initiation tie-break (lower MAC stays initiator, higher yields)
+  // and Timeout Interval IE validation (type==2, lifetime!=0).
+  {
+    struct TdlsPeer lowP = {0}, highP = {0};
+    memcpy(lowP.bssid, bssid, 6); memcpy(lowP.ownMac, own, 6); memcpy(lowP.peerMac, peerMac, 6);
+    memcpy(highP.bssid, bssid, 6); memcpy(highP.ownMac, peerMac, 6); memcpy(highP.peerMac, own, 6);
+    lowP.dialogToken = 11; highP.dialogToken = 12;
+    lowP.lifetimeSec = 3600; highP.lifetimeSec = 3600;
+    memset(lowP.inonce, 0x44, 32); memset(highP.inonce, 0x55, 32);
+    uint8_t lowReq[256], highReq[256];
+    size_t lowLen = tdlsBuildSetupReq(&lowP, lowReq, sizeof(lowReq));
+    size_t highLen = tdlsBuildSetupReq(&highP, highReq, sizeof(highReq));
+    if (!lowLen || !highLen || lowP.state != TDLS_SETUP_SENT || highP.state != TDLS_SETUP_SENT)
+      return 1;
+    // Lower MAC ignores peer Setup Req; higher MAC yields and emits Setup Resp.
+    if (tdlsProcessEncapFrame(&lowP, peerMac, highReq, highLen) || lowP.state != TDLS_SETUP_SENT)
+      return 1;
+    // Bad timeout type or zero lifetime rejected even when yielding.
+    uint8_t badTmo[256]; memcpy(badTmo, lowReq, lowLen);
+    struct TdlsParsedFrame lpf;
+    if (tdlsParseEncapFrame(badTmo, lowLen, &lpf) || !lpf.timeoutIe) return 1;
+    size_t tmoOff = (size_t)(lpf.timeoutIe - badTmo);
+    badTmo[tmoOff + 2] = 1;
+    if (tdlsProcessEncapFrame(&highP, own, badTmo, lowLen) || highP.state != TDLS_SETUP_SENT)
+      return 1;
+    badTmo[tmoOff + 2] = 2; WPA_PUT_LE32(badTmo + tmoOff + 3, 0);
+    if (tdlsProcessEncapFrame(&highP, own, badTmo, lowLen) || highP.state != TDLS_SETUP_SENT)
+      return 1;
+    // Valid Setup Req causes higher MAC to yield and move to TDLS_SETUP_RESP_SENT.
+    if (!tdlsProcessEncapFrame(&highP, own, lowReq, lowLen) || highP.state != TDLS_SETUP_RESP_SENT)
+      return 1;
+    tdlsClearPeer(&lowP); tdlsClearPeer(&highP);
   }
 
   // Setup Confirm must carry peerRsn (not ownRsn); responder rejects missing/bad RSN or nonces.
@@ -2544,6 +2590,7 @@ static int anqpQueryApEx(libusb_device_handle *usb, const uint8_t efuse[512],
     return LIBUSB_ERROR_NOT_SUPPORTED;
   }
   TRY(setChannel(usb, ap->channel, efuse));
+  forceDfsTxNotice(ap->channel);
   uint32_t rb;
   if (band24(ap->channel)) {
     for (unsigned r = 0; r < 4; r++) {

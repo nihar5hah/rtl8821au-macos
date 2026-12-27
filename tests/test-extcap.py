@@ -318,6 +318,33 @@ class ExtcapTest(unittest.TestCase):
             self.assertEqual(out, b"")
             self.assertEqual(caught.read_text(), str(int(signal.SIGTERM)))
 
+    def test_sibling_driver_and_firmware_and_symlink_fifo_refusal(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="t2u-extcap-res-") as td:
+            res_dir = Path(td)
+            copy_script = res_dir / "t2u-extcap.py"
+            copy_script.write_text(EXTCAP.read_text())
+            sib_driver = res_dir / "t2u"
+            sib_fw = res_dir / "rtw8821a_fw.bin"
+            sib_driver.write_text("#!/bin/sh\n")
+            sib_driver.chmod(0o755)
+            sib_fw.write_bytes(b"\x00")
+            spec = importlib.util.spec_from_file_location("t2u_extcap_sib", copy_script)
+            sib_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(sib_mod)
+            self.assertEqual(sib_mod.DEFAULT_DRIVER, sib_driver.resolve())
+            self.assertEqual(sib_mod.DEFAULT_FIRMWARE, sib_fw.resolve())
+
+            real_fifo = res_dir / "real.fifo"
+            os.mkfifo(real_fifo, 0o600)
+            sym_fifo = res_dir / "sym.fifo"
+            sym_fifo.symlink_to(real_fifo)
+            r = self.run_extcap(
+                "--capture", "--extcap-interface", "t2u0", "--fifo", str(sym_fifo),
+                env={"T2U_BIN": str(sib_driver)},
+            )
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("cannot open fifo", r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

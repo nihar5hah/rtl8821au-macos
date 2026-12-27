@@ -101,13 +101,15 @@ static int command(char *const argv[], unsigned timeoutMs, bool cancelable) {
   bool killed = false;
   for (;;) {
     pid_t finished = waitpid(pid, &status, WNOHANG);
-    if (finished == pid)
-      return !killed && WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
+    if (finished == pid) {
+      if (killed) return -2;
+      return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
+    }
     if (finished < 0 && errno != EINTR) return -1;
     if (clock_gettime(CLOCK_MONOTONIC, &now)) {
       if (!killed) kill(pid, SIGKILL);
       while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-      return -1;
+      return -2;
     }
     int64_t elapsed = (now.tv_sec - start.tv_sec) * 1000 +
       (now.tv_nsec - start.tv_nsec) / 1000000;
@@ -116,28 +118,63 @@ static int command(char *const argv[], unsigned timeoutMs, bool cancelable) {
       killed = true; start = now;
     } else if (killed && elapsed >= 1000) {
       (void)waitpid(pid, &status, WNOHANG);
-      return -1;
+      return -2;
     }
     usleep(10000);
   }
 }
 
-static bool validSocketPath(const char *path, uid_t *owner) {
+static int parseSudoUid(const char *raw, uid_t *out) {
+  if (!raw || !out || *raw < '1' || *raw > '9') return -1;
+  errno = 0;
+  char *end = NULL;
+  unsigned long long parsed = strtoull(raw, &end, 10);
+  if (errno || !end || *end || parsed == 0 || parsed > (unsigned long long)UINT32_MAX) return -1;
+  uid_t uid = (uid_t)parsed;
+  if ((unsigned long long)uid != parsed) return -1;
+  *out = uid;
+  return 0;
+}
+
+static int openVerifiedSocketDir(const char *path, char *name, size_t nameSize, uid_t *owner) {
   struct sockaddr_un address;
   size_t length = path ? strlen(path) : 0;
-  if (!length || length >= sizeof(address.sun_path)) return false;
-  const char *slash = strrchr(path, '/');
-  if (!slash || slash == path) return false;
+  if (!length || length >= sizeof(address.sun_path)) return -1;
+  if (strncmp(path, "/tmp/t2u-", 9) != 0 || strstr(path, "..")) return -1;
+  const char *dirStart = path + 5;
+  const char *slash = strchr(dirStart, '/');
+  if (!slash || slash <= dirStart + 4) return -1;
+  const char *base = slash + 1;
+  if (!*base || strchr(base, '/') || !strcmp(base, ".")) return -1;
+  for (const unsigned char *p = (const unsigned char *)dirStart; *p; p++)
+    if (*p <= 0x20 || *p >= 0x7f) return -1;
   char parent[sizeof(address.sun_path)];
   size_t parentLength = (size_t)(slash - path);
   memcpy(parent, path, parentLength);
   parent[parentLength] = 0;
+  int dirFd = open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (dirFd < 0) return -1;
   struct stat dirInfo, info;
-  if (lstat(parent, &dirInfo) || !S_ISDIR(dirInfo.st_mode) ||
-      !dirInfo.st_uid || (dirInfo.st_mode & 077) ||
-      lstat(path, &info) || !S_ISSOCK(info.st_mode) ||
-      info.st_uid != dirInfo.st_uid || (info.st_mode & 077)) return false;
+  if (fstat(dirFd, &dirInfo) || !S_ISDIR(dirInfo.st_mode) ||
+      !dirInfo.st_uid || (dirInfo.st_mode & 0777) != 0700 ||
+      fstatat(dirFd, base, &info, AT_SYMLINK_NOFOLLOW) || !S_ISSOCK(info.st_mode) ||
+      info.st_uid != dirInfo.st_uid || (info.st_mode & 077)) {
+    close(dirFd);
+    return -1;
+  }
+  if (name && nameSize) {
+    size_t baseLength = strlen(base);
+    if (baseLength >= nameSize) { close(dirFd); return -1; }
+    memcpy(name, base, baseLength + 1);
+  }
   *owner = info.st_uid;
+  return dirFd;
+}
+
+static bool validSocketPath(const char *path, uid_t *owner) {
+  int dirFd = openVerifiedSocketDir(path, NULL, 0, owner);
+  if (dirFd < 0) return false;
+  close(dirFd);
   return true;
 }
 
@@ -455,10 +492,10 @@ static int parseDnsList(const char *arg, char servers[4][INET6_ADDRSTRLEN], unsi
 static int selftest(void) {
   char *ok[] = {"/usr/bin/true", NULL}, *fail[] = {"/usr/bin/false", NULL};
   char *stall[] = {"/bin/sleep", "10", NULL};
-  if (command(ok, 2000, false) || !command(fail, 2000, false) ||
-      !command(stall, 50, false)) return 1;
+  if (command(ok, 2000, false) || command(fail, 2000, false) != -1 ||
+      command(stall, 50, false) != -2) return 1;
   interrupted = 1;
-  if (!command(stall, 2000, true) || command(ok, 2000, false)) return 1;
+  if (command(stall, 2000, true) != -2 || command(ok, 2000, false)) return 1;
   interrupted = 0;
   int childStatus;
   if (waitpid(-1, &childStatus, WNOHANG) != -1 || errno != ECHILD) return 1;
@@ -678,24 +715,42 @@ static int selftest(void) {
   if (send(pair[0], wire, 7, 0) != 7 || shutdown(pair[0], SHUT_WR) ||
       readRequest(pair[1], UINT32_MAX, &request) != -1) goto done;
   char dirTemplate[] = "/tmp/t2u-tsock.XXXXXX";
-  char sockPath[128] = {0}, linkPath[128] = {0};
+  char sockPath[128] = {0}, linkPath[128] = {0}, dirLink[128] = {0}, dirLinkSock[160] = {0};
+  char extraSlash[160] = {0}, dotdotPath[160] = {0}, spacePath[160] = {0};
   int ls = -1;
+  bool madeDirLink = false;
   if (!mkdtemp(dirTemplate)) goto done;
   snprintf(sockPath, sizeof(sockPath), "%s/control", dirTemplate);
   snprintf(linkPath, sizeof(linkPath), "%s/link", dirTemplate);
+  snprintf(dirLink, sizeof(dirLink), "%s-l", dirTemplate);
+  snprintf(dirLinkSock, sizeof(dirLinkSock), "%s/control", dirLink);
+  snprintf(extraSlash, sizeof(extraSlash), "%s/sub/control", dirTemplate);
+  snprintf(dotdotPath, sizeof(dotdotPath), "%s/../t2u-x/control", dirTemplate);
+  snprintf(spacePath, sizeof(spacePath), "%s/bad name", dirTemplate);
   struct sockaddr_un addr = {.sun_family=AF_UNIX, .sun_len=sizeof(addr)};
   strcpy(addr.sun_path, sockPath);
   ls = socket(AF_UNIX, SOCK_STREAM, 0);
-  uid_t owner = 0;
+  uid_t owner = 0, parsedUid = 0;
+  if (symlink(dirTemplate, dirLink)) goto sockdone;
+  madeDirLink = true;
   if (ls < 0 || bind(ls, (struct sockaddr *)&addr, sizeof(addr)) ||
       chmod(sockPath, 0600) || symlink(sockPath, linkPath) ||
       !validSocketPath(sockPath, &owner) || owner != geteuid() ||
-      validSocketPath(linkPath, &owner) || validSocketPath("relative", &owner) ||
+      validSocketPath(linkPath, &owner) || validSocketPath(dirLinkSock, &owner) ||
+      validSocketPath("relative", &owner) || validSocketPath("/tmp/other/control", &owner) ||
+      validSocketPath("/tmp/t2u-/control", &owner) || validSocketPath(extraSlash, &owner) ||
+      validSocketPath(dotdotPath, &owner) || validSocketPath(spacePath, &owner) ||
       chmod(dirTemplate, 0755) || validSocketPath(sockPath, &owner) ||
-      chmod(dirTemplate, 0700)) goto sockdone;
+      chmod(dirTemplate, 0700) ||
+      parseSudoUid("501", &parsedUid) || parsedUid != 501 ||
+      !parseSudoUid("", &parsedUid) || !parseSudoUid("0", &parsedUid) ||
+      !parseSudoUid("0501", &parsedUid) || !parseSudoUid("-1", &parsedUid) ||
+      !parseSudoUid(" 501", &parsedUid) || !parseSudoUid("+501", &parsedUid) ||
+      !parseSudoUid("501x", &parsedUid) || !parseSudoUid("99999999999999999", &parsedUid)) goto sockdone;
   result = 0;
 sockdone:
   if (ls >= 0) close(ls);
+  if (madeDirLink) unlink(dirLink);
   unlink(linkPath); unlink(sockPath); rmdir(dirTemplate);
 done:
   if (received >= 0) close(received);
@@ -749,25 +804,31 @@ static int tunnelSession(int peer, const struct Request *request, const struct T
   if (hasV4) {
     char *config[] = {"/sbin/ifconfig", name, "inet", address, address,
       "netmask", "255.255.255.255", "mtu", "1500", "up", NULL};
-    if (command(config, 2000, true)) goto done;
+    int rc = command(config, 2000, true);
+    if (rc == 0 || rc == -2) configured = true;
+    if (rc) goto done;
   } else {
     char *config[] = {"/sbin/ifconfig", name, "mtu", "1500", "up", NULL};
-    if (command(config, 2000, true)) goto done;
+    int rc = command(config, 2000, true);
+    if (rc == 0 || rc == -2) configured = true;
+    if (rc) goto done;
   }
-  configured = true;
   if (hasV4) {
     char *add[10];
     routeArguments(add, "add", target, name, !request->remote.s_addr);
-    if (command(add, 2000, true)) goto done;
-    routeAdded = true;
+    int rc = command(add, 2000, true);
+    if (rc == 0 || rc == -2) routeAdded = true;
+    if (rc) goto done;
     if (policy->defaultRoute && !request->remote.s_addr) {
       char *low[8], *high[8];
       splitDefaultArgs(low, "add", false, false, name);
       splitDefaultArgs(high, "add", false, true, name);
-      if (command(low, 2000, true)) goto done;
-      split4Low = true;
-      if (command(high, 2000, true)) goto done;
-      split4High = true;
+      rc = command(low, 2000, true);
+      if (rc == 0 || rc == -2) split4Low = true;
+      if (rc) goto done;
+      rc = command(high, 2000, true);
+      if (rc == 0 || rc == -2) split4High = true;
+      if (rc) goto done;
     }
     setSessionIpv4(&dns, name, address, policy->defaultRoute && !request->remote.s_addr);
   }
@@ -778,11 +839,13 @@ static int tunnelSession(int peer, const struct Request *request, const struct T
         bool isV6 = strchr(policy->staticDns[i], ':') != NULL;
         char *rArgs[] = {"/sbin/route", "-n", "add", isV6 ? "-inet6" : "-host",
           (char *)policy->staticDns[i], "-interface", name, NULL};
-        if (command(rArgs, 2000, true) == 0) {
+        int rc = command(rArgs, 2000, true);
+        if (rc == 0 || rc == -2) {
           strcpy(dnsRoutes[dnsRouteCount], policy->staticDns[i]);
           dnsRouteV6[dnsRouteCount] = isV6;
           dnsRouteCount++;
         }
+        if (rc == -2) goto done;
       }
     }
   }
@@ -797,27 +860,38 @@ static int tunnelSession(int peer, const struct Request *request, const struct T
       if (!ll6Added) {
         if (!inet_ntop(AF_INET6, &r6.ll6, ll6Text, sizeof(ll6Text))) break;
         char *cfg6[] = {"/sbin/ifconfig", name, "inet6", ll6Text, "prefixlen", "64", "alias", NULL};
-        if (command(cfg6, 2000, true)) { (void)send(peer, "E", 1, 0); break; }
-        ll6Added = true;
+        int rc = command(cfg6, 2000, true);
+        if (rc == 0 || rc == -2) ll6Added = true;
+        if (rc) { (void)send(peer, "E", 1, 0); break; }
       }
       if ((r6.flags & 2) && !global6Added) {
         if (!inet_ntop(AF_INET6, &r6.global6, global6Text, sizeof(global6Text))) break;
         char *cfgG[] = {"/sbin/ifconfig", name, "inet6", global6Text, "prefixlen", "64", "alias", NULL};
-        if (command(cfgG, 2000, true)) { (void)send(peer, "E", 1, 0); break; }
-        global6Added = true;
+        int rc = command(cfgG, 2000, true);
+        if (rc == 0 || rc == -2) global6Added = true;
+        if (rc) { (void)send(peer, "E", 1, 0); break; }
       }
       if (!route6Added) {
         char *r6add[] = {"/sbin/route", "-n", "add", "-inet6", "default",
           "-interface", name, "-ifscope", name, NULL};
-        if (command(r6add, 2000, true)) { (void)send(peer, "E", 1, 0); break; }
-        route6Added = true;
+        int rc = command(r6add, 2000, true);
+        if (rc == 0 || rc == -2) route6Added = true;
+        if (rc) { (void)send(peer, "E", 1, 0); break; }
       }
       if (policy->defaultRoute && global6Added && (!split6Low || !split6High)) {
         char *low6[8], *high6[8];
         splitDefaultArgs(low6, "add", true, false, name);
         splitDefaultArgs(high6, "add", true, true, name);
-        if (!split6Low && !command(low6, 2000, true)) split6Low = true;
-        if (split6Low && !split6High && !command(high6, 2000, true)) split6High = true;
+        if (!split6Low) {
+          int rc = command(low6, 2000, true);
+          if (rc == 0 || rc == -2) split6Low = true;
+          if (rc) { (void)send(peer, "E", 1, 0); break; }
+        }
+        if (!split6High) {
+          int rc = command(high6, 2000, true);
+          if (rc == 0 || rc == -2) split6High = true;
+          if (rc) { (void)send(peer, "E", 1, 0); break; }
+        }
       }
       if (policy->dnsAuto && !dns.active && (r6.flags & (4 | 8))) {
         char servers[2][INET6_ADDRSTRLEN]; unsigned n = 0;
@@ -882,7 +956,13 @@ done:
 }
 
 int main(int argc, char **argv) {
-  if (argc == 2 && !strcmp(argv[1], "selftest")) return selftest();
+  if (argc == 2 && !strcmp(argv[1], "selftest")) {
+    if (geteuid() == 0) {
+      fputs("selftest refuses to run as root\n", stderr);
+      return 2;
+    }
+    return selftest();
+  }
   if (argc < 2 || geteuid() != 0) {
     fputs("This temporary helper requires local administrator authorization.\n", stderr);
     return 1;
@@ -895,8 +975,16 @@ int main(int argc, char **argv) {
     } else if (!strcmp(argv[i], "--dns") && i + 1 < argc) {
       const char *val = argv[++i];
       if (!strcmp(val, "auto")) {
+        if (policy.dnsStatic) {
+          fputs("cannot mix --dns auto with static --dns\n", stderr);
+          return 2;
+        }
         policy.dnsAuto = true;
       } else if (parseDnsList(val, policy.staticDns, &policy.staticDnsCount) == 0) {
+        if (policy.dnsAuto) {
+          fputs("cannot mix --dns auto with static --dns\n", stderr);
+          return 2;
+        }
         policy.dnsStatic = true;
       } else {
         fputs("invalid --dns argument\n", stderr);
@@ -907,16 +995,27 @@ int main(int argc, char **argv) {
     }
   }
   installSignalHandlers();
-  int peer = -1, result = 1;
+  int peer = -1, dirFd = -1, result = 1;
   uid_t owner = 0;
+  char sockName[sizeof(((struct sockaddr_un *)0)->sun_path)];
   struct sockaddr_un socketAddress = {.sun_family=AF_UNIX};
-  if (!validSocketPath(socketPath, &owner)) goto done;
-  strcpy(socketAddress.sun_path, socketPath); socketAddress.sun_len = sizeof(socketAddress);
+  dirFd = openVerifiedSocketDir(socketPath, sockName, sizeof(sockName), &owner);
+  if (dirFd < 0) goto done;
+  const char *sudoUid = getenv("SUDO_UID");
+  if (sudoUid) {
+    uid_t expected = 0;
+    if (parseSudoUid(sudoUid, &expected) || owner != expected) goto done;
+  }
+  strcpy(socketAddress.sun_path, sockName); socketAddress.sun_len = sizeof(socketAddress);
   peer = socket(AF_UNIX, SOCK_STREAM, 0);
-  if (peer < 0 || fcntl(peer, F_SETFD, FD_CLOEXEC) ||
-      connect(peer, (struct sockaddr *)&socketAddress, sizeof(socketAddress))) goto done;
+  if (peer < 0 || fcntl(peer, F_SETFD, FD_CLOEXEC) || fchdir(dirFd)) goto done;
+  int connRc = connect(peer, (struct sockaddr *)&socketAddress, sizeof(socketAddress));
+  int chdirRc = chdir("/");
+  if (connRc || chdirRc) goto done;
   uid_t uid; gid_t gid;
   if (getpeereid(peer, &uid, &gid) || uid != owner) goto done;
+  close(dirFd);
+  dirFd = -1;
   struct timeval timeout = {.tv_sec=5};
   if (setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ||
       setsockopt(peer, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) ||
@@ -937,6 +1036,7 @@ int main(int argc, char **argv) {
     if (!session) { result = 0; break; }
   }
 done:
+  if (dirFd >= 0) close(dirFd);
   if (peer >= 0) { if (result) (void)send(peer, "E", 1, 0); close(peer); }
   if (result) fputs("tunnel helper failed, canceled or expired; owned resources closed\n", stderr);
   return result;

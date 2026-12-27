@@ -132,11 +132,26 @@ CAPTIVE_HTML = (
 ).encode()
 
 
+def _validate_portal_url(url):
+    if not isinstance(url, str) or not url:
+        raise ValueError("--portal-url must not be empty")
+    if "\r" in url or "\n" in url:
+        raise ValueError("--portal-url must not contain CR/LF characters")
+    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", url):
+        parsed = urlsplit(url)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+            raise ValueError(f"--portal-url must use http:// or https://: {url!r}")
+        return
+    if not url.startswith("/") or url.startswith("//"):
+        raise ValueError(f"--portal-url must be an absolute http(s) URL or a path starting with '/': {url!r}")
+
+
 class SimHTTPServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
     def __init__(self, addr, handler, cfg):
+        self.address_family = socket.AF_INET6 if ":" in addr[0] else socket.AF_INET
         self.cfg = cfg
         self.started = time.time()
         self.stats_lock = threading.Lock()
@@ -149,6 +164,7 @@ class SimHTTPHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "t2u-netsim/1.0"
     sys_version = ""
+    timeout = 10
 
     def log_message(self, fmt, *args):
         pass
@@ -174,22 +190,24 @@ class SimHTTPHandler(http.server.BaseHTTPRequestHandler):
     def do_OPTIONS(self):
         self._dispatch()
 
-    def _read_body(self):
-        clen = self.headers.get("Content-Length")
+    def _read_body(self, clen):
         if clen is None:
             return b"", None
-        try:
-            n = int(clen)
-        except ValueError:
+        clen = clen.strip()
+        if not clen or not (clen.isascii() and clen.isdigit()):
+            self.close_connection = True
             return b"", (400, b'{"error":"invalid Content-Length"}')
-        if n < 0:
-            return b"", (400, b'{"error":"invalid Content-Length"}')
+        n = int(clen)
         if n > MAX_BODY_BYTES:
             self.close_connection = True
             return b"", (413, b'{"error":"request body too large"}')
         if n == 0:
             return b"", None
-        data = self.rfile.read(n)
+        try:
+            data = self.rfile.read(n)
+        except (OSError, socket.timeout):
+            self.close_connection = True
+            return b"", (408, b'{"error":"request timeout"}')
         if len(data) != n:
             self.close_connection = True
             return b"", (400, b'{"error":"truncated request body"}')
@@ -216,7 +234,8 @@ class SimHTTPHandler(http.server.BaseHTTPRequestHandler):
 
     def _dispatch(self):
         cfg = self.server.cfg
-        if not client_ip_allowed(self.client_address[0], cfg.get("bind_host", "")):
+        if not client_ip_allowed(self.client_address[0], cfg.get("bind_host", ""),
+                                 cfg.get("local_bind_ips")):
             self._body_len = 0
             self.close_connection = True
             self._respond(403, b'{"error":"client address not allowed"}', "application/json", {})
@@ -224,13 +243,30 @@ class SimHTTPHandler(http.server.BaseHTTPRequestHandler):
         parsed = urlsplit(self.path)
         path = parsed.path or "/"
         host = self.headers.get("Host", "")
+        te_vals = self.headers.get_all("Transfer-Encoding")
+        cl_vals = self.headers.get_all("Content-Length")
         body_in = b""
         pre_error = None
-        if self.command in ("POST", "PUT", "PATCH", "DELETE"):
-            body_in, pre_error = self._read_body()
+        if te_vals:
+            self.close_connection = True
+            pre_error = (501, b'{"error":"Transfer-Encoding not supported"}')
+        elif cl_vals is not None and len(cl_vals) > 1:
+            self.close_connection = True
+            pre_error = (400, b'{"error":"multiple Content-Length headers"}')
+        elif self.command in ("POST", "PUT", "PATCH", "DELETE"):
+            body_in, pre_error = self._read_body(cl_vals[0] if cl_vals else None)
+        elif cl_vals is not None:
+            cl_str = cl_vals[0].strip()
+            if not cl_str or not (cl_str.isascii() and cl_str.isdigit()):
+                self.close_connection = True
+                pre_error = (400, b'{"error":"invalid Content-Length"}')
+            elif int(cl_str) > 0:
+                self.close_connection = True
+                pre_error = (400, b'{"error":"request body not allowed"}')
         self._body_len = len(body_in)
 
         status, body, ctype, extra = 200, b"", "application/json", {}
+        content_length = None
         portal_path = urlsplit(cfg["portal_url"]).path or "/"
 
         if pre_error is not None:
@@ -278,6 +314,8 @@ class SimHTTPHandler(http.server.BaseHTTPRequestHandler):
                 n = -1
             if n < 0 or n > MAX_BODY_BYTES:
                 status, body = 400, json.dumps({"error": f"bytes must be 0..{MAX_BODY_BYTES}"}).encode()
+            elif self.command == "HEAD":
+                status, body, ctype, content_length = 200, b"", "application/octet-stream", n
             else:
                 reps = (n + len(DOWNLOAD_PATTERN) - 1) // len(DOWNLOAD_PATTERN)
                 status, body, ctype = 200, (DOWNLOAD_PATTERN * reps)[:n], "application/octet-stream"
@@ -308,15 +346,30 @@ class SimHTTPHandler(http.server.BaseHTTPRequestHandler):
         else:
             status, body = 404, json.dumps({"error": "not found", "path": path}).encode()
 
-        self._respond(status, body, ctype, extra)
+        self._respond(status, body, ctype, extra, content_length=content_length)
 
-    def _respond(self, status, body, ctype, extra):
+    def _respond(self, status, body, ctype, extra, content_length=None):
+        def _has_crlf(val):
+            s = str(val)
+            return "\r" in s or "\n" in s
+
+        if _has_crlf(ctype) or any(_has_crlf(k) or _has_crlf(v) for k, v in extra.items()):
+            status = 500
+            body = b'{"error":"invalid response header"}'
+            ctype = "application/json"
+            extra = {}
+            content_length = None
+            self.close_connection = True
+        if self.close_connection and not any(k.lower() == "connection" for k in extra):
+            extra = dict(extra)
+            extra["Connection"] = "close"
+        clen = len(body) if content_length is None else content_length
         sent = 0
         try:
             self.send_response(status)
             if status != 204:
                 self.send_header("Content-Type", ctype)
-                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Content-Length", str(clen))
             for k, v in extra.items():
                 self.send_header(k, v)
             self.end_headers()
@@ -324,7 +377,7 @@ class SimHTTPHandler(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(body)
                 sent = len(body)
             self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, OSError):
             self.close_connection = True
         self._account(status, sent)
 
@@ -407,7 +460,7 @@ def _on_local_interface_subnet(client_ip, local_ips):
     return False
 
 
-def client_ip_allowed(client_ip, bind_host):
+def client_ip_allowed(client_ip, bind_host, local_ips=None):
     """Loopback binds allow loopback only; wildcard/LAN binds also allow RFC1918
     LAN and local interface subnets (never arbitrary public source IPs)."""
     try:
@@ -427,10 +480,20 @@ def client_ip_allowed(client_ip, bind_host):
         return False
     if is_lan_ip(ip):
         return True
-    return _on_local_interface_subnet(ip, local_bind_ips(bind))
+    if local_ips is None:
+        local_ips = local_bind_ips(bind)
+    return _on_local_interface_subnet(ip, local_ips)
 
 
 def main_http(args):
+    if not (0 <= args.port <= 65535):
+        print("error: --port must be 0..65535", file=sys.stderr)
+        return 2
+    try:
+        _validate_portal_url(args.portal_url)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     if bool(args.tls_cert) != bool(args.tls_key):
         print("error: --tls-cert and --tls-key must be given together", file=sys.stderr)
         return 2
@@ -440,8 +503,9 @@ def main_http(args):
         print(f"error: cannot open log {args.log}: {exc}", file=sys.stderr)
         return 2
     scheme = "https" if args.tls_cert else "http"
+    local_ips = local_bind_ips(args.host)
     allowed = {args.host.lower(), "localhost", "127.0.0.1", "::1"}
-    allowed |= {str(ip) for ip in local_bind_ips(args.host)}
+    allowed |= {str(ip) for ip in local_ips}
     cfg = {
         "scheme": scheme,
         "captive_portal": args.captive_portal,
@@ -449,6 +513,7 @@ def main_http(args):
         "log_file": log_file,
         "allowed_hosts": allowed,
         "bind_host": args.host,
+        "local_bind_ips": local_ips,
         "wildcard_bind": args.host.lower() in WILDCARD_HOSTS,
     }
     try:
@@ -687,6 +752,9 @@ def handle_dns_query(packet, records, default_ip, wildcard, ttl):
 
 
 def main_dns(args):
+    if not (0 <= args.port <= 65535):
+        print("error: --port must be 0..65535", file=sys.stderr)
+        return 2
     try:
         records = parse_dns_records(args.records)
     except ValueError as exc:
@@ -716,6 +784,7 @@ def main_dns(args):
         return 1
     sock.settimeout(0.25)
     port = sock.getsockname()[1]
+    local_ips = local_bind_ips(args.host)
     _install_sigterm()
     try:
         _write_ready(args.ready_file, {"proto": "udp", "scheme": "dns", "host": args.host,
@@ -735,6 +804,8 @@ def main_dns(args):
                 continue
             except OSError:
                 break
+            if not client_ip_allowed(addr[0], args.host, local_ips):
+                continue
             try:
                 resp, info = handle_dns_query(data, records, default_ip, args.wildcard, args.ttl)
             except Exception as exc:  # never crash on a hostile packet
@@ -1144,6 +1215,12 @@ def handle_dhcp_packet(packet, pool, cfg, now):
 
 
 def main_dhcp(args):
+    if not (0 <= args.port <= 65535):
+        print("error: --port must be 0..65535", file=sys.stderr)
+        return 2
+    if ":" in args.host:
+        print("error: dhcp supports IPv4 bind hosts only", file=sys.stderr)
+        return 2
     try:
         start, end = parse_lease_range(args.range)
     except ValueError as exc:
@@ -1194,6 +1271,7 @@ def main_dhcp(args):
         return 1
     sock.settimeout(0.25)
     port = sock.getsockname()[1]
+    local_ips = local_bind_ips(args.host)
     pool = DhcpPool(start, end, args.lease)
     _install_sigterm()
     try:
@@ -1214,6 +1292,8 @@ def main_dhcp(args):
                 continue
             except OSError:
                 break
+            if not client_ip_allowed(addr[0], args.host, local_ips):
+                continue
             now = time.time()
             try:
                 reply, event = handle_dhcp_packet(data, pool, cfg, now)

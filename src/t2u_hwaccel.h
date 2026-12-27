@@ -9,6 +9,13 @@ struct HwCryptoConfig {
 };
 static struct HwCryptoConfig hwCryptoCfg;
 
+// RTL8821AU HW CAM decrypts protected unicast management frames with a data-frame nonce,
+// causing ICV_ERR and dropping SA Query/Deauth/ADDBA/CSA/BTM on PMF sessions.
+static bool hwCryptoSessionAllowed(const struct WpaSession *w) {
+  return w && !w->open && !w->wpa1 && !w->wep &&
+         !w->pmfActive && !(w->ap && w->ap->selectedMfp);
+}
+
 enum {
   CAM_TYPE_AES = 4,
   TX_AGG_MAX_NUM = 6,
@@ -81,7 +88,7 @@ static size_t ccmpHwDecrypt(struct WpaSession *w, const uint8_t *frame, size_t l
   const uint8_t *iv = frame + header;
   if (iv[2] || (iv[3] & 0x3f) != 0x20) return 0;
   unsigned keyId = iv[3] >> 6;
-  if (group == (keyId == 0)) return 0;
+  if (!group && keyId != 0) return 0;
   unsigned slot = group ? keyId : 4u;
   if (!w->keySet[slot]) return 0;
   unsigned tid = frame[0] == 0x88 ? (frame[24] & 15u) : 16u;
@@ -91,6 +98,7 @@ static size_t ccmpHwDecrypt(struct WpaSession *w, const uint8_t *frame, size_t l
   size_t size = length - header - trailer;
   if (!size || size > 4096) return 0;
   w->rxPn[slot][tid] = pn;
+  if (!group) forced_memzero(&w->previousPairwise, sizeof(w->previousPairwise));
   memcpy(plain, iv + 8, size);
   return size;
 }
@@ -151,6 +159,30 @@ static int hwAccelSelftest(void) {
   // Bad IV (ExtIV=0) rejected.
   rxFrame[26] = 7; rxFrame[29] = 0x00;
   HW_CHECK(ccmpHwDecrypt(&w, rxFrame, rxLen, false, plain) == 0);
+  // Valid new-PTK HW frame clears previousPairwise.
+  w.previousPairwise.valid = true;
+  w.previousPairwise.key[0] = 0xaa;
+  rxFrame[26] = 8; rxFrame[29] = 0x20;
+  HW_CHECK(ccmpHwDecrypt(&w, rxFrame, rxLen, false, plain) == sizeof(data));
+  HW_CHECK(!w.previousPairwise.valid && w.previousPairwise.key[0] == 0);
+  // GTK keyId 0 accepted when slot 0 is set.
+  memcpy(w.keys[0], key, 16); w.keySet[0] = true;
+  uint8_t grpFrame[128] = {0};
+  grpFrame[0] = 0x08; grpFrame[1] = 0x42;
+  memcpy(grpFrame + 4, bcast, 6);
+  memcpy(grpFrame + 10, ap.bssid, 6);
+  memcpy(grpFrame + 16, peer, 6);
+  grpFrame[24] = 3; grpFrame[27] = 0x20; // PN=3, ExtIV=1, KeyID=0
+  memcpy(grpFrame + 32, data, sizeof(data));
+  HW_CHECK(ccmpHwDecrypt(&w, grpFrame, 24 + 8 + sizeof(data) + 4, false, plain) == sizeof(data));
+  HW_CHECK(w.rxPn[0][16] == 3);
+  // PMF sessions refuse HW CAM offload.
+  ap.selectedMfp = 1;
+  HW_CHECK(!hwCryptoSessionAllowed(&w));
+  ap.selectedMfp = 0; w.pmfActive = true;
+  HW_CHECK(!hwCryptoSessionAllowed(&w));
+  w.pmfActive = false;
+  HW_CHECK(hwCryptoSessionAllowed(&w));
 
   // 3. USB TX packet aggregation packing, 8-byte alignment, checksum, and limits.
   struct TxAggBatch batch;
@@ -208,16 +240,20 @@ static int hwAccelSelftest(void) {
 #if defined(T2U_HWACCEL_RADIO) && !defined(T2U_HWACCEL_RADIO_H)
 #define T2U_HWACCEL_RADIO_H
 
-static int camClearAll(libusb_device_handle *usb) {
-  if (!usb) return 0;
-  TRY(writeReg(usb, 0x0670, 4, 0xc0000000u));
+static int camPollReady(libusb_device_handle *usb) {
   for (unsigned i = 0; i < 20; i++) {
     uint32_t v = 0;
     TRY(readReg(usb, 0x0670, 4, &v));
     if (!(v & 0x80000000u)) return 0;
     usleep(500);
   }
-  return 0;
+  return LIBUSB_ERROR_TIMEOUT;
+}
+
+static int camClearAll(libusb_device_handle *usb) {
+  if (!usb) return 0;
+  TRY(writeReg(usb, 0x0670, 4, 0xc0000000u));
+  return camPollReady(usb);
 }
 
 static int camWriteEntry(libusb_device_handle *usb, unsigned slot, const uint8_t mac[6],
@@ -232,6 +268,8 @@ static int camWriteEntry(libusb_device_handle *usb, unsigned slot, const uint8_t
     if (res < 0) break;
     res = writeReg(usb, 0x0670, 4, 0x80010000u | ((uint32_t)slot << 3) | (uint32_t)i);
     if (res < 0) break;
+    res = camPollReady(usb);
+    if (res < 0) break;
   }
   forced_memzero(words, sizeof(words));
   return res;
@@ -241,7 +279,12 @@ __attribute__((unused))
 static int camClearEntry(libusb_device_handle *usb, unsigned slot) {
   if (!usb || slot >= 32) return LIBUSB_ERROR_INVALID_PARAM;
   TRY(writeReg(usb, 0x0674, 4, 0));
-  return writeReg(usb, 0x0670, 4, 0x80010000u | ((uint32_t)slot << 3));
+  // Clear word 0 (CAM_VALID) first, then MAC (word 1) and 128-bit key (words 2..5).
+  for (unsigned i = 0; i < 6; i++) {
+    TRY(writeReg(usb, 0x0670, 4, 0x80010000u | ((uint32_t)slot << 3) | i));
+    TRY(camPollReady(usb));
+  }
+  return 0;
 }
 
 static int camEnableEngine(libusb_device_handle *usb, bool enable) {
@@ -251,10 +294,30 @@ static int camEnableEngine(libusb_device_handle *usb, bool enable) {
 }
 
 static int syncWpaCam(libusb_device_handle *usb, struct WpaSession *w) {
-  if (!usb || !w || !hwCryptoCfg.enabled || w->open || !w->camDirtyMask) return 0;
+  static bool pmfNoticePrinted;
+  if (!usb || !w || !w->ap || !hwCryptoCfg.enabled || w->open || w->wpa1 || w->wep) return 0;
+  if (w->hwCryptoRetired) {
+    // RX decrypt off; TXENC stays on so already queued frames still leave encrypted under the old key.
+    if (w->hwRxOffPending) TRY(updateReg(usb, 0x680, 2, 0x08, 0));
+    w->hwRxOffPending = false;
+    return 0;
+  }
+  if (!hwCryptoSessionAllowed(w)) {
+    if (w->hwCryptoActive) {
+      TRY(camEnableEngine(usb, false));
+      TRY(camClearAll(usb));
+      w->hwCryptoActive = false;
+    }
+    if (!pmfNoticePrinted) {
+      pmfNoticePrinted = true;
+      fputs("hw-crypto: disabled for PMF session (RTL8821AU CAM breaks unicast mgmt nonce); using SW CCMP\n", stderr);
+    }
+    return 0;
+  }
+  if (!w->camDirtyMask) return 0;
   static const uint8_t bcast[6] = {0xff,0xff,0xff,0xff,0xff,0xff};
   if (!w->hwCryptoActive) TRY(camClearAll(usb));
-  for (unsigned slot = 1; slot <= 4; slot++) {
+  for (unsigned slot = 0; slot <= 4; slot++) {
     if (!(w->camDirtyMask & (1u << slot))) continue;
     if (!w->keySet[slot]) continue;
     bool group = slot < 4;
@@ -307,7 +370,8 @@ static void txAsyncReap(void) {
 
 static int txAsyncFlush(libusb_device_handle *usb) {
   if (!usbContext) return 0;
-  uint64_t deadline = monotonicMs() + 2000;
+  uint64_t now = monotonicMs();
+  uint64_t deadline = (now != UINT64_MAX && now <= UINT64_MAX - 2000u) ? now + 2000u : UINT64_MAX;
   for (;;) {
     bool any = false;
     for (unsigned i = 0; i < TX_ASYNC_SLOTS; i++)
@@ -315,12 +379,24 @@ static int txAsyncFlush(libusb_device_handle *usb) {
     if (!any) break;
     struct timeval wait = {.tv_usec = 10000};
     (void)libusb_handle_events_timeout_completed(usbContext, &wait, NULL);
-    if (monotonicMs() >= deadline) {
+    now = monotonicMs();
+    if (now == UINT64_MAX || now >= deadline) {
       for (unsigned i = 0; i < TX_ASYNC_SLOTS; i++)
         if (txAsyncRing[i].busy && txAsyncRing[i].transfer)
           (void)libusb_cancel_transfer(txAsyncRing[i].transfer);
-      struct timeval drain = {.tv_usec = 50000};
-      (void)libusb_handle_events_timeout_completed(usbContext, &drain, NULL);
+      uint64_t drainStart = monotonicMs();
+      uint64_t drainDeadline = (drainStart != UINT64_MAX && drainStart <= UINT64_MAX - 200u) ?
+                               drainStart + 200u : UINT64_MAX;
+      for (;;) {
+        bool stillBusy = false;
+        for (unsigned i = 0; i < TX_ASYNC_SLOTS; i++)
+          if (txAsyncRing[i].busy) { stillBusy = true; break; }
+        if (!stillBusy) break;
+        struct timeval drain = {.tv_usec = 20000};
+        (void)libusb_handle_events_timeout_completed(usbContext, &drain, NULL);
+        uint64_t cur = monotonicMs();
+        if (cur == UINT64_MAX || cur >= drainDeadline) break;
+      }
       break;
     }
   }
@@ -332,11 +408,15 @@ static int txAsyncFlush(libusb_device_handle *usb) {
 static void txAsyncStop(libusb_device_handle *usb) {
   (void)txAsyncFlush(usb);
   for (unsigned i = 0; i < TX_ASYNC_SLOTS; i++) {
+    if (txAsyncRing[i].busy) {
+      fputs("warning: async TX transfer still busy after cancel; leaving slot allocated to avoid UAF\n", stderr);
+      continue;
+    }
     if (txAsyncRing[i].transfer) {
       libusb_free_transfer(txAsyncRing[i].transfer);
       txAsyncRing[i].transfer = NULL;
     }
-    txAsyncRing[i].busy = false;
+    forced_memzero(txAsyncRing[i].data, sizeof(txAsyncRing[i].data));
   }
   txAsyncError = false; txAsyncErrCode = 0;
 }
@@ -360,19 +440,28 @@ static int txAsyncSubmit(libusb_device_handle *usb, uint8_t endpoint,
     return rxFailure(usb, err);
   }
   struct TxAsyncSlot *slot = NULL;
-  uint64_t deadline = monotonicMs() + 1000;
+  uint64_t deadline = 0;
+  bool deadlineSet = false;
   while (!slot) {
     for (unsigned i = 0; i < TX_ASYNC_SLOTS; i++) {
       if (!txAsyncRing[i].busy) { slot = &txAsyncRing[i]; break; }
     }
     if (!slot) {
+      if (!deadlineSet) {
+        uint64_t start = monotonicMs();
+        if (start == UINT64_MAX) return LIBUSB_ERROR_IO;
+        deadline = (start <= UINT64_MAX - 1000u) ? start + 1000u : UINT64_MAX;
+        deadlineSet = true;
+      }
       struct timeval wait = {.tv_usec = 2000};
       (void)libusb_handle_events_timeout_completed(usbContext, &wait, NULL);
       if (txAsyncError) {
-        int err = txAsyncErrCode; txAsyncError = false; txAsyncErrCode = 0;
+        int err = txAsyncErrCode;
+        txAsyncError = false; txAsyncErrCode = 0;
         return rxFailure(usb, err);
       }
-      if (monotonicMs() >= deadline) return LIBUSB_ERROR_TIMEOUT;
+      uint64_t cur = monotonicMs();
+      if (cur == UINT64_MAX || cur >= deadline) return LIBUSB_ERROR_TIMEOUT;
     }
   }
   if (!slot->transfer) {

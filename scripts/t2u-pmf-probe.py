@@ -96,10 +96,10 @@ def parse_mac(text):
 
 
 def valid_tx_channel(ch):
-    return 1 <= ch <= 13 or 36 <= ch <= 48 or 149 <= ch <= 165
+    return (1 <= ch <= 13) or (36 <= ch <= 48 and ch % 4 == 0) or (149 <= ch <= 165 and ch % 4 == 1)
 
 
-def open_regular_output(path, mode=0o644, binary=False):
+def open_regular_output(path, mode=0o600, binary=False):
     if not path or path == "-":
         raise ProbeError("invalid output file path")
     flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -226,7 +226,6 @@ def iter_pcap_records(stream, stats=None):
         raise ProbeError("not a classic PCAP file")
     endian, is_ns = PCAP_MAGICS[gh[:4]]
     _maj, _min, _tz, _sig, _snap, linktype = struct.unpack(endian + "HHiIII", gh[4:24])
-    linktype &= 0xFFFF
     if linktype not in (105, 127):
         raise ProbeError(f"unsupported PCAP linktype {linktype}")
     scale = 1e-9 if is_ns else 1e-6
@@ -509,7 +508,12 @@ def build_sa_query_request(src, dst, bssid, transaction_id=0x1001, protected=Fal
 
 
 def make_inject_argv(template, file_path, channel):
-    tokens = shlex.split(template)
+    try:
+        tokens = shlex.split(template)
+    except ValueError as exc:
+        raise ProbeError(f"cannot parse --inject-cmd: {exc}") from None
+    if not tokens:
+        raise ProbeError("empty --inject-cmd template")
     has_file = any("{file}" in t for t in tokens)
     has_ch = any("{channel}" in t for t in tokens)
     argv = [t.replace("{file}", str(file_path)).replace("{channel}", str(channel)) for t in tokens]
@@ -657,10 +661,16 @@ class PmfAuditor:
                     rsnxe_hex = body.hex()
                     sae_h2e = bool(body[0] & RSNXE_SAE_H2E) if body else False
 
+            if subtype == 0:
+                # Do not feed client Association Request RSN IEs into AP BSS state.
+                self.stats["assoc_requests"] += 1
+                if bssid in self.bss:
+                    self.bss[bssid]["assoc_frames"] += 1
+                return
             rsn_present = rsn is not None
             mfpc = rsn["mfpc"] if rsn else False
             mfpr = rsn["mfpr"] if rsn else False
-            source = {8: "beacon", 5: "probe_resp", 0: "assoc_req", 1: "assoc_resp", 3: "reassoc_resp"}[subtype]
+            source = {8: "beacon", 5: "probe_resp", 1: "assoc_resp", 3: "reassoc_resp"}[subtype]
             entry = self._update_bss(
                 bssid, ssid=ssid, channel=channel, rsn_present=rsn_present,
                 mfpc=mfpc, mfpr=mfpr, source=source, privacy=bool(cap_info & CAP_PRIVACY),
@@ -852,8 +862,8 @@ def run_active(args, p):
     emit_dir = args.emit_dir or "pmf-probe-emit"
     try:
         os.makedirs(emit_dir, mode=0o700, exist_ok=True)
-        st = os.stat(emit_dir)
-        if not stat.S_ISDIR(st.st_mode):
+        st = os.lstat(emit_dir)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
             raise ProbeError(f"emit-dir is not a directory: {emit_dir}")
         os.chmod(emit_dir, 0o700)
         out_path = os.path.join(emit_dir, f"pmf-deauth-{direction}.bin")
@@ -961,7 +971,7 @@ def build_parser():
     p.add_argument("--timeout", type=float, default=15.0, help="per-inject subprocess timeout seconds (>0)")
     p.add_argument("--window", type=float, default=1.0, help="seconds after teardown to correlate SA Query (>0)")
     p.add_argument("--json", action="store_true", help="print JSON summary/report to stdout")
-    p.add_argument("--json-out", metavar="PATH", help="write JSON report to PATH (0644, O_NOFOLLOW)")
+    p.add_argument("--json-out", metavar="PATH", help="write JSON report to PATH (0600, O_NOFOLLOW)")
     return p
 
 
@@ -989,13 +999,16 @@ def main(argv=None):
                         auditor.feed_frame(ts, frame, info.get("freq"))
         report = auditor.finalize(active_result=active_result)
         if args.json_out:
-            with open_regular_output(args.json_out, 0o644) as fh:
+            with open_regular_output(args.json_out, 0o600) as fh:
                 json.dump(report, fh, indent=2)
                 fh.write("\n")
         if args.json:
             print(json.dumps(report, indent=2))
         else:
             sys.stdout.write(render_human(report))
+        if active_result and active_result.get("executed"):
+            if any(r.get("timed_out") or r.get("returncode") != 0 for r in active_result.get("runs", ())):
+                return 1
         return 0
     except ProbeError as exc:
         print(f"t2u-pmf-probe: error: {exc}", file=sys.stderr)

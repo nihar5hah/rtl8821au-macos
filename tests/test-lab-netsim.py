@@ -871,6 +871,112 @@ class ClientPolicyAndHardeningTests(unittest.TestCase):
                             capture_output=True, timeout=5)
         self.assertEqual(r2.returncode, 2)
 
+    def _raw_http(self, raw_bytes, host="127.0.0.1", portal_url="/captive"):
+        cfg = {
+            "scheme": "http", "captive_portal": False, "portal_url": portal_url,
+            "log_file": None,
+            "allowed_hosts": {host, "localhost", "127.0.0.1", "::1"},
+            "bind_host": host, "local_bind_ips": set(), "wildcard_bind": False,
+        }
+        fake_server = types.SimpleNamespace(
+            cfg=cfg, stats_lock=threading.Lock(), log_lock=threading.Lock(),
+            stats={"requests": 0, "bytes_in": 0, "bytes_out": 0, "paths": {}},
+        )
+        c1, c2 = socket.socketpair()
+        try:
+            c2.sendall(raw_bytes)
+            h = netsim.SimHTTPHandler.__new__(netsim.SimHTTPHandler)
+            h.request = c1
+            h.connection = c1
+            h.client_address = ("127.0.0.1", 54321)
+            h.server = fake_server
+            h.setup()
+            h.handle_one_request()
+            h.wfile.flush()
+            c1.shutdown(socket.SHUT_WR)
+            out = b""
+            while True:
+                chunk = c2.recv(4096)
+                if not chunk:
+                    break
+                out += chunk
+            h.rfile.close()
+            h.wfile.close()
+            head, _, body = out.partition(b"\r\n\r\n")
+            return head.decode("latin1"), body
+        finally:
+            c1.close()
+            c2.close()
+
+    def test_smuggling_crlf_head_download_port_and_ipv6(self):
+        # Transfer-Encoding rejected with 501 and Connection: close.
+        head, _ = self._raw_http(
+            b"POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+        self.assertIn(" 501 ", head.splitlines()[0])
+        self.assertIn("connection: close", head.lower())
+        # Duplicate Content-Length rejected with 400.
+        head, _ = self._raw_http(
+            b"POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nabc")
+        self.assertIn(" 400 ", head.splitlines()[0])
+        # Non-digit Content-Length (+5, 1_0) rejected with 400.
+        for bad_cl in (b"+5", b"1_0", b"-1"):
+            head, _ = self._raw_http(
+                b"POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: " + bad_cl + b"\r\n\r\n")
+            self.assertIn(" 400 ", head.splitlines()[0], bad_cl)
+        # Non-zero body on GET rejected with 400 and Connection: close.
+        head, _ = self._raw_http(
+            b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\n\r\ntest")
+        self.assertIn(" 400 ", head.splitlines()[0])
+        self.assertIn("connection: close", head.lower())
+        # Zero Content-Length on GET stays allowed.
+        head, _ = self._raw_http(
+            b"GET /generate_204 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        self.assertIn(" 204 ", head.splitlines()[0])
+        # CRLF header value in _respond is blocked (500, no injected header).
+        head, _ = self._raw_http(
+            b"GET /redirect HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            portal_url="http://ok.test/\r\nX-Evil: 1")
+        self.assertIn(" 500 ", head.splitlines()[0])
+        self.assertNotIn("X-Evil", head)
+        # HEAD /download reports Content-Length without allocating 64 MiB.
+        head, body = self._raw_http(
+            f"HEAD /download?bytes={netsim.MAX_BODY_BYTES} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".encode())
+        self.assertIn(" 200 ", head.splitlines()[0])
+        self.assertIn(f"Content-Length: {netsim.MAX_BODY_BYTES}", head)
+        self.assertEqual(body, b"")
+        # CLI validation: unsafe --portal-url, out-of-range --port, IPv6 host for dhcp.
+        for args in (
+            ["http", "--portal-url", "javascript:alert(1)"],
+            ["http", "--portal-url", "/ok\r\nX-Evil: 1"],
+            ["http", "--portal-url", "//evil.test/x"],
+            ["http", "--port", "70000"],
+            ["dns", "--port", "70000"],
+            ["dhcp", "--port", "70000"],
+            ["dhcp", "--host", "::1"],
+        ):
+            r = subprocess.run([sys.executable, str(TOOL)] + args,
+                               capture_output=True, text=True, timeout=5)
+            self.assertEqual(r.returncode, 2, (args, r.stdout, r.stderr))
+        # IPv6 HTTP bind works on ::1 when available.
+        try:
+            s6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+            s6.bind(("::1", 0))
+            s6.close()
+        except OSError:
+            return
+        ready6 = self.dir / "v6.ready"
+        proc6, info6 = start_server(["http", "--host", "::1", "--port", "0", "--ready-file", str(ready6)],
+                                    str(ready6))
+        try:
+            conn = http.client.HTTPConnection("::1", info6["port"], timeout=5)
+            try:
+                conn.request("GET", "/generate_204")
+                self.assertEqual(conn.getresponse().status, 204)
+            finally:
+                conn.close()
+        finally:
+            stop_server(proc6)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

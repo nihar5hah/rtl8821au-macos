@@ -172,10 +172,21 @@ class PasspointHelperTests(unittest.TestCase):
         self.assertEqual(out["method"], "peap")  # No silent downgrade to high-priority PWD.
 
         # Higher priority PEAP credential wins over lower priority PEAP credential.
-        run_helper("cred-add", store, "--id", "peap-high", "--realm", "sub.corp.example",
+        run_helper("cred-add", store, "--id", "peap-high", "--realm", "corp.example",
                    "--method", "peap", "--identity", "e2", "--priority", "20")
         out = json.loads(run_helper("match", "--anqp-json", anqp_file, "--cred", store, "--json").stdout)
         self.assertEqual(out["credential_id"], "peap-high")
+
+        # One-way matching: subdomain credential must NOT match advertised parent or TLD realm.
+        sub_store = {"version": 1, "credentials": [{
+            "id": "sub-only", "realm": "sub.corp.example",
+            "eap_methods": ["peap"], "identity": "u@sub.corp.example",
+        }]}
+        for parent_realm in ("corp.example", "example"):
+            parent_anqp = {"nai_realms": [{"realm": parent_realm, "eap_methods": ["peap"]}], "domains": []}
+            self.assertFalse(pp.select_credential(parent_anqp, sub_store)["matched"], parent_realm)
+        sub_anqp = {"nai_realms": [{"realm": "dept.sub.corp.example", "eap_methods": ["peap"]}], "domains": []}
+        self.assertTrue(pp.select_credential(sub_anqp, sub_store)["matched"])
 
         # TLS requires cert material: add incomplete TLS cred -> skipped; add certs -> TLS wins.
         run_helper("cred-add", store, "--id", "tls-nocert", "--realm", "corp.example",
@@ -268,7 +279,8 @@ class PasspointHelperTests(unittest.TestCase):
                                     "--json").stdout)
         self.assertFalse(out["matched"])
 
-        # When the NAI realm does NOT match cred_realm, domain fallback still works.
+        # When the NAI realm does NOT match cred_realm, domain fallback still works,
+        # honors advertised EAP methods, and reports "domain match on ..." in reason.
         anqp2 = {
             "nai_realms": [{"realm": "unrelated.example", "eap_methods": ["peap"]}],
             "domains": ["wifi.corp.example"],
@@ -277,6 +289,29 @@ class PasspointHelperTests(unittest.TestCase):
         self.assertTrue(sel2["matched"], sel2)
         self.assertEqual(sel2["credential_id"], "dom-cred")
         self.assertEqual(sel2["method"], "peap")
+        self.assertIn("domain match on wifi.corp.example", sel2["reason"])
+
+        # Domain fallback must NOT ignore advertised EAP methods / SIM-only auth params.
+        anqp_wrong_method = {
+            "nai_realms": [{"realm": "unrelated.example", "eap_methods": ["tls"]}],
+            "domains": ["wifi.corp.example"],
+        }
+        self.assertFalse(pp.select_credential(anqp_wrong_method, store)["matched"])
+        anqp_sim_only = {
+            "nai_realms": [{"realm": "unrelated.example", "eap_methods": ["peap"],
+                            "auth": {"25": [{"type": 5, "value": 1}]}}],
+            "domains": ["wifi.corp.example"],
+        }
+        self.assertFalse(pp.select_credential(anqp_sim_only, store)["matched"])
+
+        # Switching --method away from fast clears stale pac_file.
+        fast_store = self.tmp / "fast.json"
+        run_helper("cred-add", fast_store, "--id", "f1", "--realm", "corp.example",
+                   "--method", "fast", "--identity", "u", "--pac-file", "/tmp/p.pac")
+        run_helper("cred-add", fast_store, "--id", "f1", "--realm", "corp.example",
+                   "--method", "peap", "--identity", "u")
+        listed = json.loads(run_helper("cred-list", fast_store, "--json").stdout)
+        self.assertNotIn("pac_file", listed["credentials"][0])
 
     def test_numeric_auth_keys_from_anqp_json(self):
         # Numeric-string auth key "25" maps to EAP method peap (25).
@@ -311,6 +346,11 @@ class PasspointHelperTests(unittest.TestCase):
         sel = pp.select_credential(ok_anqp, creds)
         self.assertTrue(sel["matched"], sel)
         self.assertEqual(sel["method"], "peap")
+
+        # Bool values must not masquerade as SIM cred type 1; mixed SIM + non-SIM is allowed.
+        self.assertTrue(pp._auth_params_compatible([{"type": 5, "value": True}]))
+        self.assertTrue(pp._auth_params_compatible([{"type": 5, "value": 1}, {"type": 5, "value": 6}]))
+        self.assertFalse(pp._auth_params_compatible([{"type": 5, "value": 1}]))
 
     def test_c_cli_passpoint_cred_validation_and_unavailable_adapter(self):
         store = self.tmp / "valid-cred.json"

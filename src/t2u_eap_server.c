@@ -163,11 +163,14 @@ static void wrapHarvest(struct T2uEapWrap *w) {
     if (eif->eapReq && eif->eapReqData) {
       const uint8_t *p = wpabuf_head(eif->eapReqData);
       size_t n = wpabuf_len(eif->eapReqData);
-      if (n >= 4 && p[0] == EAP_CODE_REQUEST) {
-        w->lastId = p[1];
-        (void)wrapPush(w, p, n);
+      if (n >= 4 && n <= T2U_EAP_WRAP_MAX_PKT && p[0] == EAP_CODE_REQUEST) {
+        if (wrapPush(w, p, n)) {
+          w->lastId = p[1];
+          eif->eapReq = false;
+        }
+      } else {
+        eif->eapReq = false;
       }
-      eif->eapReq = false;
     }
   }
 }
@@ -210,7 +213,7 @@ int t2uEapServerRetransmit(void *handle) {
 
 int t2uEapServerPopTx(void *handle, uint8_t *out, size_t cap, size_t *outLen) {
   struct T2uEapWrap *w = handle;
-  if (!w || !outLen) return -1;
+  if (!w || !out || !outLen) return -1;
   if (!w->count) return 0;
   size_t n = w->fifoLen[w->head];
   if (n > cap) return -1;

@@ -361,7 +361,7 @@ def test_alt_pcap_formats_qos_protected_raw_and_ndjson():
     lines.append("{not json")
     lines.append(json.dumps({"type": "frame", "hex": "zz"}))
     az, stats = mod.analyze_bytes(("\n".join(lines) + "\n").encode())
-    assert stats["linktype"] == "ndjson" and stats["ndjson_bad_lines"] == 1
+    assert stats["linktype"] == "ndjson" and stats["ndjson_bad_lines"] == 2
     assert stats["msg_counts"] == {"M1": 1, "M2": 1, "M3": 1, "M4": 1}
     out, warnings, _ = mod.extract_hashes(az)
     assert len(out) == 3 and warnings == []
@@ -671,6 +671,88 @@ def test_pcap_out_cli():
         r = subprocess.run([sys.executable, str(TOOL), "extract", str(mixed_path),
                             "--pcap-out", str(td / "mixed.pcap")], capture_output=True, text=True)
         assert r.returncode == 2 and "mix linktypes" in r.stderr, r.stderr
+
+
+def test_replay_bucketing_pmk_whitespace_first_line_and_fifo():
+    # Two handshakes between the same (AP, STA): replay=1 (wrong passphrase) followed by
+    # replay=2 (valid passphrase). Verify must not let replay=1 hide replay=2, and
+    # extract_hashes must not cross-pair ANonce1 with M2 from replay=2.
+    hs_bad = fx.build_4way(passphrase=b"wrong-password-1", essid=ESSID, ap=AP, sta=STA,
+                           replay=1, anonce=b"\x11" * 32, snonce=b"\x22" * 32)
+    hs_good = fx.build_4way(passphrase=PASS, essid=ESSID, ap=AP, sta=STA,
+                            replay=2, anonce=b"\x33" * 32, snonce=b"\x44" * 32)
+    recs = fx.handshake_records(hs_bad, ap=AP, sta=STA, base_ts=100.0)
+    recs += fx.handshake_records(hs_good, ap=AP, sta=STA, with_beacon=False, base_ts=101.0)
+    az, _ = mod.analyze_bytes(fx.pcap_bytes(recs))
+    vr = mod.verify_analyzer(az, ESSID.decode(), PASS)
+    assert vr["valid"] is True, vr
+    assert (vr["sessions"][0]["m2_mic"], vr["sessions"][0]["m3_mic"], vr["sessions"][0]["m4_mic"]) == (
+        "valid", "valid", "valid"), vr
+    lines, _, _ = mod.extract_hashes(az)
+    m2_good_hex = hs_good["m2"].hex()
+    m2_bad_hex = hs_bad["m2"].hex()
+    for line in lines:
+        if line.startswith("WPA*02*"):
+            parts = line.split("*")
+            if parts[7] == m2_good_hex:
+                assert parts[6] == hs_good["anonce"].hex(), parts
+            elif parts[7] == m2_bad_hex:
+                assert parts[6] == hs_bad["anonce"].hex(), parts
+
+    # Real-world R / R+1 replay counter progression still pairs and verifies.
+    an, sn = b"\x55" * 32, b"\x66" * 32
+    pmk = fx.wpa_pmk(PASS, ESSID)
+    kck = fx.wpa_ptk(pmk, AP, STA, an, sn, 384)[:16]
+    m1 = fx.eapol_key(fx.K_ACK | fx.K_KEY_TYPE, 10, an, b"")
+    m2 = fx.with_mic(fx.eapol_key(fx.K_MIC | fx.K_KEY_TYPE, 10, sn, b""), kck)
+    m3 = fx.with_mic(fx.eapol_key(
+        fx.K_ACK | fx.K_MIC | fx.K_INSTALL | fx.K_SECURE | fx.K_ENC_KEY_DATA | fx.K_KEY_TYPE,
+        11, an, b"\x11" * 24), kck)
+    m4 = fx.with_mic(fx.eapol_key(fx.K_MIC | fx.K_SECURE | fx.K_KEY_TYPE, 11, b"\x00" * 32, b""), kck)
+    recs_inc = [
+        (1.0, fx.radiotap() + fx.beacon_frame(AP, ESSID)),
+        (1.1, fx.radiotap() + fx.data_frame(AP, STA, "ap", m1)),
+        (1.2, fx.radiotap() + fx.data_frame(AP, STA, "sta", m2)),
+        (1.3, fx.radiotap() + fx.data_frame(AP, STA, "ap", m3)),
+        (1.4, fx.radiotap() + fx.data_frame(AP, STA, "sta", m4)),
+    ]
+    az_inc, _ = mod.analyze_bytes(fx.pcap_bytes(recs_inc))
+    vr_inc = mod.verify_analyzer(az_inc, ESSID.decode(), PASS)
+    assert vr_inc["valid"] is True and vr_inc["sessions"][0]["m2_mic"] == "valid"
+    assert vr_inc["sessions"][0]["m3_mic"] == "valid" and vr_inc["sessions"][0]["m4_mic"] == "valid"
+    inc_lines, _, _ = mod.extract_hashes(az_inc)
+    assert any(l.endswith("*00") for l in inc_lines) and any(l.endswith("*02") for l in inc_lines)
+
+    # Whitespace inside a 64-byte hex-like passphrase must not be accepted as a raw PMK.
+    spaced_pmk = (" " + pmk.hex()[:62] + " ").encode("ascii")
+    try:
+        mod.pmk_from_passphrase(spaced_pmk, ESSID)
+        raise AssertionError("accepted whitespace in 64-byte PMK")
+    except mod.EapolError:
+        pass
+
+    # --passphrase-file reads only the first line; symlink/FIFO inputs are refused without hanging.
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        pw = td / "pw.txt"
+        pw.write_text(PASS.decode() + "\nsecond-line-comment\n")
+        pcap = td / "hs.pcap"
+        pcap.write_bytes(fx.pcap_bytes(fx.handshake_records(hs_good)))
+        r = subprocess.run([sys.executable, str(TOOL), "verify", str(pcap),
+                            "--essid", ESSID.decode(), "--passphrase-file", str(pw), "--json"],
+                           capture_output=True, text=True, timeout=10)
+        assert r.returncode == 0 and json.loads(r.stdout)["valid"] is True, r.stderr
+        link = td / "link.pcap"
+        link.symlink_to(pcap)
+        r_l = subprocess.run([sys.executable, str(TOOL), "extract", str(link)],
+                             capture_output=True, text=True, timeout=5)
+        assert r_l.returncode == 2 and "symlink" in r_l.stderr
+        fifo = td / "in.fifo"
+        os.mkfifo(str(fifo))
+        r_f = subprocess.run([sys.executable, str(TOOL), "verify", str(pcap),
+                              "--essid", ESSID.decode(), "--passphrase-file", str(fifo)],
+                             capture_output=True, text=True, timeout=5)
+        assert r_f.returncode == 2
 
 
 def main():

@@ -741,6 +741,7 @@ static int saeAuthenticate(libusb_device_handle *usb, const struct Beacon *ap,
         if (decodeRx(rxBuf + off, (size_t)received - off, &rx)) break;
         off += rx.consumed;
         if (rx.bad || rx.c2h || rx.length < 34 || rx.frame[0] != 0xb0 ||
+            (rx.frame[1] & 0x47) != 0 || (rx.frame[22] & 15) != 0 ||
             memcmp(rx.frame + 4, own, 6) || memcmp(rx.frame + 10, ap->bssid, 6) ||
             memcmp(rx.frame + 16, ap->bssid, 6)) continue;
         if (WPA_GET_LE16(rx.frame + 24) != 3) continue;
@@ -748,9 +749,10 @@ static int saeAuthenticate(libusb_device_handle *usb, const struct Beacon *ap,
         size_t bodyLen = rx.length - 34; // minus 30B hdr and 4B FCS
         const uint8_t *body = rx.frame + 30;
         if (seq == 1 && status == 76) { // ANTI_CLOGGING_TOKEN_REQ
+          struct wpabuf *cand = saeExtractToken(body, bodyLen, h2e);
+          if (!cand) continue; // Ignore malformed/spoofed token request.
           wpabuf_free(token);
-          token = saeExtractToken(body, bodyLen, h2e);
-          if (!token) { result = LIBUSB_ERROR_ACCESS; goto done; }
+          token = cand;
           retryWithToken = true;
           break;
         }
@@ -759,15 +761,15 @@ static int saeAuthenticate(libusb_device_handle *usb, const struct Beacon *ap,
           uint16_t parseRes = sae_parse_commit(&sae, body, bodyLen, &unusedTok, &unusedTokLen,
                                                groups, h2e ? 1 : 0, NULL);
           if (parseRes != 0 || sae_process_commit(&sae)) {
-            fprintf(stderr, "WPA3-SAE peer commit rejected: status=%u\n", parseRes);
-            result = LIBUSB_ERROR_ACCESS; goto done;
+            fprintf(stderr, "WPA3-SAE ignoring invalid peer commit: status=%u\n", parseRes);
+            continue;
           }
           committed = true;
           break;
         }
         if (seq == 1 && status != 0) {
-          fprintf(stderr, "WPA3-SAE commit rejected by AP: status=%u\n", status);
-          result = LIBUSB_ERROR_ACCESS; goto done;
+          fprintf(stderr, "WPA3-SAE ignoring commit rejection: status=%u\n", status);
+          continue;
         }
       }
       if (committed || retryWithToken) break;
@@ -796,6 +798,7 @@ static int saeAuthenticate(libusb_device_handle *usb, const struct Beacon *ap,
         if (decodeRx(rxBuf + off, (size_t)received - off, &rx)) break;
         off += rx.consumed;
         if (rx.bad || rx.c2h || rx.length < 34 || rx.frame[0] != 0xb0 ||
+            (rx.frame[1] & 0x47) != 0 || (rx.frame[22] & 15) != 0 ||
             memcmp(rx.frame + 4, own, 6) || memcmp(rx.frame + 10, ap->bssid, 6) ||
             memcmp(rx.frame + 16, ap->bssid, 6)) continue;
         if (WPA_GET_LE16(rx.frame + 24) != 3) continue;
@@ -804,8 +807,8 @@ static int saeAuthenticate(libusb_device_handle *usb, const struct Beacon *ap,
         const uint8_t *body = rx.frame + 30;
         if (seq == 2) {
           if (status != 0 || sae_check_confirm(&sae, body, bodyLen, NULL)) {
-            fprintf(stderr, "WPA3-SAE confirm rejected: status=%u\n", status);
-            result = LIBUSB_ERROR_ACCESS; goto done;
+            fprintf(stderr, "WPA3-SAE ignoring invalid confirm: status=%u\n", status);
+            continue;
           }
           confirmed = true;
           break;
@@ -964,15 +967,31 @@ static int startEapolSupplicant(struct WpaSession *w) {
         return -1;
       }
       w->eapPeerCfg.pac_file = secCfg.eapPacFile;
-      w->eapPeerCfg.phase1 = "fast_provisioning=2";
+      w->eapPeerCfg.phase1 = "fast_provisioning=2 tls_disable_tlsv1_0=1 tls_disable_tlsv1_1=1";
+    } else {
+      w->eapPeerCfg.phase1 = "tls_disable_tlsv1_0=1 tls_disable_tlsv1_1=1";
     }
   } else {
     w->eapPeerCfg.cert.client_cert = secCfg.eapClientCert[0] ? secCfg.eapClientCert : NULL;
     w->eapPeerCfg.cert.private_key = secCfg.eapPrivateKey[0] ? secCfg.eapPrivateKey : NULL;
     w->eapPeerCfg.cert.private_key_passwd = secCfg.eapPassword[0] ? secCfg.eapPassword : NULL;
+    w->eapPeerCfg.phase1 = "tls_disable_tlsv1_0=1 tls_disable_tlsv1_1=1";
   }
+  static char derivedEapDomain[256];
+  derivedEapDomain[0] = '\0';
   if (!secCfg.eapNoCaVerify && secCfg.eapMode != EAP_MODE_PWD) {
     w->eapPeerCfg.cert.ca_cert = secCfg.eapCaCert[0] ? secCfg.eapCaCert : "/etc/ssl/cert.pem";
+    if (secCfg.eapDomainSuffix[0]) {
+      w->eapPeerCfg.cert.domain_suffix_match = secCfg.eapDomainSuffix;
+    } else if (!secCfg.eapCaCert[0]) {
+      const char *at = strrchr(secCfg.eapIdentity, '@');
+      if (at && at[1] && strlen(at + 1) < sizeof(derivedEapDomain) && anqpValidRealmArg(at + 1)) {
+        snprintf(derivedEapDomain, sizeof(derivedEapDomain), "%s", at + 1);
+        w->eapPeerCfg.cert.domain_suffix_match = derivedEapDomain;
+      } else {
+        fputs("warning: 802.1X using system CA bundle without --eap-domain-match or @domain identity\n", stderr);
+      }
+    }
   }
   w->eapPeerCfg.fragment_size = 1398;
   static const struct eapol_config ecfg = {
@@ -1175,6 +1194,32 @@ static int securitySelftest(void) {
   }
   if (!eapOk) { eloop_destroy(); secCfg = savedCfg; return 1; }
 
+  // 4a. Verify 802.1X server cert domain_suffix_match & TLS >= 1.2 enforcement.
+  {
+    secCfg = (struct SecurityConfig){.eapMode = EAP_MODE_PEAP};
+    snprintf(secCfg.eapIdentity, sizeof(secCfg.eapIdentity), "alice@corp.test");
+    snprintf(secCfg.eapPassword, sizeof(secCfg.eapPassword), "secret123");
+    struct WpaSession dW = {0};
+    bool domOk = !startWpa(&dW, &eapAp, own, NULL, 1000) && dW.eapol &&
+      dW.eapPeerCfg.cert.ca_cert && !strcmp(dW.eapPeerCfg.cert.ca_cert, "/etc/ssl/cert.pem") &&
+      dW.eapPeerCfg.cert.domain_suffix_match &&
+      !strcmp(dW.eapPeerCfg.cert.domain_suffix_match, "corp.test") &&
+      dW.eapPeerCfg.phase1 &&
+      strstr(dW.eapPeerCfg.phase1, "tls_disable_tlsv1_0=1") &&
+      strstr(dW.eapPeerCfg.phase1, "tls_disable_tlsv1_1=1");
+    stopWpa(&dW);
+    snprintf(secCfg.eapDomainSuffix, sizeof(secCfg.eapDomainSuffix), "radius.override.example");
+    memset(&dW, 0, sizeof(dW));
+    domOk = domOk && !startWpa(&dW, &eapAp, own, NULL, 1000) && dW.eapol &&
+      dW.eapPeerCfg.cert.domain_suffix_match &&
+      !strcmp(dW.eapPeerCfg.cert.domain_suffix_match, "radius.override.example");
+    stopWpa(&dW);
+    if (!domOk) {
+      fputs("securitySelftest: 802.1X domain_suffix_match/TLS1.2 check failed\n", stderr);
+      eloop_destroy(); secCfg = savedCfg; return 1;
+    }
+  }
+
   // 4b. Expanded 802.1X methods: EAP-FAST (with PAC file) and EAP-TEAP init via eapol_sm.
   for (unsigned m = 0; m < 2; m++) {
     enum EapMode mode = m == 0 ? EAP_MODE_FAST : EAP_MODE_TEAP;
@@ -1195,7 +1240,9 @@ static int securitySelftest(void) {
     bool ok = false;
     if (supportedTarget(&eapAp) && !startWpa(&xW, &eapAp, own, NULL, 1000) && xW.eapol &&
         (mode != EAP_MODE_FAST ||
-         (xW.eapPeerCfg.phase1 && !strcmp(xW.eapPeerCfg.phase1, "fast_provisioning=2"))) &&
+         (xW.eapPeerCfg.phase1 && strstr(xW.eapPeerCfg.phase1, "fast_provisioning=2") &&
+          strstr(xW.eapPeerCfg.phase1, "tls_disable_tlsv1_0=1") &&
+          strstr(xW.eapPeerCfg.phase1, "tls_disable_tlsv1_1=1"))) &&
         eap_peer_get_eap_method(EAP_VENDOR_IETF, eapType) != NULL) {
       const uint8_t reqId[] = {2, 0, 0, 5, 1, 7, 0, 5, 1};
       eapol_sm_rx_eapol(xW.eapol, bssid, reqId, sizeof(reqId), FRAME_NOT_ENCRYPTED);

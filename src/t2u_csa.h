@@ -135,8 +135,7 @@ static bool staCsaValidAction(const uint8_t *frame, size_t length,
                               bool pmfActive, const uint8_t **body, size_t *bodyLen) {
   static const uint8_t bcast[6] = {255,255,255,255,255,255};
   if (!frame || !ownMac || !apBssid || pmfActive || length < 35 || length > 4096) return false;
-  if (frame[0] != 0xd0 || (frame[1] & 0x0c) != 0 || (frame[22] & 15) != 0) return false;
-  if (frame[1] & 0x40) return false; // Protected handled separately via CCMP decrypt.
+  if (frame[0] != 0xd0 || (frame[1] & 0xc7) != 0 || (frame[22] & 15) != 0) return false; // Reject DS/MoreFrag/Protected/Order; allow Retry (0x08).
   uint32_t fcs = (uint32_t)frame[length - 4] | ((uint32_t)frame[length - 3] << 8) |
                  ((uint32_t)frame[length - 2] << 16) | ((uint32_t)frame[length - 1] << 24);
   if (staCsaCrc32(frame, length - 4) != fcs) return false;
@@ -227,6 +226,17 @@ static int csaSelftest(void) {
   if (!staCsaValidAction(f, 36, own, ap, false, &body, &bodyLen) || bodyLen != 6 ||
       staCsaParseIe(body, bodyLen, &mode, &ch, &count) != 1 ||
       mode != 1 || ch != 48 || count != 0) return 1;
+  // Retry bit (0x08) must be accepted; DS/MoreFrag/Protected/Order (0xc7) must be rejected.
+  f[1] = 0x08; fcrc = staCsaCrc32(f, 32); memcpy(f + 32, &fcrc, 4);
+  if (!staCsaValidAction(f, 36, own, ap, false, &body, &bodyLen)) return 1;
+  {
+    static const uint8_t badFc1[] = {0x01, 0x02, 0x04, 0x40, 0x80};
+    for (unsigned i = 0; i < sizeof(badFc1); i++) {
+      f[1] = badFc1[i]; fcrc = staCsaCrc32(f, 32); memcpy(f + 32, &fcrc, 4);
+      if (staCsaValidAction(f, 36, own, ap, false, NULL, NULL)) return 1;
+    }
+    f[1] = 0;
+  }
   f[4] = 9; uint32_t fc2 = staCsaCrc32(f, 32); memcpy(f + 32, &fc2, 4);
   if (staCsaValidAction(f, 36, own, ap, false, NULL, NULL)) return 1;
   return 0;

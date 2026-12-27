@@ -497,6 +497,18 @@ static size_t repeaterProxyArpReply(const uint8_t apMac[6], const uint8_t client
   return 36;
 }
 
+static bool repeaterStaCanForward(const struct ApSession *ap, const struct ApSta *dst) {
+  return ap && dst && dst->authorized && (ap->open || dst->pairwise == 2);
+}
+
+static bool repeaterWdsReflected(struct ApSession *ap, const uint8_t apMac[6],
+                                 const uint8_t staMac[6], const uint8_t da[6],
+                                 const uint8_t sa[6]) {
+  // The root AP only echoes group frames; an unauthenticated entry must not blackhole a real sender.
+  return !memcmp(sa, apMac, 6) || !memcmp(sa, staMac, 6) ||
+         (ap && is_multicast_ether_addr(da) && repeaterStaCanForward(ap, apFindSta(ap, sa)));
+}
+
 // Reuse apDhcpReplySta() and append Router (opt 3) + DNS (opt 6) before END (255).
 static size_t repeaterDhcpReply(const struct ApSession *s, const struct ApSta *sta,
                                 struct ApLease *state, uint32_t dnsIp,
@@ -504,9 +516,9 @@ static size_t repeaterDhcpReply(const struct ApSession *s, const struct ApSta *s
                                 uint8_t reply[600], uint8_t destination[6], uint64_t now) {
   size_t n = apDhcpReplySta(s, sta, state, packet, length, reply, destination, now);
   if (!n || (state->pending != 2 && state->pending != 5)) return n;
+  if (n < 277) return n;
   uint8_t *ip = reply + 8, *udp = ip + 20, *boot = udp + 8;
   size_t bootLen = n - 36;
-  if (bootLen < 241) return n;
   // Locate END option (255) inside DHCP options.
   size_t endPos = 0;
   for (size_t p = 240; p < bootLen; ) {
@@ -981,6 +993,39 @@ static int repeaterSelftest(void) {
     p += 2 + n;
   }
   if (!sawOpt3 || !sawOpt6) return 1;
+  // Open-AP STA-to-STA forwarding allows pairwise==0; secured AP requires pairwise==2.
+  struct ApSta openDst = {.inUse = true, .authorized = true, .pairwise = 0};
+  memcpy(openDst.mac, client2Mac, 6);
+  if (!repeaterStaCanForward(&apSess, &openDst)) return 1;
+  apSess.open = false;
+  if (repeaterStaCanForward(&apSess, &openDst)) return 1;
+  openDst.pairwise = 2;
+  if (!repeaterStaCanForward(&apSess, &openDst)) return 1;
+  apSess.open = true;
+  // Inbound WDS reflection drops frames from local AP, STA, or associated downstream client.
+  if (!repeaterWdsReflected(&apSess, apMac, staMac, bcast, apMac) ||
+      !repeaterWdsReflected(&apSess, apMac, staMac, bcast, staMac) ||
+      !repeaterWdsReflected(&apSess, apMac, staMac, bcast, clientMac) ||
+      repeaterWdsReflected(&apSess, apMac, staMac, client2Mac, clientMac) ||
+      repeaterWdsReflected(&apSess, apMac, staMac, bcast, upBssid)) return 1;
+  sta->authorized = false; // An Auth frame alone must not silence that address upstream.
+  if (repeaterWdsReflected(&apSess, apMac, staMac, bcast, clientMac)) return 1;
+  sta->authorized = true;
+  // Short/malformed DHCP request returns 0 without underflow.
+  uint8_t shortDhcp[16] = {0};
+  if (repeaterDhcpReply(&apSess, sta, &sta->lease, 0x08080808u, shortDhcp, sizeof(shortDhcp),
+                        dhcpRep, dstMac, 5001) != 0) return 1;
+  // Upstream LeaseState renewal transition check.
+  struct LeaseState upLease = {
+    .lease = {.address = staIp, .server = 0x0a000001u, .mask = 0xffffff00u,
+              .router = 0x0a000001u, .seconds = 120, .renew = 60, .rebind = 105, .provided = 3},
+    .start = 1000, .phase = LEASE_BOUND
+  };
+  if (checkLease(&upLease, 61000) != 0 || leaseDue(&upLease, 61000) != LEASE_RENEWING) return 1;
+  upLease.requestAt = 61000; upLease.pending = true;
+  struct DhcpLease renewAck = upLease.lease; renewAck.type = 5;
+  if (leaseReply(&upLease, &renewAck, 61500) != 1 || upLease.phase != LEASE_BOUND ||
+      upLease.renewals != 1 || upLease.pending) return 1;
 
   // 7) WDS 4-address framing + CCMP AAD (28B non-QoS, 30B QoS) + encrypt/decrypt round-trip.
   struct Beacon upAp = {.channel = 36};
@@ -1274,16 +1319,47 @@ static int repeaterRadioTest(libusb_device_handle *usb, const uint8_t efuse[512]
         if ((result = sendProtected(usb, &w, bcast, pkt, 36)) < 0) break;
         dhcpAt = now; dhcpSent++;
       }
+    } else if (w.state == WPA_COMPLETED && staReady && !repeaterCfg.wds) { // WDS bridges; it never uses the lease.
+      if ((result = checkLease(&staLease, now)) < 0) break;
+      int req = leaseDue(&staLease, now);
+      if (req < 0) { result = SESSION_LEASE_LOST; break; }
+      if (req > 0) {
+        if (os_get_random((uint8_t *)&staLease.xid, sizeof(staLease.xid))) {
+          result = LIBUSB_ERROR_OTHER; break;
+        }
+        staLease.requestAt = now;
+        staLease.pending = true;
+        size_t dn = dhcpPacket(pkt, staMac, staLease.xid,
+                               req == LEASE_RENEWING ? DHCP_RENEW : DHCP_REBIND,
+                               &staLease.lease);
+        const uint8_t *hop = req == LEASE_REBINDING ? bcast :
+                             unicastMac(staLease.serverHop) ? staLease.serverHop : upGw.mac;
+        if ((result = sendProtected(usb, &w, hop, pkt, dn)) < 0) break;
+      }
     }
     unsigned authCount = 0;
     for (unsigned i = 0; i < AP_MAX_STAS; i++) {
       struct ApSta *sta = &ap.stas[i];
       if (!sta->inUse) continue;
+      if (sta->disconnectPending) {
+        size_t dn = apDeauthToSta(&ap, sta, sta->disconnectReason, txBuffer);
+        int dr = dn ? transmitFrame(usb, 0x09, txBuffer, dn) : 0;
+        repeaterEvictClientNat(&nat, sta->mac);
+        apResetSta(&ap, sta);
+        if (dr) { result = dr; break; }
+        continue;
+      }
       if (sta->authorized && (ap.open || sta->pairwise == 2)) {
         authCount++;
         if (now >= sta->lastRxMs && now - sta->lastRxMs >= AP_INACTIVITY_MS) {
           repeaterEvictClientNat(&nat, sta->mac);
           sta->disconnectPending = true; sta->disconnectReason = 4;
+          size_t dn = apDeauthToSta(&ap, sta, sta->disconnectReason, txBuffer);
+          int dr = dn ? transmitFrame(usb, 0x09, txBuffer, dn) : 0;
+          apResetSta(&ap, sta);
+          authCount--;
+          if (dr) { result = dr; break; }
+          continue;
         }
       } else if (now >= sta->authAt && now - sta->authAt >= AP_AUTH_TIMEOUT_MS) {
         repeaterEvictClientNat(&nat, sta->mac);
@@ -1316,7 +1392,7 @@ static int repeaterRadioTest(libusb_device_handle *usb, const uint8_t efuse[512]
           size_t plen = wdsCcmpDecrypt(&w, frame, rx.length, plain, da, sa);
           if (plen) {
             bool isEapol = plen >= 8 && !memcmp(plain, "\xaa\xaa\x03\0\0\0\x88\x8e", 8);
-            bool reflected = !memcmp(sa, apMac, 6) || !memcmp(sa, staMac, 6);
+            bool reflected = repeaterWdsReflected(&ap, apMac, staMac, da, sa);
             if (!isEapol && !reflected && (is_multicast_ether_addr(da) || apFindSta(&ap, da)))
               result = apTransmitData(usb, &ap, sa, da, plain, plen, txBuffer);
           }
@@ -1336,11 +1412,20 @@ static int repeaterRadioTest(libusb_device_handle *usb, const uint8_t efuse[512]
                 staLease.lease = rep; dhcpPhase = 1; dhcpSent = 0; dhcpAt = 0;
               } else if (dhcpPhase == 1 && rep.type == 5 && rep.address == staLease.lease.address) {
                 staLease.lease = rep; staLease.start = rxTime;
+                staLease.phase = LEASE_BOUND; staLease.pending = false; staLease.next = 0;
                 memcpy(staLease.serverHop, srcMac, 6);
                 dhcpPhase = 2; dhcpSent = 0; dhcpAt = 0;
               }
             }
             continue;
+          }
+          if (staReady && staLease.pending) {
+            struct DhcpLease rep;
+            if (!decodeDhcp(mp, ml, staMac, staLease.xid, &rep)) {
+              int accepted = leaseReply(&staLease, &rep, rxTime);
+              if (accepted < 0) { result = checkLease(&staLease, rxTime); break; }
+              if (accepted > 0) continue;
+            }
           }
           if (validArp(mp, ml, srcMac)) {
             unsigned op = WPA_GET_BE16(mp + 14);
@@ -1447,7 +1532,7 @@ static int repeaterRadioTest(libusb_device_handle *usb, const uint8_t efuse[512]
           srcSta->lastRxMs = rxTime;
           const uint8_t *dstMac = frame + 16;
           struct ApSta *dstSta = !is_multicast_ether_addr(dstMac) ? apFindSta(&ap, dstMac) : NULL;
-          if (dstSta && dstSta != srcSta && dstSta->authorized && dstSta->pairwise == 2) {
+          if (dstSta && dstSta != srcSta && repeaterStaCanForward(&ap, dstSta)) {
             result = apTransmitData(usb, &ap, srcSta->mac, dstSta->mac, plain, size, txBuffer);
             continue;
           }
@@ -1455,6 +1540,17 @@ static int repeaterRadioTest(libusb_device_handle *usb, const uint8_t efuse[512]
             result = apTransmitData(usb, &ap, srcSta->mac, dstMac, plain, size, txBuffer);
           if (result) break;
           if (!repeaterCfg.wds && memcmp(dstMac, apMac, 6) && !is_broadcast_ether_addr(dstMac)) continue;
+          if (repeaterCfg.wds) {
+            bool isEapol = size >= 8 && !memcmp(plain, "\xaa\xaa\x03\0\0\0\x88\x8e", 8);
+            if (w.state == WPA_COMPLETED && !isEapol && size <= sizeof(pkt) &&
+                memcmp(dstMac, apMac, 6)) {
+              size_t wn = wdsCcmpEncrypt(&w, upAp.bssid, dstMac, srcSta->mac, plain, size,
+                                         upAp.qosEnabled ? 0 : -1, txBuffer);
+              if (wn) result = transmitFrame(usb, 0x08, txBuffer, wn);
+              forced_memzero(txBuffer, sizeof(txBuffer));
+            }
+            continue;
+          }
           uint8_t dstOut[6];
           uint32_t dnsIp = staReady ? staLease.lease.dns : 0;
           size_t resp = repeaterDhcpReply(&ap, srcSta, &srcSta->lease, dnsIp, plain, size, replyData, dstOut, rxTime);
@@ -1474,16 +1570,7 @@ static int repeaterRadioTest(libusb_device_handle *usb, const uint8_t efuse[512]
             result = apTransmitData(usb, &ap, apMac, srcSta->mac, replyData, resp, txBuffer);
             continue;
           }
-          if (repeaterCfg.wds) {
-            bool isEapol = size >= 8 && !memcmp(plain, "\xaa\xaa\x03\0\0\0\x88\x8e", 8);
-            if (w.state == WPA_COMPLETED && !isEapol && size <= sizeof(pkt) &&
-                memcmp(dstMac, apMac, 6)) {
-              size_t wn = wdsCcmpEncrypt(&w, upAp.bssid, dstMac, srcSta->mac, plain, size,
-                                         upAp.qosEnabled ? 0 : -1, txBuffer);
-              if (wn) result = transmitFrame(usb, 0x08, txBuffer, wn);
-              forced_memzero(txBuffer, sizeof(txBuffer));
-            }
-          } else if (staReady && size <= sizeof(pkt)) {
+          if (staReady && size <= sizeof(pkt)) {
             memcpy(pkt, plain, size);
             if (repeaterNatOutbound(&nat, staLease.lease.address, srcSta->mac,
                                     srcSta->lease.config.address, pkt, size, rxTime)) {

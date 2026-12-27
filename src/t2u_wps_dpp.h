@@ -389,7 +389,8 @@ struct WpsPeer {
   struct wps_registrar *reg;
   struct wps_data *wps;
   bool isRegistrar, pbc, started, done, failed, regSuccess, hasCred, needFragAck;
-  uint8_t eapId;
+  bool hasLastReqId;
+  uint8_t eapId, lastReqId;
   uint8_t reasmOpCode;
   uint8_t peerMac[ETH_ALEN];
   char pin[9];
@@ -689,6 +690,7 @@ static int wpsProcessFrame(struct WpsPeer *p, const uint8_t *eapol, size_t eapol
   }
   if (!p->isRegistrar) {
     if (wf.eapCode != WSC_EAP_CODE_REQUEST) { p->failed = true; return -1; }
+    if (!wf.isIdentity && p->hasLastReqId && wf.eapId == p->lastReqId) return 0;
     p->eapId = wf.eapId;
   } else {
     if (wf.eapCode != WSC_EAP_CODE_RESPONSE) { p->failed = true; return -1; }
@@ -696,9 +698,13 @@ static int wpsProcessFrame(struct WpsPeer *p, const uint8_t *eapol, size_t eapol
   if (wf.isIdentity) return 0;
   if (wf.opCode == WSC_Start) {
     p->started = true;
+    if (!p->isRegistrar) { p->hasLastReqId = true; p->lastReqId = wf.eapId; }
     return 0;
   }
-  if (wf.opCode == WSC_FRAG_ACK) return 0;
+  if (wf.opCode == WSC_FRAG_ACK) {
+    if (!p->isRegistrar) { p->hasLastReqId = true; p->lastReqId = wf.eapId; }
+    return 0;
+  }
   const uint8_t *msgData = wf.payload;
   size_t msgLen = wf.payloadLen;
   if (wf.flags & WSC_FLAGS_MF) {
@@ -720,6 +726,7 @@ static int wpsProcessFrame(struct WpsPeer *p, const uint8_t *eapol, size_t eapol
     if (wf.payloadLen) memcpy(p->reasm + p->reasmLen, wf.payload, wf.payloadLen);
     p->reasmLen += wf.payloadLen;
     p->needFragAck = true;
+    if (!p->isRegistrar) { p->hasLastReqId = true; p->lastReqId = wf.eapId; }
     return 0;
   }
   if (p->reasmLen > 0) {
@@ -745,10 +752,14 @@ static int wpsProcessFrame(struct WpsPeer *p, const uint8_t *eapol, size_t eapol
   p->reasmExpected = 0;
   p->reasmOpCode = 0;
   if (res == WPS_DONE) {
+    if (!p->isRegistrar) { p->hasLastReqId = true; p->lastReqId = wf.eapId; }
     p->done = true;
     return 0;
   }
-  if (res == WPS_CONTINUE) return 0;
+  if (res == WPS_CONTINUE) {
+    if (!p->isRegistrar) { p->hasLastReqId = true; p->lastReqId = wf.eapId; }
+    return 0;
+  }
   p->failed = true;
   return -1;
 }
@@ -1208,13 +1219,17 @@ static int wpsDppSelftest(void) {
       return 1;
     }
     wpsPeerDeinit(&fp);
-    // Valid first fragment sets needFragAck -> wpsNextFrame emits WSC_FRAG_ACK; repeated LF rejected.
+    // Valid first fragment sets needFragAck -> wpsNextFrame emits WSC_FRAG_ACK; duplicate eapId ignored; repeated LF rejected.
     if (wpsEnrolleeInit(&fp, macA, true, NULL) != 0) return 1;
     if (wpsWrapEapolWsc(WSC_EAP_CODE_REQUEST, 2, WSC_MSG, WSC_FLAGS_MF | WSC_FLAGS_LF, 8,
                         (const uint8_t *)"ABCD", 4, frag, sizeof(frag), &fragLen) != 0 ||
         wpsProcessFrame(&fp, frag, fragLen) != 0 || !fp.needFragAck ||
         wpsNextFrame(&fp, ack, sizeof(ack), &ackLen) != 1 ||
         wpsUnwrapEapolWsc(ack, ackLen, &awf) != 0 || awf.opCode != WSC_FRAG_ACK || fp.needFragAck) {
+      wpsPeerDeinit(&fp);
+      return 1;
+    }
+    if (wpsProcessFrame(&fp, frag, fragLen) != 0 || fp.needFragAck || fp.reasmLen != 4) {
       wpsPeerDeinit(&fp);
       return 1;
     }
@@ -1768,6 +1783,7 @@ static int wpsOnboardRadio(libusb_device_handle *usb, const uint8_t efuse[512],
   if (managedChannel(ap.channel)) TRY(calibrateRadio(usb, ap.channel, 20));
   else TRY(calibrateRadioDfs(usb, ap.channel, 20));
   TRY(wpsDppProgramTxPower(usb, efuse, ap.channel));
+  forceDfsTxNotice(ap.channel);
   TRY(wpsDppSetupStaMac(usb, own, ap.bssid, false, true));
   TRY(writeReg(usb, 0x522, 1, 0x6b)); // Management + BE (EAPOL) queues.
 
@@ -1870,6 +1886,15 @@ static int wpsOnboardRadio(libusb_device_handle *usb, const uint8_t efuse[512],
         stepStart = monotonicMs();
         if (stepStart == UINT64_MAX) { result = LIBUSB_ERROR_IO; break; }
         retries = 0;
+        continue;
+      }
+      if (enr.hasLastReqId && wf.eapId == enr.lastReqId) {
+        if (retries < wpsDppMaxRetries && lastTxLen > 0) {
+          result = wpsDppSendEapol(usb, ap.bssid, own, ap.channel, lastTx, lastTxLen);
+          retries++;
+          stepStart = monotonicMs();
+          if (stepStart == UINT64_MAX) { result = LIBUSB_ERROR_IO; break; }
+        }
         continue;
       }
       if (wpsProcessFrame(&enr, eapol, eapolLen) != 0) {
@@ -2098,18 +2123,22 @@ static int dppOnboardRadio(libusb_device_handle *usb, const uint8_t efuse[512],
           if (decodeRx(rxBuf + off, (size_t)recvd - off, &rx)) break;
           off += rx.consumed;
           if (rx.bad || rx.c2h || rx.length < 28) continue;
-          if (rx.frame[0] != 0xd0 || memcmp(rx.frame + 4, own, ETH_ALEN) != 0) continue;
+          if (rx.frame[0] != 0xd0 || (rx.frame[1] & 0xc7) != 0 || (rx.frame[22] & 15) != 0 ||
+              memcmp(rx.frame + 4, own, ETH_ALEN) != 0) continue;
           const uint8_t *sa = rx.frame + 10;
+          if (hasPeerMac && memcmp(sa, peerBi->mac_addr, ETH_ALEN) != 0) continue;
           const uint8_t *body = rx.frame + 24;
           size_t bodyLen = rx.length - 28; // Strip 4-byte FCS.
 
           struct DppActionFrame af;
           if (dppUnwrapActionFrame(body, bodyLen, &af) == 0) {
             if (af.frameType == DPP_FRAME_AUTH_REQ && !enrAuth) {
-              if (initAuth) { dppAuthFreeClean(initAuth); initAuth = NULL; }
-              enrAuth = dpp_auth_req_rx(enrBoot.global, NULL, DPP_CAPAB_ENROLLEE, 0,
-                                        NULL, enrBoot.bi, freq, af.hdr6, af.attrs, af.attrsLen);
-              if (enrAuth && enrAuth->resp_msg) {
+              struct dpp_authentication *cand =
+                dpp_auth_req_rx(enrBoot.global, NULL, DPP_CAPAB_ENROLLEE, 0,
+                                NULL, enrBoot.bi, freq, af.hdr6, af.attrs, af.attrsLen);
+              if (cand && cand->resp_msg) {
+                if (initAuth) { dppAuthFreeClean(initAuth); initAuth = NULL; }
+                enrAuth = cand;
                 memcpy(activePeer, sa, ETH_ALEN);
                 result = wpsDppSendActionFrame(usb, activePeer, own, activePeer, ch,
                                                wpabuf_head_u8(enrAuth->resp_msg),
@@ -2118,14 +2147,12 @@ static int dppOnboardRadio(libusb_device_handle *usb, const uint8_t efuse[512],
                 dwellStart = monotonicMs();
                 if (dwellStart == UINT64_MAX) { result = LIBUSB_ERROR_IO; break; }
               } else {
-                dppAuthFreeClean(enrAuth);
-                enrAuth = NULL;
+                dppAuthFreeClean(cand);
               }
             } else if (af.frameType == DPP_FRAME_AUTH_RESP && initAuth && !gasSent) {
               authConf = dpp_auth_resp_rx(initAuth, af.hdr6, af.attrs, af.attrsLen);
               if (!authConf) {
-                dppAuthFreeClean(initAuth);
-                initAuth = NULL;
+                // Discard malformed/unmatched Auth Resp and keep listening until timeout.
                 continue;
               }
               memcpy(activePeer, sa, ETH_ALEN);
@@ -2159,10 +2186,9 @@ static int dppOnboardRadio(libusb_device_handle *usb, const uint8_t efuse[512],
             } else if (af.frameType == DPP_FRAME_AUTH_CONF && enrAuth && !gasSent &&
                        memcmp(sa, activePeer, ETH_ALEN) == 0) {
               if (dpp_auth_conf_rx(enrAuth, af.hdr6, af.attrs, af.attrsLen) != 0) {
-                dppAuthFreeClean(enrAuth);
-                enrAuth = NULL;
-                result = LIBUSB_ERROR_ACCESS;
-                break;
+                // Discard malformed/failed Auth Conf and keep listening until timeout.
+                enrAuth->waiting_auth_conf = 1; // Cleared by hostap before it validates anything.
+                continue;
               }
               gasReq = dpp_build_conf_req_helper(enrAuth, "t2u-sta", DPP_NETROLE_STA,
                                                  NULL, NULL, NULL, NULL);
@@ -2194,7 +2220,9 @@ static int dppOnboardRadio(libusb_device_handle *usb, const uint8_t efuse[512],
               respTok == gasTok && respStatus == 0) {
             struct wpabuf respBuf;
             wpabuf_set(&respBuf, respAttrs, respAttrsLen);
-            if (dpp_conf_resp_rx(active, &respBuf) != 0 || active->num_conf_obj < 1) {
+            int confErr = dpp_conf_resp_rx(active, &respBuf);
+            if (confErr && active->conf_resp_status == 255) continue; // Never authenticated: spoofed or corrupt.
+            if (confErr || active->num_conf_obj < 1) {
               result = LIBUSB_ERROR_ACCESS;
               break;
             }

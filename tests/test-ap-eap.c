@@ -580,6 +580,149 @@ static void checkPmksaReconnectAndPlaintextGuard(void) {
   puts("PASS: WPA3-Enterprise PMKSA replacement/reconnect, fresh PMK install and plaintext EAPOL guard");
 }
 
+static void checkLogoffStartPmfAndEdgeCases(void) {
+  struct SecurityConfig savedSec = secCfg;
+  struct ApConfig savedAp = apCfg;
+  apCfg = (struct ApConfig){.width = 20, .wpa3EntMode = true};
+  apCfg.eapServer.enabled = true;
+  snprintf(apCfg.eapServer.certPath, sizeof(apCfg.eapServer.certPath), "%s", SERVER_CERT);
+  snprintf(apCfg.eapServer.keyPath, sizeof(apCfg.eapServer.keyPath), "%s", SERVER_KEY);
+  snprintf(apCfg.eapServer.caPath, sizeof(apCfg.eapServer.caPath), "%s", CA_CERT);
+
+  struct Beacon ap = {0};
+  makeEntBeacon(&ap);
+  struct ApSession s = {0};
+  assert(!startApSession(&s, &ap, NULL));
+
+  secCfg = (struct SecurityConfig){0};
+  secCfg.eapMode = EAP_MODE_TLS;
+  secCfg.eapNoCaVerify = true;
+  snprintf(secCfg.eapIdentity, sizeof(secCfg.eapIdentity), "%s", "client1@t2u.test");
+  snprintf(secCfg.eapClientCert, sizeof(secCfg.eapClientCert), "%s", CLIENT_CERT);
+  snprintf(secCfg.eapPrivateKey, sizeof(secCfg.eapPrivateKey), "%s", CLIENT_KEY);
+
+  const uint8_t clientMac[6] = {2, 0, 0, 0, 0, 0x63};
+  struct WpaSession client;
+  assert(!startWpa(&client, &s.ap, clientMac, NULL, monotonicMs()));
+  struct ieee802_11_elems elems;
+  uint8_t assoc[512];
+  size_t assocLen = managementFrame(assoc, &s.ap, clientMac, 0);
+  assert(assocLen && apManagementRequest(&s.ap, assoc + 40, assocLen - 40, &elems) == 2);
+  struct ApSta *sta = apAllocSta(&s, clientMac, monotonicMs());
+  assert(sta && sta->aid == 1);
+  sta->authenticated = true;
+  assert(!associateApSession(&s, clientMac, elems.rsn_ie - 2, elems.rsn_ie_len + 2));
+
+  struct PumpCtx pc = {.ap = &s, .client = &client};
+  bool done = false;
+  for (unsigned step = 0; step < 400 && !done; step++) {
+    (void)pumpStep(&pc, NULL);
+    (void)apWpa3EntTick(&s, monotonicMs());
+    done = done4wayAndAuth(&pc);
+    if (!done) usleep(1000);
+  }
+  assert(done && sta->pmfActive && client.pmfActive);
+
+  // Protected EAPOL-Logoff clears keys/port and marks camClearMask/camDirty.
+  uint8_t logoffEapol[4] = {2, IEEE802_1X_TYPE_EAPOL_LOGOFF, 0, 0};
+  uint8_t protLogoff[256], ignoredPlain[4096];
+  size_t protLen = buildProtectedEapolToAp(&s, sta, 1, logoffEapol, sizeof(logoffEapol), protLogoff);
+  bool handled = false;
+  assert(protLen > 44 && apDecryptSta(&s, protLogoff, protLen, ignoredPlain, NULL, &handled) == 0 && handled);
+  assert(!sta->authorized && sta->pairwise == 0 && sta->camDirty && (s.camClearMask & 1u));
+
+  // apDeauthToSta sends an unprotected Deauth when pairwise == 0 even if pmfActive is true.
+  {
+    uint8_t dtx[4096];
+    sta->pmfActive = true;
+    assert(apDeauthToSta(&s, sta, 2, dtx) == 40 + 26 && !(dtx[41] & 0x40));
+    sta->pmfActive = false;
+  }
+
+  // Plaintext EAPOL-Start over the SAME association restores pmfActive and zeros PN/key/CAM state.
+  sta->txPn = 11; sta->rxPn[16] = 22; sta->mgmtTxPn = 33; sta->mgmtRxPn = 44;
+  sta->camDirty = false; s.camClearMask = 0;
+  stopWpa(&client);
+  assert(!startWpa(&client, &s.ap, clientMac, NULL, monotonicMs()));
+  uint8_t startFrame[512];
+  size_t startLen = makeStaPlainEapolRx(s.ap.bssid, clientMac, IEEE802_1X_TYPE_EAPOL_START,
+                                        NULL, 0, startFrame);
+  assert(startLen && receiveApEapol(&s, startFrame, startLen) == 1);
+  assert(sta->pmfActive);
+  assert(sta->txPn == 0 && sta->rxPn[16] == 0 && sta->mgmtTxPn == 0 && sta->mgmtRxPn == 0);
+  assert(sta->camDirty && (s.camClearMask & 1u));
+
+  // Oversized EAP-Response (2033 > 2032) is rejected/ignored consistently, and NULL out fails PopTx.
+  {
+    struct ApEapSta *es = &s.eapStas[0];
+    assert(es->wrap);
+    uint8_t bigEapol[4 + 2033] = {2, IEEE802_1X_TYPE_EAP_PACKET, 0x07, 0xf1,
+                                  EAP_CODE_RESPONSE, 1, 0x07, 0xf1, 13};
+    size_t outLen = 0;
+    assert(t2uEapServerPopTx(es->wrap, NULL, 2048, &outLen) == -1);
+    assert(t2uEapServerRxResponse(es->wrap, bigEapol + 4, 2033) == -1);
+    assert(apWpa3EntHandleEapol(&s, sta, bigEapol, sizeof(bigEapol)) == 1 && es->active && !es->failure);
+  }
+
+  // Complete EAP-TLS + 4-way handshake after EAPOL-Start without re-association.
+  struct PumpCtx pc2 = {.ap = &s, .client = &client};
+  bool done2 = false;
+  for (unsigned step = 0; step < 400 && !done2; step++) {
+    (void)pumpStep(&pc2, NULL);
+    (void)apWpa3EntTick(&s, monotonicMs());
+    done2 = done4wayAndAuth(&pc2);
+    if (!done2) usleep(1000);
+  }
+  assert(done2 && sta->pmfActive && client.pmfActive && sta->authorized && sta->pairwise == 2);
+  stopWpa(&client);
+  stopApSession(&s);
+
+  // apEapPathReadable rejects symlinks.
+  {
+    char regPath[] = "/tmp/t2u-eap-reg-XXXXXX";
+    char linkPath[64];
+    int fd = mkstemp(regPath);
+    assert(fd >= 0);
+    assert(write(fd, "x", 1) == 1);
+    close(fd);
+    snprintf(linkPath, sizeof(linkPath), "%s.lnk", regPath);
+    assert(symlink(regPath, linkPath) == 0);
+    assert(apEapPathReadable(regPath) && !apEapPathReadable(linkPath));
+    unlink(linkPath);
+    unlink(regPath);
+  }
+
+  // apWpa3EntTick schedules disconnectPending=true (reason 23) after es->failure drains EAP-Failure.
+  {
+    snprintf(apCfg.eapServer.identity, sizeof(apCfg.eapServer.identity), "%s", "only-alice");
+    struct ApSession fs = {0};
+    enum EapMode clientMode = secCfg.eapMode;
+    secCfg.eapMode = EAP_MODE_NONE; // Station-side mode is invalid while starting the AP.
+    assert(!startApSession(&fs, &ap, NULL));
+    secCfg.eapMode = clientMode;
+    struct WpaSession badClient;
+    assert(!startWpa(&badClient, &fs.ap, clientMac, NULL, monotonicMs()));
+    struct ApSta *bsta = apAllocSta(&fs, clientMac, monotonicMs());
+    assert(bsta);
+    bsta->authenticated = true;
+    assert(!associateApSession(&fs, clientMac, elems.rsn_ie - 2, elems.rsn_ie_len + 2));
+    struct PumpCtx fpc = {.ap = &fs, .client = &badClient};
+    for (unsigned step = 0; step < 400; step++) {
+      (void)pumpStep(&fpc, NULL);
+      (void)apWpa3EntTick(&fs, monotonicMs());
+      if (bsta->disconnectPending) break;
+      usleep(1000);
+    }
+    assert(fs.eapStas[0].failure && bsta->disconnectPending && bsta->disconnectReason == 23);
+    stopWpa(&badClient);
+    stopApSession(&fs);
+  }
+
+  secCfg = savedSec;
+  apCfg = savedAp;
+  puts("PASS: WPA3-Enterprise Logoff->Start PMF restore, deauth w/o PTK, 2032B cap, symlink guard, failure cleanup");
+}
+
 int main(void) {
   assert(eloop_init() == 0);
   ensureEapProvidersRegistered();
@@ -604,6 +747,7 @@ int main(void) {
   puts("PASS: WPA3-Enterprise AP --eap-server-no-verify completes EAP-TLS and 4-way handshake");
 
   checkPmksaReconnectAndPlaintextGuard();
+  checkLogoffStartPmfAndEdgeCases();
 
   eloop_destroy();
   puts("PASS: test-ap-eap (all WPA3-Enterprise AP offline checks)");

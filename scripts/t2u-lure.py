@@ -56,6 +56,8 @@ import sys
 import tempfile
 import time
 
+from urllib.parse import urlsplit
+
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_BINARY = "./build/t2u"
 DEFAULT_NETSIM = os.path.join(SCRIPT_DIR, "t2u-netsim.py")
@@ -78,13 +80,46 @@ def display_host(host):
     return "127.0.0.1" if host in ("0.0.0.0", "::", "", None) else str(host)
 
 
+def _validate_portal_url(portal_url, what="--portal-url"):
+    if not isinstance(portal_url, str) or not portal_url:
+        raise LureError(f"{what} must not be empty")
+    if "\r" in portal_url or "\n" in portal_url:
+        raise LureError(f"{what} must not contain CR/LF characters")
+    if portal_url.startswith("-"):
+        raise LureError(f"{what} must not start with '-'")
+    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", portal_url):
+        parsed = urlsplit(portal_url)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+            raise LureError(f"{what} must use http:// or https:// scheme: {portal_url!r}")
+        return True
+    if portal_url.startswith("//"):
+        raise LureError(f"{what} must not be protocol-relative: {portal_url!r}")
+    return False
+
+
+def _validate_cli_value(value, what):
+    if not isinstance(value, str) or not value:
+        raise LureError(f"{what} must not be empty")
+    if value.startswith("-"):
+        raise LureError(f"{what} must not start with '-': {value!r}")
+    return value
+
+
 def render_portal_url(ready, portal_url):
-    scheme = str(ready.get("scheme") or "http")
+    scheme = str(ready.get("scheme") or "http").lower()
+    if scheme not in ("http", "https"):
+        raise LureError(f"unsupported portal scheme in ready file: {scheme!r}")
     host = display_host(ready.get("host"))
+    if "\r" in host or "\n" in host:
+        raise LureError("portal host must not contain CR/LF characters")
     port = int(ready.get("port"))
-    if portal_url and re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", portal_url):
-        return portal_url
-    path = portal_url or "/captive"
+    if portal_url is not None:
+        is_abs = _validate_portal_url(portal_url)
+        if is_abs:
+            return portal_url
+        path = portal_url
+    else:
+        path = "/captive"
     if not path.startswith("/"):
         path = "/" + path
     return format_url(scheme, host, port) + path
@@ -105,6 +140,8 @@ def norm_mac(text, what, unicast=False):
 def norm_ssid(text, what):
     if not isinstance(text, str):
         raise LureError(f"{what} must be a string")
+    if text.startswith("-"):
+        raise LureError(f"{what} must not start with '-': {text!r}")
     raw = text.encode("utf-8")
     if not raw or len(raw) > 32:
         raise LureError(f"{what} must be 1..32 UTF-8 bytes: {text!r}")
@@ -139,7 +176,7 @@ def resolve_firmware(args):
     firmware = args.firmware if args.firmware is not None else args.firmware_pos
     if not firmware:
         raise LureError("firmware file is required (FIRMWARE or --firmware FILE)")
-    return firmware
+    return _validate_cli_value(firmware, "firmware path")
 
 
 def portal_paths(args, tmpdir):
@@ -153,18 +190,22 @@ def portal_paths(args, tmpdir):
 
 
 def build_portal_plans(args, tmpdir):
-    if not args.portal_host:
-        raise LureError("--portal-host must not be empty")
+    _validate_cli_value(args.portal_host, "--portal-host")
     if not (0 <= args.portal_port <= 65535):
         raise LureError(f"--portal-port must be 0..65535: {args.portal_port!r}")
     if not (0 < args.portal_ready_timeout <= 600):
         raise LureError(f"--portal-ready-timeout must be > 0 and <= 600 seconds: {args.portal_ready_timeout!r}")
-    if args.portal_url is not None and args.portal_url == "":
-        raise LureError("--portal-url must not be empty")
+    if args.portal_url is not None:
+        _validate_portal_url(args.portal_url)
+    if args.portal_ready_file is not None:
+        _validate_cli_value(args.portal_ready_file, "--portal-ready-file")
+    if args.portal_log is not None:
+        _validate_cli_value(args.portal_log, "--portal-log")
     if not (0 <= args.dns_port <= 65535):
         raise LureError(f"--dns-port must be 0..65535: {args.dns_port!r}")
-    if not args.dns_host:
-        raise LureError("--dns-host must not be empty")
+    _validate_cli_value(args.dns_host, "--dns-host")
+    for record in args.dns_records:
+        _validate_cli_value(record, "--dns-records")
     try:
         ipaddress.ip_address(args.portal_ip)
     except ValueError as exc:
@@ -207,8 +248,7 @@ def build_ap_plan(args, firmware):
         raise LureError(f"choose only one clone source (got {', '.join(sources)})")
 
     if args.pcap is not None:
-        if not args.pcap:
-            raise LureError("--pcap requires a file path")
+        _validate_cli_value(args.pcap, "--pcap")
         argv = [args.binary, "lookalike-ap", firmware, args.pcap]
         if ssid is not None and channel is not None:
             argv += [ssid, str(channel)]
@@ -241,8 +281,7 @@ def build_ap_plan(args, firmware):
                 raise LureError("--clone-hex is not valid hex") from None
             argv += ["--clone-hex", hex_value]
         else:
-            if not args.clone_pcap:
-                raise LureError("--clone-pcap requires a file path")
+            _validate_cli_value(args.clone_pcap, "--clone-pcap")
             argv += ["--clone-pcap", args.clone_pcap]
         if bssid is not None:
             argv += ["--ap-bssid", bssid]
@@ -330,8 +369,7 @@ def prepare(args, tmpdir):
     """Validate the arguments and return (plans, info). Never touches input files."""
     if not args.binary:
         raise LureError("--binary must not be empty")
-    if not args.netsim:
-        raise LureError("--netsim must not be empty")
+    _validate_cli_value(args.netsim, "--netsim")
     firmware = resolve_firmware(args)
     lure = args.lure or args.lure_only
     if args.lure and args.no_lure:
@@ -515,6 +553,23 @@ def _open_regular_input(path):
         raise
 
 
+def _clear_ready_file(path):
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise LureError(f"cannot stat ready file {path}: {exc.strerror or exc}") from None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise LureError(f"refusing non-regular ready file path: {path}")
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise LureError(f"cannot remove stale ready file {path}: {exc.strerror or exc}") from None
+
+
 def wait_ready(manager, child, path, timeout):
     """Wait for a netsim --ready-file JSON document. Returns (info, error)."""
     deadline = time.monotonic() + timeout
@@ -618,6 +673,7 @@ class Runner:
         by_name = {plan.name: plan for plan in self.plans}
         services = []
         if "portal-http" in by_name:
+            _clear_ready_file(self.info["http_ready"])
             child = self.manager.spawn(by_name["portal-http"])
             services.append(child)
             info, error = wait_ready(self.manager, child, self.info["http_ready"],
@@ -628,6 +684,7 @@ class Runner:
             self.summary["portal_url"] = url
             self._announce("portal", url)
         if "portal-dns" in by_name:
+            _clear_ready_file(self.info["dns_ready"])
             child = self.manager.spawn(by_name["portal-dns"])
             services.append(child)
             info, error = wait_ready(self.manager, child, self.info["dns_ready"],

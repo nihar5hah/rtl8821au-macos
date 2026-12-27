@@ -34,9 +34,9 @@ Active mode (`--active --inject-cmd CMD --pcap PCAP`):
   (split with shlex, no shell) with {file}, {channel} and {iface} substituted,
   waits `--post-delay` seconds, re-parses the monitor PCAP and reports any new
   EAPOL-Key messages seen after the replay. Example for real hardware (t2u
-  inject's default rate is used when the template omits the rate argument):
-    t2u-krack-test.py --active --pcap mon.pcap --channel 6 --iface en5 --inject-cmd
-        "./build/t2u inject {iface} {channel} {file}"
+  inject takes the firmware file path; {iface} is kept as a compatible alias):
+    t2u-krack-test.py --active --pcap mon.pcap --channel 6 --inject-cmd
+        "./build/t2u inject ./references/rtw88/firmware/rtw8821a_fw.bin {channel} {file}"
 
 `--emit-replay DIR` writes raw 802.11 MPDUs (no radiotap, directly usable by
 `t2u inject`): m3-replay.bin, m1-replay.bin (ANonce changed) and manifest.json,
@@ -52,6 +52,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import stat
 import struct
@@ -383,15 +384,6 @@ def _m(msg):
     }
 
 
-def _pass_flags(compliant):
-    return {
-        "reinstalls_zero": compliant["reinstalls"] == 0,
-        "pn_resets_zero": compliant["pn_resets"] == 0,
-        "single_install": compliant["ptk_install_count"] <= 1
-        if compliant.get("ptk_install_count") is not None else True,
-    }
-
-
 def scenario_m3_retransmission(m1, m3, replay):
     def run(vulnerable):
         sm = SupplicantModel(vulnerable=vulnerable)
@@ -691,6 +683,8 @@ def pick_channel(args, sess, messages):
 
 
 def substitute_command(template, file_path, channel, iface):
+    if iface is not None and iface.startswith("-"):
+        raise KrackError("--iface must not start with '-'")
     try:
         parts = shlex.split(template)
     except ValueError as exc:
@@ -699,26 +693,51 @@ def substitute_command(template, file_path, channel, iface):
         raise KrackError("--inject-cmd is empty")
     if not any("{file}" in p for p in parts):
         raise KrackError("--inject-cmd must contain the {file} placeholder")
+    allowed = {"file": str(file_path), "channel": str(channel), "iface": iface or ""}
+    placeholder_re = re.compile(r"\{([^{}]*)\}")
     out = []
     for p in parts:
+        for m in placeholder_re.finditer(p):
+            if m.group(1) not in allowed:
+                raise KrackError(f"unsupported placeholder in --inject-cmd: {{{m.group(1)}}}")
+        stripped = placeholder_re.sub("", p)
+        if "{" in stripped or "}" in stripped:
+            raise KrackError("unsupported placeholder in --inject-cmd: unmatched brace")
         if "{iface}" in p and iface is None:
             raise KrackError("--inject-cmd uses {iface}; pass --iface")
-        try:
-            out.append(p.format(file=file_path, channel=str(channel), iface=iface or ""))
-        except (KeyError, IndexError, ValueError) as exc:
-            raise KrackError(f"unsupported placeholder in --inject-cmd: {exc}")
+        out.append(placeholder_re.sub(lambda m: allowed[m.group(1)], p))
     return out
 
 
 def _parse_pcap_file(path):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
     try:
-        with open(path, "rb") as fh:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise KrackError(f"refusing symlink pcap path: {path}")
+        raise KrackError(f"cannot read pcap {path}: {exc.strerror or exc}")
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise KrackError(f"refusing non-regular pcap path: {path}")
+        cur = fcntl.fcntl(fd, fcntl.F_GETFL)
+        fcntl.fcntl(fd, fcntl.F_SETFL, cur & ~os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
             az, _stats = eapol.analyze_stream(fh, None, path)
         return az
     except KrackError:
         raise
     except OSError as exc:
         raise KrackError(f"cannot read pcap {path}: {exc.strerror or exc}")
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def run_active(args):
@@ -885,9 +904,9 @@ def build_parser():
                    help="inject a replay MPDU via --inject-cmd and inspect the monitor PCAP")
     p.add_argument("--inject-cmd", metavar="CMD",
                    help="command template with {file} {channel} (and optional {iface}); "
-                        "e.g. './build/t2u inject {iface} {channel} {file}'")
+                        "e.g. './build/t2u inject /path/to/fw.bin {channel} {file}'")
     p.add_argument("--channel", type=int, help="channel for {channel} (default: from radiotap)")
-    p.add_argument("--iface", help="interface for {iface}")
+    p.add_argument("--iface", help="firmware path or interface value for {iface}")
     p.add_argument("--timeout", type=float, default=15.0, help="inject command timeout (default 15s)")
     p.add_argument("--post-delay", type=float, default=0.0,
                    help="seconds to wait after the inject command before re-reading the PCAP")

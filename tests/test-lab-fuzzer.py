@@ -489,6 +489,56 @@ class TestFuzzerFileHardening(unittest.TestCase):
             finally:
                 os.umask(prev)
             self.assertEqual(stat.S_IMODE(out_dir.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((out_dir / "manifest.json").stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE((out_dir / "corpus-00000.json").stat().st_mode), 0o600)
+
+            # Symlink out_dir is refused without chmodding target.
+            target_dir = td / "target-out"
+            target_dir.mkdir(mode=0o755)
+            os.chmod(target_dir, 0o755)
+            link_dir = td / "link-out"
+            link_dir.symlink_to(target_dir)
+            with self.assertRaises(fz.FuzzerError):
+                fz.generate_corpus(str(link_dir), iterations=1)
+            self.assertEqual(stat.S_IMODE(target_dir.stat().st_mode), 0o755)
+
+            # 5 GHz TX channel validation rejects non-standard channels.
+            self.assertFalse(fz.valid_tx_channel(37))
+            self.assertFalse(fz.valid_tx_channel(150))
+            self.assertTrue(fz.valid_tx_channel(48))
+            self.assertTrue(fz.valid_tx_channel(165))
+
+            # Malformed --monitor-cmd / --inject-cmd raises FuzzerError cleanly.
+            with self.assertRaises(fz.FuzzerError):
+                fz.make_monitor_argv("'", "a.pcap", 1.0, 6)
+            with self.assertRaises(fz.FuzzerError):
+                fz.make_inject_argv("'", "a.bin", 6)
+
+            # --monitor-script with {out} in path is passed verbatim without placeholder substitution.
+            odd_script = td / "mon{out}.py"
+            odd_script.write_text("# dummy\n")
+            rep_path = td / "odd-rep.json"
+            res_odd = run_tool("--out", td / "c-odd", "--iterations", "1",
+                               "--monitor-script", odd_script, "--dry-run", "--report", rep_path)
+            self.assertEqual(res_odd.returncode, 0, res_odd.stderr)
+            rep_odd = json.loads(rep_path.read_text())
+            self.assertEqual(rep_odd["results"][0]["feedback"]["monitor_command"][1], str(odd_script))
+            self.assertEqual(stat.S_IMODE(rep_path.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(Path(str(rep_path) + ".jsonl").stat().st_mode), 0o600)
+
+            # Symlink report_path is refused before creating report_path.jsonl.
+            sym_rep = td / "sym-rep.json"
+            sym_rep.symlink_to(regular)
+            with self.assertRaises(fz.FuzzerError):
+                fz.run_corpus({"cases": []}, str(out_dir), inject_cmd=None, dry_run=True,
+                              report_path=str(sym_rep))
+            self.assertFalse(Path(str(sym_rep) + ".jsonl").exists())
+
+            # build_qos_eapol("m2") uses ToDS (fc1=0x01) with addr1=BSSID, addr2=STA.
+            m2 = fz.build_qos_eapol("m2")
+            self.assertEqual(m2[1] & 0x03, 0x01)
+            self.assertEqual(m2[4:10], fz.BSSID_LAB)
+            self.assertEqual(m2[10:16], fz.STA_A)
 
 
 if __name__ == "__main__":

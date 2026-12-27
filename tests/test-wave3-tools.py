@@ -262,6 +262,56 @@ class TestPcapngDsb(unittest.TestCase):
         res_fifo = run_tool(PCAPNG_TOOL, str(pcap_path), "-o", str(fifo), timeout=5)
         self.assertNotEqual(res_fifo.returncode, 0)
 
+    def test_inplace_tsresol_base2_multi_shb_opt_limit_and_inspect_cap(self):
+        import importlib.util, io
+        spec = importlib.util.spec_from_file_location("pcapng_mod", str(PCAPNG_TOOL))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # In-place conversion (-o same path) must not truncate input.
+        same = self.dir / "same.pcap"
+        same.write_bytes(make_pcap([(make_beacon(bytes.fromhex("020000000003"), "InPlace"), 10, 0)]))
+        res = run_tool(PCAPNG_TOOL, str(same), "-o", str(same), "--json")
+        self.assertEqual(res.returncode, 0, res.stderr.decode())
+        self.assertEqual(json.loads(res.stdout.decode())["packets"], 1)
+        insp = run_tool(PCAPNG_TOOL, "--inspect", str(same), "--json")
+        self.assertEqual(insp.returncode, 0, insp.stderr.decode())
+        self.assertEqual(json.loads(insp.stdout.decode())["epb_count"], 1)
+
+        # encode_options rejects values > 0xFFFF.
+        with self.assertRaises(mod.ToolError):
+            mod.encode_options([(mod.OPT_COMMENT, b"x" * 0x10000)])
+
+        # Multi-SHB resets section interface_id/ts_meta; base-2 tsresol formats as 2^-4.
+        idb_b2 = mod.wrap_block(
+            mod.BLOCK_IDB,
+            struct.pack("<HHI", 127, 0, 65535) + mod.encode_options([(mod.OPT_IF_TSRESOL, bytes([0x84]))]),
+        )
+        epb0 = mod.wrap_block(
+            mod.BLOCK_EPB,
+            struct.pack("<IIIII", 0, 0, 16, 4, 4) + b"abcd",
+        )
+        multi = mod.build_shb() + mod.build_idb(is_ns=True) + mod.build_shb() + idb_b2 + epb0
+        multi_path = self.dir / "multi.pcapng"
+        multi_path.write_bytes(multi)
+        rep = json.loads(run_tool(PCAPNG_TOOL, "--inspect", str(multi_path), "--json").stdout.decode())
+        self.assertEqual(rep["shb_count"], 2)
+        self.assertEqual(rep["idb_count"], 2)
+        self.assertEqual(rep["blocks"][3]["interface_id"], 0)
+        self.assertEqual(rep["blocks"][4]["timestamp_sec"], 1)
+        txt = run_tool(PCAPNG_TOOL, "--inspect", str(multi_path)).stdout.decode()
+        self.assertIn("tsresol=2^-4", txt)
+
+        # inspect_pcapng caps stored blocks while counting total blocks/EPBs accurately.
+        many = bytearray(mod.build_shb() + mod.build_idb())
+        for _ in range(mod.MAX_INSPECT_BLOCKS + 5):
+            many += epb0
+        cap_rep = mod.inspect_pcapng(io.BytesIO(bytes(many)))
+        self.assertTrue(cap_rep["blocks_truncated"])
+        self.assertEqual(len(cap_rep["blocks"]), mod.MAX_INSPECT_BLOCKS)
+        self.assertEqual(cap_rep["block_count"], mod.MAX_INSPECT_BLOCKS + 7)
+        self.assertEqual(cap_rep["epb_count"], mod.MAX_INSPECT_BLOCKS + 5)
+
 
 class TestGpsWardrive(unittest.TestCase):
     def setUp(self):
@@ -452,6 +502,37 @@ class TestGpsWardrive(unittest.TestCase):
         os.mkfifo(fifo)
         res2 = run_tool(GPS_TOOL, "--nmea", str(nmea), "--wigle-csv", str(fifo), stdin_text="", timeout=5)
         self.assertNotEqual(res2.returncode, 0)
+
+    def test_nan_rejection_null_ssid_stdout_stats_and_wpa3_variants(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("gps_mod", str(GPS_TOOL))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        self.assertIsNone(mod._parse_lat_lon("+3746.4940", "N", True))
+        self.assertIsNone(mod._parse_lat_lon("37 6.4940", "N", True))
+        self.assertIsNone(mod._parse_lat_lon("37nan", "N", True))
+        bad_gga = nmea_wrap("GPGGA,123519,3746.4940,N,12225.1640,W,1,08,nan,inf,M,0.0,M,,")
+        parsed = mod.parse_nmea_sentence(bad_gga)
+        self.assertTrue(parsed["valid"])
+        self.assertIsNone(parsed["hdop"])
+        self.assertIsNone(parsed["alt_m"])
+
+        self.assertEqual(mod.security_to_wigle_auth("WPA3-SAE (H2E)"), "[WPA3-SAE-CCMP][ESS]")
+        self.assertEqual(mod.security_to_wigle_auth("WPA3-SAE (H&P)"), "[WPA3-SAE-CCMP][ESS]")
+
+        nmea = self.dir / "ok2.nmea"
+        nmea.write_text(nmea_wrap("GPRMC,120000,A,3746.4940,N,12225.1640,W,0,0,251226,,,A") + "\n", encoding="utf-8")
+        nd = json.dumps({"type": "beacon", "channel": 6, "bssid": "02:aa:bb:cc:dd:ee", "ssid": None, "signal_dbm": -55, "security": "WPA3-SAE (H2E)"}) + "\n"
+        res = run_tool(GPS_TOOL, "--nmea", str(nmea), "--stats", stdin_text=nd)
+        self.assertEqual(res.returncode, 0, res.stderr.decode())
+        gj = json.loads(res.stdout.decode())
+        self.assertEqual(gj["features"][0]["properties"]["ssid"], "")
+        stats = json.loads(res.stderr.decode())
+        self.assertEqual(stats["nmea_valid"], 1)
+
+        res_nan = run_tool(GPS_TOOL, "--nmea", str(nmea), "--wait-fix", "nan", stdin_text="")
+        self.assertEqual(res_nan.returncode, 2)
 
 
 class TestDashboard(unittest.TestCase):
@@ -695,6 +776,32 @@ class TestDashboard(unittest.TestCase):
         finally:
             c_after.close()
 
+    def test_nan_sanitization_units_null_ssid_caps_and_dedup_alerts(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("dash_mod", str(DASH_TOOL))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        st = mod.DashboardState()
+        st.ingest_line('{"type":"status","state":"connected","rssi_raw":NaN,"dropped":150}')
+        self.assertIsNone(st.snapshot()["station"]["rssi_raw"])
+        st.ingest_line('{"type":"status","state":"connected","rssi_raw":55,"dropped":150}')
+        st.ingest_line(json.dumps({"type": "beacon", "bssid": "02:11:22:33:44:55", "ssid": None, "signal_dbm": -60, "security": "x" * 500}))
+        st.ingest_line('{"type":"survey","channel":36,"busy_pct":Infinity,"rssi_dbm":-70}')
+        snap = st.snapshot()
+        # Strict JSON serialization with allow_nan=False succeeds.
+        json.dumps(snap, allow_nan=False)
+        self.assertEqual(snap["station"]["rssi_raw"], 55)
+        self.assertIsNone(snap["survey"]["36"]["busy_pct"])
+        self.assertEqual(snap["networks"]["02:11:22:33:44:55"]["ssid"], "")
+        self.assertEqual(len(snap["networks"]["02:11:22:33:44:55"]["security"]), mod.MAX_STR_LEN)
+        self.assertEqual(len(snap["alerts"]), 1)  # duplicate dropped=150 not spammed
+        self.assertEqual([p["unit"] for p in snap["rssi_raw_series"]], ["raw"])
+        self.assertEqual([p["unit"] for p in snap["rssi_dbm_series"]], ["dBm", "dBm"])
+
+        res_nan = run_tool(DASH_TOOL, "--replay-delay", "nan", stdin_text="")
+        self.assertEqual(res_nan.returncode, 2)
+
 
 class TestConformanceAudit(unittest.TestCase):
     def setUp(self):
@@ -888,6 +995,40 @@ class TestConformanceAudit(unittest.TestCase):
             aud.feed_pcap_record(float(i), make_mgmt_frame(12, sta, b, b, body=b"\x07\x00"))
         self.assertLessEqual(len(aud.unprot_counts), 2048)
         self.assertEqual(sum(len(v) for v in aud.unprot_events.values()), 4096)
+
+        # 24-byte BIP MME accepted on group-addressed Action/Deauth; misaligned IE on Action rejected.
+        bip24 = bytes([76, 24]) + b"\x00" * 24
+        bss_pmf = {"mfpc": True}
+        self.assertTrue(mod.has_bip_mme(make_mgmt_frame(12, mcast, b_pmf, b_pmf, body=b"\x07\x00" + bip24)[16:-4], 12, bss_pmf))
+        self.assertTrue(mod.has_bip_mme(make_mgmt_frame(13, mcast, b_pmf, b_pmf, body=b"\x0a\x07" + bip24)[16:-4], 13, bss_pmf))
+        self.assertFalse(mod.has_bip_mme(make_mgmt_frame(13, mcast, b_pmf, b_pmf, body=b"\x0a\x07\xdd\x99" + bip_mme)[16:-4], 13, bss_pmf))
+
+        # Stripped later beacon preserves PMF/RSNXE and records capability_downgrade.
+        aud2 = mod.ConformanceAuditor()
+        b_h2e = bytes.fromhex("020000000077")
+        aud2.feed_pcap_record(1.0, make_beacon(b_h2e, "Secure", ies=make_rsn_ie(akms=(8,), caps=0x00C0, gmgmt=6) + bytes([244, 1, 0x20])))
+        aud2.feed_pcap_record(2.0, make_beacon(b_h2e, "Secure", cap=0x0401))
+        entry = aud2.bss["02:00:00:00:00:77"]
+        self.assertTrue(entry["mfpr"] and entry["sae_h2e"] and entry["rsnxe_present"])
+        self.assertIn("capability_downgrade", [f["code"] for f in entry["findings"]])
+
+        # Extended radiotap namespace bit rejected; NDJSON validates BSSID and maps null ssid -> "".
+        self.assertEqual(mod.parse_radiotap(struct.pack("<BBHII", 0, 0, 12, 0x80000000, 1 << 29)), (None, "namespace"))
+        aud2.feed_ndjson_line(json.dumps({"type": "beacon", "bssid": "not-a-mac", "ssid": "Bad"}))
+        aud2.feed_ndjson_line(json.dumps({"type": "beacon", "bssid": "02:33:44:55:66:77", "ssid": None, "security": "Open", "pmf": "none"}))
+        self.assertNotIn("not-a-mac", aud2.bss)
+        self.assertEqual(aud2.bss["02:33:44:55:66:77"]["ssid"], "")
+
+        # Single noisy BSSID capped at MAX_UNPROT_EVENTS_PER_BSS.
+        aud3 = mod.ConformanceAuditor()
+        b_noisy = bytes.fromhex("02:44:44:44:44:44".replace(":", ""))
+        for i in range(mod.MAX_UNPROT_EVENTS_PER_BSS + 50):
+            aud3.feed_pcap_record(float(i), make_mgmt_frame(12, sta, b_noisy, b_noisy, body=b"\x07\x00"))
+        self.assertEqual(len(aud3.unprot_events[("02:44:44:44:44:44", "deauth")]), mod.MAX_UNPROT_EVENTS_PER_BSS)
+
+        # NaN window rejected.
+        res_nan = run_tool(AUDIT_TOOL, str(nd_cap), "--window", "nan")
+        self.assertEqual(res_nan.returncode, 2)
 
 
 if __name__ == "__main__":

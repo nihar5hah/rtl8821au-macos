@@ -75,7 +75,8 @@ struct LabFrameOverrides {
 
 // Apply frame overrides within the actual MPDU length/type boundaries:
 // duration at 2; RA/Addr1 at 4; TA/Addr2 at 10 on mgmt/data and control frames
-// that carry Addr2 (RTS 0xb*, PS-Poll 0xa*) when len >= 16; BSSID/Addr3 at 16
+// that carry Addr2 (BAR 0x8*, BA 0x9*, PS-Poll 0xa*, RTS 0xb*, CF-End 0xe*,
+// CF-End+Ack 0xf*) when len >= 16; BSSID/Addr3 at 16
 // and SeqCtrl at 22 on mgmt/data (len >= 22 / >= 24); Addr4 at 24 only on
 // ToDS+FromDS data frames (>= 30B).
 static bool labApplyOverrides(uint8_t *frame, size_t len, const struct LabFrameOverrides *o) {
@@ -83,7 +84,9 @@ static bool labApplyOverrides(uint8_t *frame, size_t len, const struct LabFrameO
   unsigned type = frame[0] & 0x0c; // 0x00 mgmt, 0x04 control, 0x08 data
   unsigned subtype = frame[0] >> 4;
   bool control = type == 0x04;
-  bool hasAddr2 = !control || subtype == 0x0b || subtype == 0x0a;
+  bool hasAddr2 = !control || subtype == 0x08 || subtype == 0x09 ||
+                  subtype == 0x0a || subtype == 0x0b ||
+                  subtype == 0x0e || subtype == 0x0f;
   if (o->hasDuration && len >= 4) labPutLe16(frame + 2, (uint16_t)(o->duration & 0xffffu));
   if (o->hasRa && len >= 10) memcpy(frame + 4, o->ra, 6);
   if (o->hasTa && hasAddr2 && len >= 16) memcpy(frame + 10, o->ta, 6);
@@ -236,7 +239,7 @@ static unsigned labBtmOpClassForChannel(unsigned channel) {
   if (channel == 14) return 82;
   if (channel >= 36 && channel <= 48) return 115;
   if (channel >= 52 && channel <= 64) return 118;
-  if (channel >= 100 && channel <= 144) return 120;
+  if (channel >= 100 && channel <= 144) return 121;
   if (channel >= 149 && channel <= 161) return 124;
   if (channel == 165) return 125;
   return 0;
@@ -427,6 +430,13 @@ static int labSelftest(void) {
   if (!labApplyOverrides(buf, 16, &o)) return 1;
   if (labGetLe16(buf + 2) != 0x1234 || memcmp(buf + 4, macA, 6) || memcmp(buf + 10, macB, 6)) return 1;
   for (size_t i = 16; i < sizeof(buf); i++) if (buf[i] != 0xaa) return 1;
+  // BAR (0x84), BA (0x94), CF-End (0xe4), CF-End+Ack (0xf4) also carry Addr2.
+  static const uint8_t ctrlA2[] = {0x84, 0x94, 0xe4, 0xf4};
+  for (unsigned i = 0; i < sizeof(ctrlA2); i++) {
+    memset(buf, 0xaa, sizeof(buf)); buf[0] = ctrlA2[i]; buf[1] = 0x00;
+    if (!labApplyOverrides(buf, 16, &o)) return 1;
+    if (memcmp(buf + 4, macA, 6) || memcmp(buf + 10, macB, 6)) return 1;
+  }
 
   // CTS/ACK (10B control): duration, addr1 only even when buffer is larger.
   memset(buf, 0xaa, sizeof(buf)); buf[0] = 0xc4; buf[1] = 0x00;
@@ -566,7 +576,7 @@ static int labSelftest(void) {
   // Operating class mapping across every supported band and explicit override.
   static const struct { unsigned ch, opClass; } classCases[] = {
     {1, 81}, {6, 81}, {13, 81}, {14, 82}, {36, 115}, {48, 115},
-    {52, 118}, {64, 118}, {100, 120}, {144, 120}, {149, 124}, {161, 124},
+    {52, 118}, {64, 118}, {100, 121}, {144, 121}, {149, 124}, {161, 124},
     {165, 125}, {49, 0}, {96, 0}, {166, 0}
   };
   for (unsigned i = 0; i < sizeof(classCases) / sizeof(classCases[0]); i++)
@@ -1136,6 +1146,7 @@ static int labRadio(libusb_device_handle *usb, const uint8_t efuse[512],
   TRY(calibrateRadio(usb, center, width));
   TRY(radioChannelReadbackDir(usb, channel, width, secondaryDir, threshold));
   TRY(programChannelTxPower(usb, efuse, channel, width, secondaryDir));
+  forceDfsTxNotice(channel);
   uint32_t readback;
   const uint8_t *own = activeOwnMac(efuse);
   TRY(writeReg(usb, 0x610, 4, WPA_GET_LE32(own)));

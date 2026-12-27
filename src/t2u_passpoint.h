@@ -22,7 +22,8 @@ enum {
   PP_EXP_CLIENT_CERT = 1u << 4,
   PP_EXP_PRIVATE_KEY = 1u << 5,
   PP_EXP_PAC_FILE = 1u << 6,
-  PP_EXP_PHASE2 = 1u << 7
+  PP_EXP_PHASE2 = 1u << 7,
+  PP_EXP_DOMAIN_MATCH = 1u << 8
 };
 
 struct PpCredential {
@@ -138,8 +139,9 @@ static bool ppCredHasMaterialForMethod(const struct PpCredential *c, uint8_t eap
 }
 
 // Skip SIM/USIM/smartcard-only EAP tuples; this store holds identity/password + cert paths.
+// Still inspect already-parsed auth entries even if authTruncated is set.
 static bool ppAuthParamsCompatible(const struct AnqpEapMethod *em) {
-  if (!em || em->authTruncated) return true;
+  if (!em) return true;
   for (unsigned a = 0; a < em->authCount; a++) {
     if (em->auth[a].id == NAI_REALM_EAP_AUTH_CRED_TYPE) {
       uint8_t ct = em->auth[a].value;
@@ -248,11 +250,28 @@ static struct PpSelection ppSelectCredential(const struct AnqpResult *anqp,
           !anqpMatchPasspoint(NULL, anqp, wantRealm).matched)
         domOk = false;
       if (domOk) {
+        bool anyEapAdvertised = false;
+        for (unsigned ri = 0; ri < anqp->realmCount; ri++)
+          if (!anqp->realms[ri].truncated && anqp->realms[ri].eapCount) { anyEapAdvertised = true; break; }
         snprintf(cRealm, sizeof(cRealm), "%s", c->domain);
         for (unsigned mi = 0; mi < c->methodCount; mi++) {
           uint8_t mt = c->methods[mi];
           if (restrictEapType && mt != restrictEapType) continue;
           if (!ppCredHasMaterialForMethod(c, mt, explicitFlags)) continue;
+          if (anyEapAdvertised) {
+            bool methodOk = false;
+            for (unsigned ri = 0; ri < anqp->realmCount && !methodOk; ri++) {
+              const struct AnqpRealm *ar = &anqp->realms[ri];
+              if (ar->truncated) continue;
+              for (unsigned ei = 0; ei < ar->eapCount; ei++) {
+                if (ar->eapMethods[ei] == mt &&
+                    (ar->eaps[ei].method != mt || ppAuthParamsCompatible(&ar->eaps[ei]))) {
+                  methodOk = true; break;
+                }
+              }
+            }
+            if (!methodOk) continue;
+          }
           int tier = ppMethodTier(mt), tie = ppMethodTiebreak(mt);
           if (tier < cBestTier || (tier == cBestTier && tie < cBestTie)) {
             cBestTier = tier; cBestTie = tie; cBestMethod = mt;
@@ -497,7 +516,7 @@ static int ppLoadCredentialStore(const char *path, struct PpCredStore *out, char
     snprintf(err, errCap, "invalid credential store path");
     return -1;
   }
-  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
   if (fd < 0) {
     if (errno == ELOOP)
       snprintf(err, errCap, "refusing symlink credential store: %s", path);
@@ -538,7 +557,7 @@ static int ppLoadCredentialStore(const char *path, struct PpCredStore *out, char
   close(fd);
   int rc = got == cap ? ppParseCredentialJson(buf, got, out, err, errCap) : -1;
   if (got != cap) snprintf(err, errCap, "short read on credential store");
-  memset(buf, 0, cap);
+  forced_memzero(buf, cap);
   free(buf);
   return rc;
 }
@@ -564,6 +583,11 @@ static bool ppApplyCredentialToSecCfg(const struct PpCredential *c, uint8_t eapT
     snprintf(secCfg.eapPacFile, sizeof(secCfg.eapPacFile), "%s", c->pacFile);
   if (!(explicitFlags & PP_EXP_PHASE2) && c->phase2[0])
     snprintf(secCfg.eapPhase2, sizeof(secCfg.eapPhase2), "%s", c->phase2);
+  if (!(explicitFlags & PP_EXP_DOMAIN_MATCH)) {
+    const char *dom = c->domain[0] ? c->domain : c->realm;
+    if (dom[0])
+      snprintf(secCfg.eapDomainSuffix, sizeof(secCfg.eapDomainSuffix), "%s", dom);
+  }
   return true;
 }
 
@@ -760,7 +784,29 @@ static int passpointSelftest(void) {
   simOnly.realms[0].eaps[0].auth[0].id = NAI_REALM_EAP_AUTH_CRED_TYPE;
   simOnly.realms[0].eaps[0].auth[0].value = NAI_REALM_CRED_TYPE_SIM;
   sel = ppSelectCredential(&simOnly, &store, NULL, 0, 0);
-  if (sel.matched) return 1;;
+  if (sel.matched) return 1;
+  // Truncated auth list must still reject if a parsed entry forbids the credential.
+  simOnly.realms[0].eaps[0].authTruncated = true;
+  sel = ppSelectCredential(&simOnly, &store, NULL, 0, 0);
+  if (sel.matched) return 1;
+  // Domain-only fallback must not pick an incompatible EAP method when realms advertise EAP methods.
+  struct PpCredStore domStore = {0};
+  domStore.count = 1;
+  snprintf(domStore.creds[0].id, sizeof(domStore.creds[0].id), "dom-peap");
+  snprintf(domStore.creds[0].realm, sizeof(domStore.creds[0].realm), "other.org");
+  snprintf(domStore.creds[0].domain, sizeof(domStore.creds[0].domain), "wifi.corp.example");
+  domStore.creds[0].methods[0] = EAP_TYPE_PEAP; domStore.creds[0].methodCount = 1;
+  snprintf(domStore.creds[0].identity, sizeof(domStore.creds[0].identity), "u@other.org");
+  struct AnqpResult domMismatch = {0};
+  domMismatch.hasNaiRealm = true; domMismatch.realmCount = 1;
+  snprintf(domMismatch.realms[0].name, sizeof(domMismatch.realms[0].name), "unrelated.example");
+  domMismatch.realms[0].eapMethods[0] = EAP_TYPE_TLS; domMismatch.realms[0].eaps[0].method = EAP_TYPE_TLS;
+  domMismatch.realms[0].eapCount = 1;
+  domMismatch.domainCount = 1;
+  snprintf(domMismatch.domains[0], sizeof(domMismatch.domains[0]), "wifi.corp.example");
+  if (ppSelectCredential(&domMismatch, &domStore, NULL, 0, 0).matched) return 1;
+  domMismatch.realms[0].eapMethods[0] = EAP_TYPE_PEAP; domMismatch.realms[0].eaps[0].method = EAP_TYPE_PEAP;
+  if (!ppSelectCredential(&domMismatch, &domStore, NULL, 0, 0).matched) return 1;
 
   // Credential file permissions / schema / symlink checks.
   char dir[] = "/tmp/t2u-pp-test.XXXXXX";

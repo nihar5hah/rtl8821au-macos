@@ -12,6 +12,7 @@ supplied at connect time via `t2u --passphrase-fd N` or the hidden TTY prompt.
 
 import argparse
 import errno
+import fcntl
 import json
 import os
 import re
@@ -138,7 +139,10 @@ def _reject_dup_pairs(pairs):
 def _read_regular_0600(path):
     fd = None
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        if hasattr(os, "O_CLOEXEC"):
+            flags |= os.O_CLOEXEC
+        fd = os.open(path, flags)
     except OSError as e:
         if e.errno == errno.ELOOP:
             raise PpError(f"refusing symlink credential store: {path}")
@@ -151,6 +155,8 @@ def _read_regular_0600(path):
             raise PpError(f"credential store {path} must be owned by you and mode 0600 (group/other permissions forbidden)")
         if st.st_size <= 0 or st.st_size > STORE_MAX_BYTES:
             raise PpError(f"credential store size invalid (must be 1..{STORE_MAX_BYTES} bytes)")
+        cur = fcntl.fcntl(fd, fcntl.F_GETFL)
+        fcntl.fcntl(fd, fcntl.F_SETFL, cur & ~os.O_NONBLOCK)
         chunks = []
         total = 0
         while True:
@@ -193,10 +199,10 @@ def save_store_atomic(path, doc):
     parent = os.path.dirname(os.path.abspath(path)) or "."
     if not os.path.isdir(parent):
         raise PpError(f"parent directory does not exist: {parent}")
-    tmp = f"{path}.tmp.{os.getpid()}.{next(tempfile._get_candidate_names())}"
+    tmp = None
     fd = None
     try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        fd, tmp = tempfile.mkstemp(dir=parent, suffix=".tmp")
         os.fchmod(fd, 0o600)
         payload = data.encode("utf-8")
         written = 0
@@ -207,12 +213,12 @@ def save_store_atomic(path, doc):
         os.close(fd)
         fd = None
         os.replace(tmp, path)
-        os.chmod(path, 0o600)
+        tmp = None
         return
     finally:
         if fd is not None:
             os.close(fd)
-        if os.path.lexists(tmp):
+        if tmp is not None and os.path.lexists(tmp):
             try:
                 os.unlink(tmp)
             except OSError:
@@ -280,10 +286,17 @@ def _realm_methods(realm_entry):
 def _auth_params_compatible(params):
     if not isinstance(params, list):
         return True
+    cred_types = []
     for p in params:
-        if isinstance(p, dict) and p.get("type") == 5 and p.get("value") in SIM_CRED_TYPES:
-            return False
-    return True
+        if not isinstance(p, dict):
+            continue
+        ptype = p.get("type")
+        pval = p.get("value")
+        if type(ptype) is int and ptype == 5 and type(pval) is int:
+            cred_types.append(pval)
+    if not cred_types:
+        return True
+    return any(v not in SIM_CRED_TYPES for v in cred_types)
 
 
 def _method_has_material(cred, method):
@@ -335,9 +348,9 @@ def select_credential(anqp_obj, store, want_realm=None, restrict_method=None):
             continue
 
         cred_realm_matched = False
-        c_best = None  # (tier, tiebreak, method, matched_label)
+        c_best = None  # (tier, tiebreak, method, matched_label, match_kind)
         for adv_name, methods in realms:
-            if not (realm_list_matches(adv_name, realm) or realm_list_matches(realm, adv_name)):
+            if not realm_list_matches(adv_name, realm):
                 continue
             if want_realm and not realm_list_matches(adv_name, want_realm):
                 continue
@@ -355,7 +368,7 @@ def select_credential(anqp_obj, store, want_realm=None, restrict_method=None):
                     continue
                 if not _auth_params_compatible(params):
                     continue
-                cand = (METHOD_TIER[m], METHOD_TIEBREAK[m], m, matched_label or adv_name)
+                cand = (METHOD_TIER[m], METHOD_TIEBREAK[m], m, matched_label or adv_name, "realm")
                 if c_best is None or cand[:2] < c_best[:2]:
                     c_best = cand
 
@@ -365,12 +378,17 @@ def select_credential(anqp_obj, store, want_realm=None, restrict_method=None):
                 dom_ok = any(label_suffix_match(d, want_realm) for d in domains) or \
                     any(label_suffix_match(lbl, want_realm) for adv_name, _ in realms for lbl in adv_name.split(";"))
             if dom_ok:
+                adv_methods = [mp for _, methods in realms for mp in methods]
                 c_best_list = []
                 for m in c["eap_methods"]:
                     if restrict_method and m != restrict_method:
                         continue
-                    if _method_has_material(c, m):
-                        c_best_list.append((METHOD_TIER[m], METHOD_TIEBREAK[m], m, c["domain"]))
+                    if not _method_has_material(c, m):
+                        continue
+                    if adv_methods:
+                        if not any(am == m and _auth_params_compatible(params) for am, params in adv_methods):
+                            continue
+                    c_best_list.append((METHOD_TIER[m], METHOD_TIEBREAK[m], m, c["domain"], "domain"))
                 if c_best_list:
                     c_best_list.sort(key=lambda x: (x[0], x[1]))
                     c_best = c_best_list[0]
@@ -379,11 +397,11 @@ def select_credential(anqp_obj, store, want_realm=None, restrict_method=None):
             continue
         key = (c_best[0], -int(c.get("priority", 0)), c_best[1], idx)
         if best is None or key < best[0]:
-            best = (key, c, c_best[2], c_best[3])
+            best = (key, c, c_best[2], c_best[3], c_best[4])
 
     if best is not None:
-        _, c, m, matched_realm = best[:4]
-        reason = (f"realm match on {matched_realm}; selected {m} by method preference "
+        _, c, m, matched_realm, match_kind = best[:5]
+        reason = (f"{match_kind} match on {matched_realm}; selected {m} by method preference "
                   f"(tier {METHOD_TIER[m]}), credential priority {int(c.get('priority', 0))}")
         return {
             "matched": True,
@@ -431,11 +449,29 @@ def connect_args_for(selection):
 
 def _load_anqp_candidates(path):
     """Read anqp-scan --json NDJSON, a single JSON record, or a JSON array of records."""
+    fd = None
     try:
-        with open(path, "r", encoding="utf-8") as fh:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        if hasattr(os, "O_CLOEXEC"):
+            flags |= os.O_CLOEXEC
+        fd = os.open(path, flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PpError(f"--anqp-json is not a regular file: {path}")
+        cur = fcntl.fcntl(fd, fcntl.F_GETFL)
+        fcntl.fcntl(fd, fcntl.F_SETFL, cur & ~os.O_NONBLOCK)
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
             text = fh.read(STORE_MAX_BYTES * 16 + 1)
     except OSError as e:
+        if e.errno == errno.ELOOP:
+            raise PpError(f"refusing symlink --anqp-json: {path}")
         raise PpError(f"cannot read --anqp-json {path}: {e.strerror}")
+    except UnicodeDecodeError as e:
+        raise PpError(f"--anqp-json is not valid UTF-8: {e}")
+    finally:
+        if fd is not None and fd >= 0:
+            os.close(fd)
     if len(text) > STORE_MAX_BYTES * 16:
         raise PpError("--anqp-json file too large")
 
@@ -528,6 +564,8 @@ def _cmd_cred_add(args):
                 # Preserve existing optional fields not supplied on this invocation.
                 merged = dict(existing)
                 merged.update(new_entry)
+                if "fast" not in methods and args.pac_file is None:
+                    merged.pop("pac_file", None)
                 creds.append(merged)
                 replaced = True
             else:

@@ -501,6 +501,26 @@ def test_active_fake_inject_command():
         assert "active replay: scenario=m3" in r.stdout and "inject: returncode=0" in r.stdout
         assert "observed: M4 STA->AP" in r.stdout
 
+        # --iface starting with '-' is rejected, and symlink/FIFO pcap is refused without hanging.
+        r = run_cli("--active", "--pcap", str(pcap6), "--inject-cmd",
+                    f"{sys.executable} {fake} --file {{file}} --iface {{iface}}", "--iface", "-bad")
+        assert r.returncode == 2 and "--iface" in r.stderr
+        # Placeholder check rejects attribute traversal and does not double-substitute.
+        r = run_cli("--active", "--pcap", str(pcap6), "--inject-cmd",
+                    f"{sys.executable} {fake} {{file.__class__}} {{file}}")
+        assert r.returncode == 2 and "placeholder" in r.stderr
+        link_pcap = td / "link.pcap"
+        link_pcap.symlink_to(pcap6)
+        r = run_cli(str(link_pcap))
+        assert r.returncode == 2 and "symlink" in r.stderr
+        fifo = td / "cap.fifo"
+        os.mkfifo(str(fifo))
+        r = run_cli(str(fifo), timeout=5)
+        assert r.returncode == 2
+        assert not hasattr(mod, "_pass_flags")
+        assert mod.substitute_command("/bin/echo {file} {channel}", "/tmp/a{channel}b", 6, None) == [
+            "/bin/echo", "/tmp/a{channel}b", "6"]
+
 
 # -- static C guard checks ---------------------------------------------------------------
 

@@ -472,6 +472,7 @@ static bool meshProbeReqMatches(const uint8_t *frame, size_t len, const struct M
 // --- Mesh Path Table & HWMP (Cat 13 Action 1) ---
 
 static void meshPathExpire(struct MeshNode *n, uint64_t nowMs) {
+  if (!n || nowMs == UINT64_MAX) return;
   for (unsigned i = 0; i < MESH_MAX_PATHS; i++) {
     struct MeshPath *p = &n->paths[i];
     if (p->inUse && p->expiryMs && nowMs >= p->expiryMs) {
@@ -751,7 +752,11 @@ static unsigned meshPeerHandleMpm(struct MeshNode *n, const struct MeshMpmFrame 
   struct MeshPeer *p = meshPeerFind(n, mpm->src);
   if (mpm->action == MESH_ACTION_MPM_CLOSE) {
     if (!p || p->state == MESH_PEER_IDLE || p->state == MESH_PEER_HOLDING) return 0;
-    if (mpm->peerLinkId && mpm->peerLinkId != p->localLinkId) return 0;
+    if (p->peerLinkId != 0) {
+      if (mpm->peerLinkId != p->localLinkId || mpm->localLinkId != p->peerLinkId) return 0;
+    } else if (mpm->peerLinkId && mpm->peerLinkId != p->localLinkId) {
+      return 0;
+    }
     *replyLenOut = meshBuildMpm(replyOut, n, p->mac, MESH_ACTION_MPM_CLOSE,
                                 p->localLinkId, mpm->localLinkId, p->aid, MESH_REASON_CLOSE_RCVD);
     meshPeerSetState(n, p, MESH_PEER_HOLDING, nowMs, mpm->reason);
@@ -768,6 +773,9 @@ static unsigned meshPeerHandleMpm(struct MeshNode *n, const struct MeshMpmFrame 
         return *replyLenOut ? 1u : 0u;
       }
     }
+    // A restarted peer opens with a new link ID: let the stale entry time out instead of refreshing it.
+    if ((p->state == MESH_PEER_OPN_RCVD || p->state == MESH_PEER_ESTAB) &&
+        p->peerLinkId && p->peerLinkId != mpm->localLinkId) return 0;
     p->lastSeenMs = nowMs;
     if (p->state == MESH_PEER_IDLE) {
       p->peerLinkId = mpm->localLinkId;
@@ -793,7 +801,6 @@ static unsigned meshPeerHandleMpm(struct MeshNode *n, const struct MeshMpmFrame 
       return *replyLenOut ? 1u : 0u;
     }
     if (p->state == MESH_PEER_OPN_RCVD || p->state == MESH_PEER_ESTAB) {
-      if (p->peerLinkId && p->peerLinkId != mpm->localLinkId) return 0;
       p->peerLinkId = mpm->localLinkId;
       *replyLenOut = meshBuildMpm(replyOut, n, p->mac, MESH_ACTION_MPM_CONFIRM,
                                   p->localLinkId, p->peerLinkId, p->aid, 0);
@@ -822,6 +829,7 @@ static unsigned meshPeerHandleMpm(struct MeshNode *n, const struct MeshMpmFrame 
 static unsigned meshPeerExpire(struct MeshNode *n, uint64_t nowMs, struct MeshPerr *perrOut) {
   unsigned expired = 0;
   if (perrOut) memset(perrOut, 0, sizeof(*perrOut));
+  if (!n || nowMs == UINT64_MAX) return 0;
   for (unsigned i = 0; i < MESH_MAX_PEERS; i++) {
     struct MeshPeer *p = &n->peers[i];
     if (!p->inUse) continue;
@@ -1060,6 +1068,8 @@ static int meshHandleHwmp(struct MeshNode *n, const uint8_t *frame, size_t len, 
   struct MeshPrep prep;
   struct MeshPerr perr;
   if (!meshParseHwmp(frame, len, &eid, &preq, &prep, &perr, ta)) return -1;
+  const uint8_t *ra = frame + 4;
+  if (memcmp(ra, n->ownMac, 6) && !is_multicast_ether_addr(ra)) return -1;
   if (!unicastMac(ta) || !memcmp(ta, n->ownMac, 6)) return -1;
   struct MeshPeer *peer = meshPeerFind(n, ta);
   if (!peer || peer->state != MESH_PEER_ESTAB) return -1;
@@ -1105,6 +1115,7 @@ static int meshHandleHwmp(struct MeshNode *n, const uint8_t *frame, size_t len, 
   }
 
   if (eid == MESH_EID_PREP) {
+    if (memcmp(ra, n->ownMac, 6)) return -1;
     if (!prep.ttl || !memcmp(prep.targetAddr, n->ownMac, 6)) return -1;
     uint32_t newMetric = meshSatAdd(prep.metric, linkMetric);
     uint64_t lifeMs = prep.lifetime ? (uint64_t)prep.lifetime * 2u : MESH_PATH_LIFETIME_MS;
@@ -1310,6 +1321,7 @@ static bool meshLocalReply(const struct MeshNode *n, const uint8_t *pay, size_t 
 
 static unsigned meshPendingExpire(struct MeshNode *n, uint64_t nowMs) {
   unsigned expired = 0;
+  if (!n || nowMs == UINT64_MAX) return 0;
   for (unsigned i = 0; i < MESH_MAX_PENDING_TX; i++) {
     struct MeshPendingTx *e = &n->pending[i];
     if (!e->inUse) continue;
@@ -1525,6 +1537,33 @@ static int meshSelftest(void) {
   uint8_t staleFrame[512];
   size_t staleLen = meshBuildPreqFrame(staleFrame, &a, macB, &stale);
   MS_CHECK(meshHandleHwmp(&b, staleFrame, staleLen, t + 140, rx1, &rx1Len, ra) == -1);
+  // A restarted node may reuse a preqId: a newer seqno is forwarded once, its replay is not.
+  struct MeshPreq dupPreq = {
+    .flags = MESH_PREQ_FLAG_BCAST, .ttl = 30, .preqId = 1,
+    .origHwmpSeq = 50, .lifetime = 5000, .metric = 1, .targetCount = 1,
+  };
+  memcpy(dupPreq.origAddr, macA, 6);
+  memcpy(dupPreq.targets[0].addr, (const uint8_t[6]){0x02,0x11,0x22,0x33,0x44,0x0e}, 6);
+  size_t dupLen = meshBuildPreqFrame(staleFrame, &a, (const uint8_t[6]){0xff,0xff,0xff,0xff,0xff,0xff}, &dupPreq);
+  MS_CHECK(meshHandleHwmp(&b, staleFrame, dupLen, t + 141, rx1, &rx1Len, ra) == 1);
+  MS_CHECK(meshHandleHwmp(&b, staleFrame, dupLen, t + 141, rx1, &rx1Len, ra) == -1 && rx1Len == 0);
+  // Overheard HWMP frames (A1 != ownMac and non-multicast) and overheard unicast PREP rejected.
+  {
+    const uint8_t thirdMac[6] = {0x02,0x11,0x22,0x33,0x44,0x0e};
+    struct MeshPrep ovPrep = {
+      .ttl = 30, .targetHwmpSeq = 99, .lifetime = 5000, .metric = 1, .origHwmpSeq = 50,
+    };
+    memcpy(ovPrep.targetAddr, macC, 6);
+    memcpy(ovPrep.origAddr, macA, 6);
+    uint8_t ovBuf[512];
+    size_t ovLen = meshBuildPrepFrame(ovBuf, &c, thirdMac, &ovPrep);
+    MS_CHECK(ovLen > 30 && meshHandleHwmp(&b, ovBuf, ovLen, t + 142, rx1, &rx1Len, ra) == -1);
+    memcpy(ovBuf + 4, (const uint8_t[6]){0xff,0xff,0xff,0xff,0xff,0xff}, 6);
+    MS_CHECK(meshHandleHwmp(&b, ovBuf, ovLen, t + 143, rx1, &rx1Len, ra) == -1);
+    dupPreq.preqId = 100; dupPreq.origHwmpSeq = 51;
+    dupLen = meshBuildPreqFrame(ovBuf, &a, thirdMac, &dupPreq);
+    MS_CHECK(meshHandleHwmp(&b, ovBuf, dupLen, t + 144, rx1, &rx1Len, ra) == -1);
+  }
   // Airtime metric sanity (54 Mbps cheaper than 6 Mbps, loss raises cost).
   MS_CHECK(meshAirtimeMetric(108, 0) < meshAirtimeMetric(12, 0));
   MS_CHECK(meshAirtimeMetric(12, 50) > meshAirtimeMetric(12, 0));
@@ -1582,6 +1621,29 @@ static int meshSelftest(void) {
   MS_CHECK(meshLocalReply(&c, arpReq, sizeof(arpReq), macA, arpRep, &arpRepLen));
   MS_CHECK(arpRepLen == 36 && WPA_GET_BE16(arpRep + 14) == 2 && WPA_GET_BE32(arpRep + 22) == c.localIp);
 
+  // Verify MPM_CLOSE link-ID bypass rejected for established peer (peerLinkId == 0 or wrong localLinkId).
+  {
+    struct MeshPeer *bC = meshPeerFind(&b, macC);
+    MS_CHECK(bC && bC->state == MESH_PEER_ESTAB && bC->peerLinkId != 0);
+    struct MeshMpmFrame spoofClose = {
+      .action = MESH_ACTION_MPM_CLOSE, .hasMpm = true, .mpmProto = 0,
+      .localLinkId = bC->peerLinkId, .peerLinkId = 0, .reason = MESH_REASON_CANCELLED,
+    };
+    memcpy(spoofClose.src, macC, 6); memcpy(spoofClose.dst, macB, 6);
+    MS_CHECK(meshPeerHandleMpm(&b, &spoofClose, t + 290, tx1, &tx1Len, tx2, &tx2Len, &perr) == 0);
+    MS_CHECK(meshPeerFind(&b, macC)->state == MESH_PEER_ESTAB);
+    spoofClose.peerLinkId = bC->localLinkId;
+    spoofClose.localLinkId = (uint16_t)(bC->peerLinkId + 1u);
+    MS_CHECK(meshPeerHandleMpm(&b, &spoofClose, t + 291, tx1, &tx1Len, tx2, &tx2Len, &perr) == 0);
+    MS_CHECK(meshPeerFind(&b, macC)->state == MESH_PEER_ESTAB);
+    // An Open with a new link ID must not keep the stale entry alive.
+    uint64_t seen = bC->lastSeenMs;
+    struct MeshMpmFrame reopen;
+    tx1Len = meshBuildMpm(tx1, &c, macB, MESH_ACTION_MPM_OPEN, (uint16_t)(bC->peerLinkId + 1u), 0, 0, 0);
+    MS_CHECK(meshParseMpm(tx1, tx1Len, &reopen));
+    MS_CHECK(meshPeerHandleMpm(&b, &reopen, t + 292, tx1, &tx1Len, tx2, &tx2Len, &perr) == 0);
+    MS_CHECK(bC->lastSeenMs == seen);
+  }
   // 6. Peer Close triggers HOLDING + PERR propagation that invalidates A->C!
   MS_CHECK(meshPeerClose(&b, macC, MESH_REASON_CANCELLED, t + 300, tx1, &tx1Len, &perr));
   MS_CHECK(meshPeerFind(&b, macC)->state == MESH_PEER_HOLDING && perr.numDests == 1);
@@ -1680,6 +1742,9 @@ static int meshSelftest(void) {
     unsigned used = 0;
     for (unsigned i = 0; i < MESH_MAX_PENDING_TX; i++) if (a2.pending[i].inUse) used++;
     MS_CHECK(used == MESH_MAX_PENDING_TX);
+    MS_CHECK(meshPendingExpire(&a2, UINT64_MAX) == 0);
+    MS_CHECK(meshPeerExpire(&a2, UINT64_MAX, &perr) == 0);
+    meshPathExpire(&a2, UINT64_MAX);
     MS_CHECK(meshPendingExpire(&a2, t2 + 100 + MESH_PENDING_TIMEOUT_MS + 10u) == MESH_MAX_PENDING_TX);
     MS_CHECK(!meshPendingPopReady(&a2, macD, t2 + 100 + MESH_PENDING_TIMEOUT_MS + 10u, qOut, &qLen, qRa));
     MS_CHECK(!meshPreqAllowed(&a2, macD, UINT64_MAX));
@@ -1769,10 +1834,12 @@ static int meshRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
   int result = rxStart(usb);
   if (result < 0) goto cleanup;
   uint64_t startMs = monotonicMs();
+  if (startMs == UINT64_MAX) { result = LIBUSB_ERROR_IO; goto cleanup; }
   unsigned probes = 0, mpmRx = 0, hwmpRx = 0, dataRx = 0, relays = 0, replies = 0;
   while (!interrupted) {
     uint64_t now = monotonicMs();
-    if (seconds && now != UINT64_MAX && now - startMs >= (uint64_t)seconds * 1000) break;
+    if (now == UINT64_MAX) { result = LIBUSB_ERROR_IO; break; }
+    if (seconds && now - startMs >= (uint64_t)seconds * 1000) break;
     struct MeshPerr expPerr;
     if (meshPeerExpire(&node, now, &expPerr))
       meshBroadcastPerr(usb, &node, &expPerr, channel);

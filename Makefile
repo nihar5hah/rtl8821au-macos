@@ -34,7 +34,7 @@ build/test-ap-auth: tests/test-ap-auth.c src/t2u.c $(T2U_HEADERS) build/rtl8821a
 	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(WPA_OBJECTS) $(AP_OBJECTS) $(AP_EXTRA_OBJECTS) $(LDLIBS) -o $@
 
 build/test-ap-auth-sanitized: tests/test-ap-auth.c src/t2u.c $(T2U_HEADERS) build/rtl8821a-tables.h $(WPA_SANITIZED) $(AP_SANITIZED) $(AP_EXTRA_SANITIZED)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -O1 -fsanitize=address,undefined $< $(WPA_SANITIZED) $(AP_SANITIZED) $(AP_EXTRA_SANITIZED) $(LDLIBS) -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) -O1 -fsanitize=address,undefined $< $(WPA_SANITIZED) $(AP_SANITIZED) $(AP_EXTRA_SANITIZED) $(LDLIBS) -Wl,-stack_size,0x2000000 -o $@
 
 build/test-ap-eap: tests/test-ap-eap.c src/t2u.c $(T2U_HEADERS) build/rtl8821a-tables.h $(WPA_OBJECTS) $(AP_OBJECTS) $(AP_EXTRA_OBJECTS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(WPA_OBJECTS) $(AP_OBJECTS) $(AP_EXTRA_OBJECTS) $(LDLIBS) -o $@

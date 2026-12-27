@@ -305,6 +305,47 @@ class TestActiveProbeEmissionAndRunner(unittest.TestCase):
             self.assertEqual(res2.returncode, 0, res2.stderr)
             self.assertEqual(stat.S_IMODE(emit_dir.stat().st_mode), 0o700)
 
+            # Symlink emit-dir is refused without chmodding target directory.
+            target_dir = td / "target-dir"
+            target_dir.mkdir(mode=0o755)
+            os.chmod(target_dir, 0o755)
+            link_dir = td / "link-dir"
+            link_dir.symlink_to(target_dir)
+            r_sym = run_tool("--active", "--dry-run", "--emit-dir", link_dir,
+                             "--channel", "6", "--bssid", pmf.mac_str(AP), "--client", pmf.mac_str(STA))
+            self.assertEqual(r_sym.returncode, 2)
+            self.assertEqual(stat.S_IMODE(target_dir.stat().st_mode), 0o755)
+
+            # Client AssocReq RSN IE must not overwrite AP BSS PMF state.
+            aud = pmf.PmfAuditor()
+            aud.feed_frame(1.0, make_beacon(AP, b"StrictAP", make_rsn_ie_body(caps=0x00C0, gmgmt=6)))
+            rsn_off = make_rsn_ie_body(caps=0x0000)
+            assoc_req = (bytes([0x00, 0x00, 0, 0]) + AP + STA + AP + b"\x00\x00"
+                         + struct.pack("<HH", 0x0431, 1) + bytes([48, len(rsn_off)]) + rsn_off)
+            aud.feed_frame(2.0, assoc_req)
+            rep = aud.finalize()
+            self.assertEqual(rep["bss"][0]["pmf"], "required")
+
+            # Invalid 5 GHz TX channels, malformed/empty --inject-cmd, active failure exit code, 0600 report.
+            self.assertFalse(pmf.valid_tx_channel(37))
+            self.assertFalse(pmf.valid_tx_channel(150))
+            self.assertTrue(pmf.valid_tx_channel(36))
+            self.assertTrue(pmf.valid_tx_channel(149))
+            with self.assertRaises(pmf.ProbeError):
+                pmf.make_inject_argv("'", "/tmp/x", 6)
+            with self.assertRaises(pmf.ProbeError):
+                pmf.make_inject_argv("   ", "/tmp/x", 6)
+            rep_out = td / "pmf-rep.json"
+            r_fail = run_tool("--active", "--emit-dir", emit_dir, "--channel", "36",
+                              "--bssid", pmf.mac_str(AP), "--client", pmf.mac_str(STA),
+                              "--inject-cmd", "/usr/bin/false {channel} {file}",
+                              "--json-out", str(rep_out))
+            self.assertEqual(r_fail.returncode, 1)
+            self.assertEqual(stat.S_IMODE(rep_out.stat().st_mode), 0o600)
+            bad_lt = td / "bad-lt.pcap"
+            bad_lt.write_bytes(struct.pack("<IHHIIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 0x0001007F))
+            self.assertEqual(run_tool(str(bad_lt)).returncode, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

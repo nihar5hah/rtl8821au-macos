@@ -777,14 +777,12 @@ final class ShareBrokerSession {
         }
         addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
 
-        let prevUmask = umask(0o077)
         let bindRc = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
                 bind(listener, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
-        umask(prevUmask)
-        guard bindRc == 0, listen(listener, 1) == 0 else {
+        guard bindRc == 0, chmod(path, 0o600) == 0, listen(listener, 1) == 0 else {
             cleanup()
             return .failure(NSError(domain: "T2UShare", code: 4, userInfo: [NSLocalizedDescriptionKey: "bind/listen failed"]))
         }
@@ -831,14 +829,17 @@ final class ShareBrokerSession {
             ]))
         }
 
-        // Verify peer is root and consume the '4' (protocol v4/v5) greeting byte
+        // Verify peer is root and consume the protocol greeting byte ('5' current, '4' legacy)
         var euid: uid_t = 99999
         var egid: gid_t = 99999
         var tv = timeval(tv_sec: 5, tv_usec: 0)
         _ = setsockopt(peerFd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         var greeting: UInt8 = 0
-        let n = Darwin.read(peerFd, &greeting, 1)
-        guard getpeereid(peerFd, &euid, &egid) == 0, euid == 0, n == 1, greeting == 0x34 else {
+        var n: Int
+        repeat {
+            n = Darwin.read(peerFd, &greeting, 1)
+        } while n < 0 && errno == EINTR
+        guard getpeereid(peerFd, &euid, &egid) == 0, euid == 0, n == 1, (greeting == 0x35 || greeting == 0x34) else {
             close(peerFd)
             cleanup()
             return .failure(NSError(domain: "T2UShare", code: 7, userInfo: [NSLocalizedDescriptionKey: "Invalid sharing helper handshake"]))
@@ -854,25 +855,56 @@ final class ShareBrokerSession {
         }
     }
 
+    private static func waitForHelperExit(pid: pid_t, graceDeciseconds: Int = 30) {
+        // Give helper time to exit naturally after control socket closes, then SIGTERM.
+        for _ in 0..<graceDeciseconds {
+            var status: Int32 = 0
+            let r = waitpid(pid, &status, WNOHANG)
+            if r == pid || (r < 0 && errno == ECHILD) { return }
+            usleep(100_000)
+        }
+        if kill(pid, SIGTERM) != 0 {
+            let err = errno
+            if err == ESRCH { return }
+            // sudo runs the root-owned launcher, so EPERM is expected for unprivileged kill.
+            // Closing controlFd already signaled t2u-share-launcher to restore sysctls and exit.
+            if err == EPERM {
+                for _ in 0..<20 {
+                    var status: Int32 = 0
+                    let r = waitpid(pid, &status, WNOHANG)
+                    if r == pid || (r < 0 && errno == ECHILD) { return }
+                    usleep(100_000)
+                }
+                return
+            }
+        }
+        for _ in 0..<10 {
+            var status: Int32 = 0
+            let r = waitpid(pid, &status, WNOHANG)
+            if r == pid || (r < 0 && errno == ECHILD) { return }
+            usleep(100_000)
+        }
+    }
+
     func cleanup() {
         closeControlInParent()
         if helperPid > 0 {
             let pid = helperPid
             helperPid = 0
             DispatchQueue.global(qos: .utility).async {
-                // Give helper 3s to exit naturally after control socket closes, then SIGTERM
-                for _ in 0..<30 {
-                    var status: Int32 = 0
-                    if waitpid(pid, &status, WNOHANG) == pid { return }
-                    usleep(100_000)
-                }
-                _ = kill(pid, SIGTERM)
-                for _ in 0..<10 {
-                    var status: Int32 = 0
-                    if waitpid(pid, &status, WNOHANG) == pid { return }
-                    usleep(100_000)
-                }
+                ShareBrokerSession.waitForHelperExit(pid: pid)
             }
+        }
+        if let p = sockPath { unlink(p); sockPath = nil }
+        if let d = tempDir { rmdir(d); tempDir = nil }
+    }
+
+    func cleanupSynchronously() {
+        closeControlInParent()
+        if helperPid > 0 {
+            let pid = helperPid
+            helperPid = 0
+            ShareBrokerSession.waitForHelperExit(pid: pid)
         }
         if let p = sockPath { unlink(p); sockPath = nil }
         if let d = tempDir { rmdir(d); tempDir = nil }
@@ -901,8 +933,49 @@ final class DriverProcess {
     private let ioQueue = DispatchQueue(label: "com.rtl8821au.t2u.driver.io")
     private let ioQueueKey = DispatchSpecificKey<UInt8>()
 
+    private static let maxStdinBufferBytes = 1_048_576
+    private static let maxPassphraseUTF8Bytes = 255
+
     init() {
         ioQueue.setSpecific(key: ioQueueKey, value: 1)
+    }
+
+    deinit {
+        stopEscalation?.cancel()
+        stopEscalation = nil
+        if let src = stdinSource {
+            stdinSource = nil
+            let fdToClose = stdinWriteFd
+            stdinWriteFd = -1
+            if fdToClose >= 0 {
+                src.setCancelHandler { close(fdToClose) }
+            }
+            src.cancel()
+        } else if stdinWriteFd >= 0 {
+            close(stdinWriteFd)
+            stdinWriteFd = -1
+        }
+        if let src = stdoutSource {
+            stdoutSource = nil
+            src.cancel()
+        }
+        if let src = stderrSource {
+            stderrSource = nil
+            src.cancel()
+        }
+        if running && pid > 0 {
+            let target = pid
+            running = false
+            pid = 0
+            _ = kill(target, SIGTERM)
+            var status: Int32 = 0
+            let deadline = Date().addingTimeInterval(0.3)
+            while Date() < deadline {
+                let r = waitpid(target, &status, WNOHANG)
+                if r == target || (r < 0 && errno == ECHILD) { break }
+                usleep(10_000)
+            }
+        }
     }
 
     private func onIOQueue() -> Bool {
@@ -958,6 +1031,11 @@ final class DriverProcess {
         let busy = running
         lock.unlock()
         if busy { return false }
+        if let secret = passphrase,
+           secret.utf8.count > DriverProcess.maxPassphraseUTF8Bytes ||
+           secret.contains("\n") || secret.contains("\r") {
+            return false
+        }
         var inPipe: [Int32] = [-1, -1]
         var outPipe: [Int32] = [-1, -1]
         var errPipe: [Int32] = [-1, -1]
@@ -984,6 +1062,17 @@ final class DriverProcess {
                 return false
             }
             _ = fcntl(secPipe[1], F_SETNOSIGPIPE, 1)
+            let secFlags = fcntl(secPipe[1], F_GETFL)
+            guard secFlags >= 0, fcntl(secPipe[1], F_SETFL, secFlags | O_NONBLOCK) == 0 else {
+                close(secPipe[0])
+                close(secPipe[1])
+                secPipe[0] = -1
+                secPipe[1] = -1
+                if inPipe[0] >= 0 { close(inPipe[0]); close(inPipe[1]) }
+                close(outPipe[0]); close(outPipe[1])
+                close(errPipe[0]); close(errPipe[1])
+                return false
+            }
             var payload = Array((secret + "\n").utf8)
             let wrote = DriverProcess.writeAll(fd: secPipe[1], bytes: payload)
             for i in payload.indices { payload[i] = 0 }
@@ -1139,7 +1228,8 @@ final class DriverProcess {
             guard let self else { return }
             self.lock.lock()
             let open = self.running && self.stdinWriteFd >= 0 && !self.stdinCloseRequested
-            if open { self.stdinBuffer.append(payload) }
+            let canAppend = open && (self.stdinBuffer.count + payload.count <= DriverProcess.maxStdinBufferBytes)
+            if canAppend { self.stdinBuffer.append(payload) }
             self.lock.unlock()
             if open { self.flushStdinOnIOQueue() }
         }
@@ -1327,21 +1417,69 @@ final class DriverProcess {
 
     private func flushRemainder(_ buf: inout Data, handler: @escaping (String) -> Void) {
         guard !buf.isEmpty else { return }
-        let data = buf
+        let line = String(decoding: buf, as: UTF8.self)
         buf.removeAll(keepingCapacity: false)
-        if let line = String(data: data, encoding: .utf8) {
-            DispatchQueue.main.async { handler(line) }
-        }
+        DispatchQueue.main.async { handler(line) }
     }
 
     private func emitLines(_ buf: inout Data, handler: @escaping (String) -> Void) {
-        while let nl = buf.firstIndex(of: 0x0a) {
-            let lineData = buf.subdata(in: buf.startIndex..<nl)
-            buf.removeSubrange(buf.startIndex...nl)
-            if let line = String(data: lineData, encoding: .utf8) {
-                DispatchQueue.main.async { handler(line) }
+        var cursor = buf.startIndex
+        var lines: [String] = []
+        while let nl = buf[cursor...].firstIndex(of: 0x0a) {
+            lines.append(String(decoding: buf[cursor..<nl], as: UTF8.self))
+            cursor = buf.index(after: nl)
+        }
+        guard cursor > buf.startIndex else { return }
+        if cursor == buf.endIndex {
+            buf.removeAll(keepingCapacity: true)
+        } else {
+            buf.removeSubrange(buf.startIndex..<cursor)
+        }
+        DispatchQueue.main.async {
+            for line in lines { handler(line) }
+        }
+    }
+
+    func stopSynchronously(timeoutSeconds: TimeInterval = 2.0) {
+        closeStdin()
+        lock.lock()
+        let target = pid
+        let active = running
+        let gen = generation
+        stopEscalation?.cancel()
+        stopEscalation = nil
+        if active && target > 0 { _ = kill(target, SIGINT) }
+        lock.unlock()
+        guard active && target > 0 else {
+            joinIOQueue()
+            return
+        }
+        let deadline = Date().addingTimeInterval(max(0, timeoutSeconds))
+        var alive = true
+        while Date() < deadline {
+            lock.lock()
+            alive = running && pid == target && generation == gen
+            lock.unlock()
+            if !alive { break }
+            usleep(20_000)
+        }
+        if alive {
+            lock.lock()
+            alive = running && pid == target && generation == gen
+            if alive { _ = kill(target, SIGTERM) }
+            lock.unlock()
+            if alive {
+                let termDeadline = Date().addingTimeInterval(0.5)
+                while Date() < termDeadline {
+                    lock.lock()
+                    alive = running && pid == target && generation == gen
+                    lock.unlock()
+                    if !alive { break }
+                    usleep(10_000)
+                }
             }
         }
+        joinIOQueue()
     }
 
     func stopGracefully() {
@@ -1506,6 +1644,11 @@ enum AdapterMode {
 private final class CaptiveRedirectBlocker: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private var _redirectURL: URL?
+    private let onBlocked: ((URL) -> Void)?
+
+    init(onBlocked: ((URL) -> Void)? = nil) {
+        self.onBlocked = onBlocked
+    }
 
     var redirectURL: URL? {
         get {
@@ -1527,8 +1670,12 @@ private final class CaptiveRedirectBlocker: NSObject, URLSessionTaskDelegate, @u
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        if let url = request.url, isAllowedCaptiveRedirectURL(url) {
-            redirectURL = url
+        if let url = request.url {
+            if isAllowedCaptiveRedirectURL(url) {
+                redirectURL = url
+            } else {
+                onBlocked?(url)
+            }
         }
         completionHandler(nil)
     }
@@ -1538,6 +1685,19 @@ private final class CaptiveRedirectBlocker: NSObject, URLSessionTaskDelegate, @u
 
 final class LogWindowController: NSWindowController {
     private let textView = NSTextView()
+    private let maxLines = 2000
+    private let maxChars = 256 * 1024
+    private var lineCount = 0
+    private static let logAttributes: [NSAttributedString.Key: Any] = [
+        .font: NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular),
+        .foregroundColor: NSColor.labelColor,
+    ]
+    private let timestampFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.dateStyle = .none
+        fmt.timeStyle = .medium
+        return fmt
+    }()
 
     init() {
         let win = NSWindow(
@@ -1565,15 +1725,32 @@ final class LogWindowController: NSWindowController {
     required init?(coder: NSCoder) { fatalError("unused") }
 
     func append(_ line: String) {
-        let stamp = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
+        let stamp = timestampFormatter.string(from: Date())
         let entry = "[\(stamp)] \(line)\n"
-        textView.textStorage?.append(NSAttributedString(
-            string: entry,
-            attributes: [
-                .font: NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular),
-                .foregroundColor: NSColor.labelColor,
-            ]
-        ))
+        guard let storage = textView.textStorage else { return }
+        storage.append(NSAttributedString(string: entry, attributes: LogWindowController.logAttributes))
+        lineCount += 1
+        if lineCount > maxLines || storage.length > maxChars {
+            let str = storage.string as NSString
+            var cut = 0
+            var dropped = 0
+            if storage.length > maxChars {
+                let target = storage.length - maxChars
+                let nlRange = str.range(of: "\n", options: [], range: NSRange(location: target, length: str.length - target))
+                cut = nlRange.location != NSNotFound ? nlRange.location + 1 : target
+                str.substring(with: NSRange(location: 0, length: cut)).utf8.forEach { if $0 == 0x0a { dropped += 1 } }
+            }
+            while lineCount - dropped > maxLines && cut < str.length {
+                let nlRange = str.range(of: "\n", options: [], range: NSRange(location: cut, length: str.length - cut))
+                if nlRange.location == NSNotFound { break }
+                cut = nlRange.location + 1
+                dropped += 1
+            }
+            if cut > 0 {
+                storage.deleteCharacters(in: NSRange(location: 0, length: cut))
+                lineCount = max(0, lineCount - dropped)
+            }
+        }
         textView.scrollToEndOfDocument(nil)
     }
 }
@@ -1588,10 +1765,17 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
     private var activeProcess: DriverProcess?
     private var dashboardProcess: DriverProcess?
     private var dashboardPort: UInt16?
+    private var dashboardStartupTimeout: DispatchWorkItem?
     private var dashboardHistory: [String] = []
     private let maxDashboardHistory = 200
+    private let maxNetworks = 256
+    private let maxP2pPeers = 128
+    private let maxNeighborBssids = 128
     private var shareBroker: ShareBrokerSession?
     private var keychainPresenceTimer: Timer?
+    private var menuRebuildWorkItem: DispatchWorkItem?
+    private var lastMenuRebuildTime: TimeInterval = 0
+    private let minMenuRebuildInterval: TimeInterval = 0.35
 
     private var adapterPresent = false
     private var userStoppedSession = false
@@ -1599,6 +1783,9 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
     private var waitingForWakeReconnect = false
     private var wakeGeneration: UInt64 = 0
     private var wakeRetryCount = 0
+    private var wakeReconnectWorkItem: DispatchWorkItem?
+    private var wakeTimeoutWorkItem: DispatchWorkItem?
+    private var autoConnectWorkItem: DispatchWorkItem?
     private var pendingAutoConnectAfterScan = false
     private var activeConnectionProfile: SavedProfile?
     private var resumeAfterWake: SavedProfile?
@@ -1625,6 +1812,7 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
     private var lastSurveyInfo = ""
     private var apClients = 0
     private var captivePortalCheckedForSession = false
+    private var captivePortalFailures = 0
     private var captivePortalDetected = false
     private var captivePortalURL = URL(string: "http://captive.apple.com/hotspot-detect.html")!
     private var captivePortalTask: URLSessionDataTask?
@@ -1680,7 +1868,11 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         loadSavedProfiles()
-        KeychainStore.refreshPresence { [weak self] in self?.rebuildMenu() }
+        KeychainStore.refreshPresence { [weak self] in
+            guard let self else { return }
+            self.rebuildMenu()
+            if self.adapterPresent { self.scheduleAutoConnectIfEligible() }
+        }
         keychainPresenceTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { _ in
             KeychainStore.refreshPresence()
         }
@@ -1732,16 +1924,31 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func cancelWakeTimers() {
+        wakeReconnectWorkItem?.cancel()
+        wakeReconnectWorkItem = nil
+        wakeTimeoutWorkItem?.cancel()
+        wakeTimeoutWorkItem = nil
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         keychainPresenceTimer?.invalidate()
         keychainPresenceTimer = nil
+        menuRebuildWorkItem?.cancel()
+        menuRebuildWorkItem = nil
+        autoConnectWorkItem?.cancel()
+        autoConnectWorkItem = nil
+        dashboardStartupTimeout?.cancel()
+        dashboardStartupTimeout = nil
+        cancelWakeTimers()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         cancelCaptivePortalProbe()
-        activeProcess?.stopGracefully()
+        activeProcess?.stopSynchronously(timeoutSeconds: 2.0)
+        activeProcess = nil
         dashboardProcess?.terminateSynchronously()
         dashboardProcess = nil
         dashboardPort = nil
-        shareBroker?.cleanup()
+        shareBroker?.cleanupSynchronously()
         shareBroker = nil
     }
 
@@ -1750,6 +1957,9 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         isSleeping = true
         waitingForWakeReconnect = false
         wakeRetryCount = 0
+        cancelWakeTimers()
+        autoConnectWorkItem?.cancel()
+        autoConnectWorkItem = nil
         pendingAutoConnectAfterScan = false
         if activeProcess?.isRunning == true {
             if case .connected = mode, let activeProfile = activeConnectionProfile, !userStoppedSession {
@@ -1772,6 +1982,7 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         isSleeping = false
         wakeGeneration &+= 1
         let gen = wakeGeneration
+        cancelWakeTimers()
         guard let target = resumeAfterWake, !userStoppedSession else {
             resumeAfterWake = nil
             return
@@ -1788,21 +1999,31 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         resumeAfterWake = nil
         waitingForWakeReconnect = false
         wakeRetryCount = 0
+        cancelWakeTimers()
+        autoConnectWorkItem?.cancel()
+        autoConnectWorkItem = nil
+        dashboardStartupTimeout?.cancel()
+        dashboardStartupTimeout = nil
         cancelCaptivePortalProbe()
-        activeProcess?.stopGracefully()
+        activeProcess?.stopSynchronously(timeoutSeconds: 2.0)
+        activeProcess = nil
         dashboardProcess?.terminateSynchronously()
-        shareBroker?.cleanup()
+        dashboardProcess = nil
+        dashboardPort = nil
+        shareBroker?.cleanupSynchronously()
         shareBroker = nil
     }
 
     private func scheduleWakeReconnectAttempt(delay: TimeInterval, generation: UInt64) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+        wakeReconnectWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
             guard let self,
                   generation == self.wakeGeneration,
                   !self.isSleeping,
                   self.waitingForWakeReconnect,
                   !self.userStoppedSession,
                   let target = self.resumeAfterWake else { return }
+            self.wakeReconnectWorkItem = nil
             if self.activeProcess?.isRunning == true {
                 if self.wakeRetryCount < 12 {
                     self.wakeRetryCount += 1
@@ -1810,6 +2031,7 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
                 } else {
                     self.waitingForWakeReconnect = false
                     self.resumeAfterWake = nil
+                    self.cancelWakeTimers()
                     self.logWindow.append("Wake resume timed out: previous driver session still running")
                 }
                 return
@@ -1818,20 +2040,28 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
                 self.adapterPresent = true
                 self.waitingForWakeReconnect = false
                 self.resumeAfterWake = nil
+                self.cancelWakeTimers()
                 self.logWindow.append("Resuming “\(target.ssid)” (ch \(target.channel)) after wake")
                 self.connectWithProfile(target, interactive: false)
-            } else {
+            } else if self.wakeTimeoutWorkItem == nil {
                 // Keep waiting briefly for slow USB re-enumeration; usbWatcher will also trigger us.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) { [weak self] in
+                let timeout = DispatchWorkItem { [weak self] in
                     guard let self,
                           generation == self.wakeGeneration,
                           self.waitingForWakeReconnect else { return }
+                    self.wakeTimeoutWorkItem = nil
+                    self.wakeReconnectWorkItem?.cancel()
+                    self.wakeReconnectWorkItem = nil
                     self.waitingForWakeReconnect = false
                     self.resumeAfterWake = nil
                     self.logWindow.append("Wake resume timed out: adapter not re-enumerated")
                 }
+                self.wakeTimeoutWorkItem = timeout
+                DispatchQueue.main.asyncAfter(deadline: .now() + 8.0, execute: timeout)
             }
         }
+        wakeReconnectWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
     }
 
     private func loadSavedProfiles() {
@@ -1877,21 +2107,32 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
               !isSleeping,
               !waitingForWakeReconnect,
               activeProcess?.isRunning != true,
+              !pendingAutoConnectAfterScan,
               !userStoppedSession else { return }
 
         let eligible = savedProfiles.filter { p in
-            p.autoJoin && (!securityRequiresPassphrase(security: p.security, owe: p.owe) || KeychainStore.load(ssid: p.ssid) != nil)
+            p.autoJoin && (!securityRequiresPassphrase(security: p.security, owe: p.owe) || KeychainStore.hasSavedSecret(ssid: p.ssid))
         }
         guard !eligible.isEmpty else { return }
 
-        logWindow.append("Auto-connect: scanning to rank \(eligible.count) saved profile(s) in 0.8s…")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
-            guard let self, self.adapterPresent, !self.isSleeping, !self.waitingForWakeReconnect,
-                  self.activeProcess?.isRunning != true, !self.userStoppedSession, Prefs.autoConnect else { return }
+        autoConnectWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.autoConnectWorkItem = nil
+            guard self.adapterPresent, !self.isSleeping, !self.waitingForWakeReconnect,
+                  self.activeProcess?.isRunning != true, !self.pendingAutoConnectAfterScan,
+                  !self.userStoppedSession, Prefs.autoConnect else { return }
+            guard NSApp.modalWindow == nil else { // Don't take the adapter while a dialog is open.
+                self.scheduleAutoConnectIfEligible()
+                return
+            }
+            self.logWindow.append("Auto-connect: scanning to rank \(eligible.count) saved profile(s)…")
             self.networks.removeAll()
             self.pendingAutoConnectAfterScan = true
             self.launchDriver(args: ["scan", self.firmwarePath], newMode: .scanning)
         }
+        autoConnectWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: item)
     }
 
     private func finishAutoConnectScanIfNeeded() {
@@ -1901,7 +2142,7 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         let ranked = rankAutoJoinCandidates(
             scanned: networks,
             profiles: savedProfiles,
-            hasSecret: { KeychainStore.load(ssid: $0) != nil }
+            hasSecret: { KeychainStore.hasSavedSecret(ssid: $0) }
         )
         guard let best = ranked.first else {
             logWindow.append("Auto-connect: no eligible saved profiles visible in scan")
@@ -1922,6 +2163,7 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         captivePortalSession = nil
         captivePortalRedirectBlocker = nil
         captivePortalCheckedForSession = false
+        captivePortalFailures = 0
         captivePortalDetected = false
         captivePortalURL = URL(string: "http://captive.apple.com/hotspot-detect.html")!
     }
@@ -1930,7 +2172,11 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         guard Prefs.captivePortalCheck, !captivePortalCheckedForSession, !isSleeping else { return }
         captivePortalCheckedForSession = true
         let probeURL = URL(string: "http://captive.apple.com/hotspot-detect.html")!
-        let blocker = CaptiveRedirectBlocker()
+        let blocker = CaptiveRedirectBlocker { [weak self] blockedURL in
+            DispatchQueue.main.async {
+                self?.logWindow.append("Blocked unsafe captive portal redirect: \(blockedURL.absoluteString)")
+            }
+        }
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 4.0
         config.timeoutIntervalForResource = 4.0
@@ -1959,21 +2205,16 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
                 guard case .connected = self.mode else { return }
                 if let urlErr = error as? URLError, urlErr.code == .cancelled { return }
                 guard let code = statusCode else {
+                    self.captivePortalFailures += 1
+                    self.captivePortalCheckedForSession = self.captivePortalFailures >= 3
                     if let error {
-                        self.logWindow.append("Captive portal probe skipped: \(error.localizedDescription)")
+                        self.logWindow.append("Captive portal probe failed (\(self.captivePortalFailures)/3): \(error.localizedDescription)")
                     }
                     return
                 }
                 if isCaptivePortalResponse(statusCode: code, body: body) {
                     self.captivePortalDetected = true
-                    if let redirect, isAllowedCaptiveRedirectURL(redirect) {
-                        self.captivePortalURL = redirect
-                    } else {
-                        if let redirect {
-                            self.logWindow.append("Blocked unsafe captive portal redirect: \(redirect.absoluteString)")
-                        }
-                        self.captivePortalURL = probeURL
-                    }
+                    self.captivePortalURL = redirect ?? probeURL
                     self.logWindow.append("Captive Portal Detected (HTTP \(code)) — open \(self.captivePortalURL.absoluteString)")
                     self.updateStatusIcon()
                     self.rebuildMenu()
@@ -2038,7 +2279,26 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Menu Construction
 
+    private func scheduleRebuildMenu() {
+        if menuRebuildWorkItem != nil { return }
+        let elapsed = ProcessInfo.processInfo.systemUptime - lastMenuRebuildTime
+        if elapsed >= minMenuRebuildInterval {
+            rebuildMenu()
+            return
+        }
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.menuRebuildWorkItem = nil
+            self.rebuildMenu()
+        }
+        menuRebuildWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + (minMenuRebuildInterval - elapsed), execute: item)
+    }
+
     private func rebuildMenu() {
+        menuRebuildWorkItem?.cancel()
+        menuRebuildWorkItem = nil
+        lastMenuRebuildTime = ProcessInfo.processInfo.systemUptime
         let menu = NSMenu()
         menu.autoenablesItems = false
 
@@ -2285,7 +2545,7 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         surveyItem.isEnabled = adapterPresent && (activeProcess?.isRunning != true)
         toolsMenu.addItem(surveyItem)
         let dashTitle = dashboardProcess?.isRunning == true
-            ? "Open Live Dashboard (Running on :\(dashboardPort ?? 0))"
+            ? "Open Live Dashboard (\(dashboardPort.map { "Running on :\($0)" } ?? "Starting…"))"
             : "Open Live Dashboard"
         let dashItem = NSMenuItem(title: dashTitle, action: #selector(actionOpenDashboard), keyEquivalent: "")
         dashItem.target = self
@@ -2364,9 +2624,15 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         extraInheritFd: Int32? = nil,
         broker: ShareBrokerSession? = nil
     ) {
-        guard activeProcess?.isRunning != true else { return }
+        guard activeProcess?.isRunning != true else {
+            broker?.cleanup()
+            if case .scanning = newMode { pendingAutoConnectAfterScan = false }
+            logWindow.append("Adapter is busy; stop the current session first.")
+            return
+        }
         guard FileManager.default.isExecutableFile(atPath: driverBin) else {
             broker?.cleanup()
+            pendingAutoConnectAfterScan = false
             showAlert(title: "Driver binary missing", message: "Could not find executable `t2u` at \(driverBin).")
             return
         }
@@ -2415,6 +2681,7 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         // Parent no longer needs the inherited broker FD once child has spawned
         broker?.closeControlInParent()
         if !ok {
+            pendingAutoConnectAfterScan = false
             activeProcess = nil
             activeConnectionProfile = nil
             shareBroker?.cleanup()
@@ -2451,12 +2718,18 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
             let sec = (obj["security"] as? String) ?? "Open"
             let candidate = ScannedNetwork(ssid: ssid, bssid: bssid, channel: ch, rssi: rssi, security: sec)
             if let idx = networks.firstIndex(where: { $0.ssid == ssid }) {
-                if rssi > networks[idx].rssi { networks[idx] = candidate }
-            } else {
+                if rssi > networks[idx].rssi {
+                    networks[idx] = candidate
+                    networks.sort { $0.rssi > $1.rssi }
+                }
+            } else if networks.count < maxNetworks || rssi > networks[networks.count - 1].rssi {
                 networks.append(candidate)
+                networks.sort { $0.rssi > $1.rssi }
+                if networks.count > maxNetworks {
+                    networks.removeSubrange(maxNetworks...)
+                }
             }
-            networks.sort { $0.rssi > $1.rssi }
-            rebuildMenu()
+            scheduleRebuildMenu()
 
         case "scan_done":
             let count = (obj["count"] as? Int) ?? networks.count
@@ -2559,7 +2832,8 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
 
         case "neighbor":
             let bssid = ((obj["bssid"] as? String) ?? "unknown").lowercased()
-            if bssid != "unknown", !bssid.isEmpty {
+            if bssid != "unknown", !bssid.isEmpty,
+               (liveNeighborBssids.contains(bssid) || liveNeighborBssids.count < maxNeighborBssids) {
                 liveNeighborBssids.insert(bssid)
             }
             if let ch = obj["channel"] as? Int {
@@ -2597,9 +2871,11 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         case "p2p_peer":
             if let name = obj["name"] as? String, let mac = obj["mac"] as? String {
                 let entry = "\(name) (\(mac))"
-                if !p2pPeers.contains(entry) { p2pPeers.append(entry) }
-                logWindow.append("P2P peer: \(entry)")
-                rebuildMenu()
+                if !p2pPeers.contains(entry), p2pPeers.count < maxP2pPeers {
+                    p2pPeers.append(entry)
+                    logWindow.append("P2P peer: \(entry)")
+                    scheduleRebuildMenu()
+                }
             }
 
         default:
@@ -2682,6 +2958,10 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         }
         let sec = secPopup.titleOfSelectedItem ?? "WPA2"
         let secret = passField.stringValue
+        if !secret.isEmpty && (secret.utf8.count > 255 || secret.contains("\n") || secret.contains("\r")) {
+            showAlert(title: "Invalid passphrase", message: "Passphrase must be at most 255 UTF-8 bytes without line breaks.")
+            return
+        }
         if securityRequiresPassphrase(security: sec, owe: sec == "OWE") && !secret.isEmpty {
             _ = KeychainStore.save(ssid: ssid, secret: secret)
         }
@@ -2705,11 +2985,11 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
             channel: channel,
             security: owe ? "OWE" : security,
             bssid: bssid ?? existing?.bssid,
-            pmf: Prefs.preferPmf ? "required" : existing?.pmf,
+            pmf: Prefs.preferPmf ? "required" : nil,
             owe: owe,
-            dfsClient: Prefs.stationDfsClient || (existing?.dfsClient ?? false),
-            powerSave: Prefs.stationPowerSave || (existing?.powerSave ?? false),
-            ft: Prefs.stationFt || (existing?.ft ?? false),
+            dfsClient: Prefs.stationDfsClient,
+            powerSave: Prefs.stationPowerSave,
+            ft: Prefs.stationFt,
             hwCrypto: Prefs.hwCrypto,
             randomMac: Prefs.randomMac,
             priority: existing?.priority ?? 0,
@@ -2754,6 +3034,10 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
                 guard alert.runModal() == .alertFirstButtonReturn else { return }
                 let entered = pw.stringValue
                 guard !entered.isEmpty else { return }
+                if entered.utf8.count > 255 || entered.contains("\n") || entered.contains("\r") {
+                    showAlert(title: "Invalid passphrase", message: "Passphrase must be at most 255 UTF-8 bytes without line breaks.")
+                    return
+                }
                 if saveBox.state == .on {
                     _ = KeychainStore.save(ssid: profile.ssid, secret: entered)
                 }
@@ -2871,11 +3155,24 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         let isOwe = sec == "OWE"
         let needsSecret = securityRequiresPassphrase(security: sec, owe: isOwe)
         let pmfSelection = (pmfPopup.titleOfSelectedItem ?? "Off").lowercased()
-        let rateLimitKbps = max(0, Int(rateLimitField.stringValue.trimmingCharacters(in: .whitespaces)) ?? 0)
-        let pw = pwField.stringValue
-        if needsSecret && pw.count < 8 {
-            showAlert(title: "Invalid passphrase", message: "Hotspot passphrase must be 8 to 63 characters (or choose Open/OWE).")
+        let rateLimitText = rateLimitField.stringValue.trimmingCharacters(in: .whitespaces)
+        let rateLimitKbps: Int
+        if rateLimitText.isEmpty {
+            rateLimitKbps = 0
+        } else if let parsed = Int(rateLimitText), parsed >= 0 && parsed <= 1_000_000 {
+            rateLimitKbps = parsed
+        } else {
+            showAlert(title: "Invalid rate limit", message: "Rate limit must be a number between 0 and 1,000,000 kbps.")
             return
+        }
+        let pw = pwField.stringValue
+        if needsSecret {
+            let isHexPmk = pw.utf8.count == 64 && pw.allSatisfy(\.isHexDigit)
+            let validLength = (pw.utf8.count >= 8 && pw.utf8.count <= 63) || isHexPmk
+            if !validLength || pw.contains("\n") || pw.contains("\r") {
+                showAlert(title: "Invalid passphrase", message: "Hotspot passphrase must be 8 to 63 UTF-8 bytes (or 64 hex digits) without line breaks.")
+                return
+            }
         }
         guard !ssid.hasPrefix("-") else {
             showAlert(title: "Invalid network name", message: "Hotspot names starting with '-' are not supported by the menu bar app.")
@@ -2973,9 +3270,26 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         let ch = chField.stringValue.trimmingCharacters(in: .whitespaces)
         guard !ch.isEmpty else { return }
+        guard !ch.hasPrefix("-"), !ch.contains("/"), !ch.contains("..") else {
+            showAlert(title: "Invalid channel", message: "Channel must not start with '-' or contain '/' or '..'.")
+            return
+        }
         let width = widthPopup.titleOfSelectedItem ?? "20"
-        let hop = Int(hopField.stringValue.trimmingCharacters(in: .whitespaces)) ?? 0
+        let hopText = hopField.stringValue.trimmingCharacters(in: .whitespaces)
+        let hop: Int
+        if hopText.isEmpty {
+            hop = 0
+        } else if let parsed = Int(hopText), parsed >= 0 && parsed <= 3_600_000 {
+            hop = parsed
+        } else {
+            showAlert(title: "Invalid hop interval", message: "Hop interval must be between 0 and 3,600,000 ms.")
+            return
+        }
         let bpf = bpfField.stringValue.trimmingCharacters(in: .whitespaces)
+        guard !bpf.hasPrefix("-") else {
+            showAlert(title: "Invalid BPF filter", message: "BPF filter must not start with '-'.")
+            return
+        }
 
         let ts = Int(Date().timeIntervalSince1970)
         let outPath = FileManager.default.homeDirectoryForCurrentUser
@@ -2987,7 +3301,8 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func actionWireshark() {
-        let installCmd = "mkdir -p ~/.config/wireshark/extcap && ln -sf \"\(extcapPath)\" ~/.config/wireshark/extcap/t2u-extcap.py"
+        let quotedExtcap = "'" + extcapPath.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        let installCmd = "mkdir -p ~/.config/wireshark/extcap && ln -sf \(quotedExtcap) ~/.config/wireshark/extcap/t2u-extcap.py"
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(installCmd, forType: .string)
         let wsApp = URL(fileURLWithPath: "/Applications/Wireshark.app")
@@ -3028,7 +3343,19 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         let name = nameField.stringValue.trimmingCharacters(in: .whitespaces)
         let ch = chField.stringValue.trimmingCharacters(in: .whitespaces)
         let pw = pwField.stringValue
-        guard !name.isEmpty, !ch.isEmpty, pw.count >= 8 else { return }
+        guard !name.isEmpty, !ch.isEmpty else { return }
+        guard !name.hasPrefix("-"), name.utf8.count <= 22 else {
+            showAlert(title: "Invalid P2P GO name", message: "Name must be 1 to 22 UTF-8 bytes and must not start with '-'.")
+            return
+        }
+        guard !ch.hasPrefix("-") else {
+            showAlert(title: "Invalid channel", message: "Channel must not start with '-'.")
+            return
+        }
+        guard pw.utf8.count >= 8, pw.utf8.count <= 63, !pw.contains("\n"), !pw.contains("\r") else {
+            showAlert(title: "Invalid passphrase", message: "P2P GO passphrase must be 8 to 63 UTF-8 bytes without line breaks.")
+            return
+        }
         launchDriver(args: ["p2p-go", firmwarePath, name, ch, "0"], newMode: .p2p(label: "GO \(name)"), passphrase: pw)
     }
 
@@ -3050,8 +3377,12 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         let ssid = ssidField.stringValue.trimmingCharacters(in: .whitespaces)
-        let ch = Int(chField.stringValue.trimmingCharacters(in: .whitespaces)) ?? 6
+        let chStr = chField.stringValue.trimmingCharacters(in: .whitespaces)
         guard !ssid.isEmpty else { return }
+        guard let ch = Int(chStr), ch > 0, ch <= 196 else {
+            showAlert(title: "Invalid channel", message: "Enter a numeric Wi-Fi channel (e.g. 6, 36, 149).")
+            return
+        }
         guard !ssid.hasPrefix("-") else {
             showAlert(title: "Invalid network name", message: "Network names starting with '-' are not supported by the menu bar app; use the t2u CLI with '--'.")
             return
@@ -3106,9 +3437,13 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         guard let ssid = sender.representedObject as? String else { return }
         savedProfiles.removeAll { $0.ssid == ssid }
         _ = persistSavedProfiles()
-        _ = KeychainStore.delete(ssid: ssid)
+        let deleted = KeychainStore.delete(ssid: ssid)
         if Prefs.lastNetwork?.ssid == ssid { Prefs.lastNetwork = nil }
-        logWindow.append("Forgot saved profile and Keychain password for \(ssid)")
+        if deleted {
+            logWindow.append("Forgot saved profile and Keychain password for \(ssid)")
+        } else {
+            logWindow.append("[err] Forgot profile for \(ssid), but failed to remove Keychain password")
+        }
         rebuildMenu()
     }
 
@@ -3137,6 +3472,10 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         let ch = chField.stringValue.trimmingCharacters(in: .whitespaces)
         guard !ch.isEmpty else { return }
+        guard !ch.hasPrefix("-") else {
+            showAlert(title: "Invalid channels", message: "Channel selector must not start with '-'.")
+            return
+        }
         let seconds = max(1, Int(secField.stringValue.trimmingCharacters(in: .whitespaces)) ?? 10)
         let width = widthPopup.titleOfSelectedItem ?? "20"
         lastSurveyInfo = ""
@@ -3144,35 +3483,11 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         launchDriver(args: args, newMode: .survey(channels: ch, width: width), useJson: true, applyDefaultMac: false)
     }
 
-    private func pickFreeLoopbackPort() -> UInt16? {
-        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return nil }
-        defer { _ = Darwin.close(fd) }
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = 0
-        addr.sin_addr = in_addr(s_addr: UInt32(INADDR_LOOPBACK).bigEndian)
-        let bindRc = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        guard bindRc == 0 else { return nil }
-        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let nameRc = withUnsafeMutablePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.getsockname(fd, $0, &len)
-            }
-        }
-        guard nameRc == 0 else { return nil }
-        return UInt16(bigEndian: addr.sin_port)
-    }
-
     @objc private func actionOpenDashboard() {
-        if dashboardProcess?.isRunning == true, let port = dashboardPort,
-           let url = URL(string: "http://127.0.0.1:\(port)/") {
-            NSWorkspace.shared.open(url)
+        if dashboardProcess?.isRunning == true {
+            if let port = dashboardPort, let url = URL(string: "http://127.0.0.1:\(port)/") {
+                NSWorkspace.shared.open(url)
+            }
             return
         }
         let script = dashboardScriptPath
@@ -3180,28 +3495,46 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
             showAlert(title: "Live Dashboard Missing", message: "Could not find `t2u-dashboard.py` at \(script).")
             return
         }
-        guard let port = pickFreeLoopbackPort() else {
-            showAlert(title: "Dashboard Port Error", message: "Could not allocate an ephemeral port on 127.0.0.1.")
-            return
-        }
         let pythonBin = FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/python3")
             ? "/opt/homebrew/bin/python3"
             : "/usr/bin/python3"
+        dashboardStartupTimeout?.cancel()
+        dashboardStartupTimeout = nil
         let proc = DriverProcess()
         dashboardProcess = proc
-        dashboardPort = port
+        dashboardPort = nil
         let ok = proc.start(
             executable: pythonBin,
-            args: [script, "--port", String(port)],
+            args: [script, "--port", "0"],
             withStdinPipe: true,
-            onStdoutLine: { [weak self] line in self?.logWindow.append("[dash] \(line)") },
+            onStdoutLine: { [weak self] line in
+                guard let self else { return }
+                self.logWindow.append("[dash] \(line)")
+                if self.dashboardProcess === proc, self.dashboardPort == nil,
+                   let url = URL(string: line.trimmingCharacters(in: .whitespacesAndNewlines)),
+                   url.scheme == "http", url.host == "127.0.0.1",
+                   url.user == nil, url.password == nil,
+                   let port = url.port, (1...65535).contains(port),
+                   let safeURL = URL(string: "http://127.0.0.1:\(port)/") {
+                    self.dashboardStartupTimeout?.cancel()
+                    self.dashboardStartupTimeout = nil
+                    self.dashboardPort = UInt16(port)
+                    self.logWindow.append("Live dashboard listening on \(safeURL.absoluteString)")
+                    self.rebuildMenu()
+                    NSWorkspace.shared.open(safeURL)
+                }
+            },
             onStderrLine: { [weak self] line in self?.logWindow.append("[dash:err] \(line)") },
             onExit: { [weak self] code in
                 guard let self else { return }
                 self.logWindow.append("Live dashboard exited with status \(code)")
-                self.dashboardProcess = nil
-                self.dashboardPort = nil
-                self.rebuildMenu()
+                if self.dashboardProcess === proc {
+                    self.dashboardStartupTimeout?.cancel()
+                    self.dashboardStartupTimeout = nil
+                    self.dashboardProcess = nil
+                    self.dashboardPort = nil
+                    self.rebuildMenu()
+                }
             }
         )
         guard ok else {
@@ -3210,19 +3543,23 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
             showAlert(title: "Failed to Start Dashboard", message: "Could not launch \(pythonBin) \(script).")
             return
         }
+        let timeoutItem = DispatchWorkItem { [weak self] in
+            guard let self, self.dashboardProcess === proc, self.dashboardPort == nil else { return }
+            self.dashboardStartupTimeout = nil
+            self.logWindow.append("[dash:err] Timed out waiting for dashboard startup URL")
+            proc.stopGracefully()
+        }
+        dashboardStartupTimeout = timeoutItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.0, execute: timeoutItem)
         for line in dashboardHistory {
             proc.writeStdinLine(line)
         }
         rebuildMenu()
-        logWindow.append("Live dashboard listening on http://127.0.0.1:\(port)/")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            guard self?.dashboardProcess?.isRunning == true,
-                  let url = URL(string: "http://127.0.0.1:\(port)/") else { return }
-            NSWorkspace.shared.open(url)
-        }
     }
 
     @objc private func actionStopDashboard() {
+        dashboardStartupTimeout?.cancel()
+        dashboardStartupTimeout = nil
         dashboardProcess?.closeStdin()
         dashboardProcess?.stopGracefully()
     }
@@ -3239,11 +3576,15 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         let ssid = field.stringValue.trimmingCharacters(in: .whitespaces)
         if !ssid.isEmpty {
-            _ = KeychainStore.delete(ssid: ssid)
+            let deleted = KeychainStore.delete(ssid: ssid)
             savedProfiles.removeAll { $0.ssid == ssid }
             _ = persistSavedProfiles()
             if Prefs.lastNetwork?.ssid == ssid { Prefs.lastNetwork = nil }
-            logWindow.append("Removed Keychain password and profile for \(ssid)")
+            if deleted {
+                logWindow.append("Removed Keychain password and profile for \(ssid)")
+            } else {
+                logWindow.append("[err] Removed profile for \(ssid), but failed to remove Keychain password")
+            }
             rebuildMenu()
         }
     }
@@ -3263,11 +3604,6 @@ final class T2UAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func actionQuit() {
-        activeProcess?.stopGracefully()
-        dashboardProcess?.terminateSynchronously()
-        dashboardProcess = nil
-        dashboardPort = nil
-        shareBroker?.cleanup()
         NSApp.terminate(nil)
     }
 

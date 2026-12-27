@@ -89,6 +89,8 @@ def sweep(channels, seconds, cycles, output, capture_filter, width=20, *,
         raise ValueError(f"{detail}choose unique supported channels (valid at {width} MHz: {sorted(supported)}); use --list-channels")
     if seconds < 1 or cycles < 1:
         raise ValueError("seconds and cycles must be at least 1")
+    if capture_filter.lstrip().startswith("-"):
+        raise ValueError("--filter must not start with '-'")
     output.mkdir(mode=0o700)  # Exclusive: existing directories/symlinks are refused.
     for cycle in range(1, cycles + 1):
         for channel in channels:

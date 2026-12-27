@@ -71,13 +71,8 @@ static bool monLossIdentityHolds(uint64_t frames, uint64_t saved,
   return frames == saved + filtered + unencodable;
 }
 
-// Pure channel busy estimate (0..100 percent) from a CCA/event delta and dwell time.
-// `ccaDelta` is the total CCA assertion count delta over `dwellMs` (or, for a
-// pure CCA-count proxy without CCA-duration units, events scaled per dwell).
-// Without a CCA duration-per-assertion unit from rtw88, busy% from CCA count alone
-// is NOT exact RF duty cycle; we report CCA count and FA rate directly, and compute
-// busy_pct from `activeTicks` against `totalTicks` when a time-unit counter is
-// available (0 when not).
+// Pure channel busy ratio (0..100 percent) from `activeTicks` over `totalTicks`.
+// Returns 0 when `totalTicks` is 0.
 static unsigned monBusyPercent(uint64_t activeTicks, uint64_t totalTicks) {
   if (!totalTicks) return 0;
   uint64_t pct = activeTicks >= totalTicks ? 100 : (activeTicks * 100 + totalTicks / 2) / totalTicks;
@@ -91,6 +86,9 @@ struct SurveySample {
 };
 
 // Pure survey metric calculation (testable offline without hardware).
+// Note: RTL8821A exposes CCA assertion counts without duration units, so `busyPct`
+// is an empirical proxy (ccaPerSec / 20000), labeled `busy_source=cca_proxy` in t2u.c,
+// NOT true RF airtime duty cycle.
 static void surveyCompute(const struct SurveySample *a, const struct SurveySample *b,
                           unsigned dwellMs, uint64_t signalSum, unsigned signalCount,
                           int rssiOffsetDbm, unsigned *busyPct, uint32_t *faDelta,

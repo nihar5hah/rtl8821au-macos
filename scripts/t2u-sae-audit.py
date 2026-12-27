@@ -76,20 +76,7 @@ def mac_str(b):
     return ":".join(f"{x:02x}" for x in b)
 
 
-def parse_mac(text):
-    parts = str(text).strip().split(":")
-    if len(parts) != 6:
-        raise ValueError(f"invalid MAC address: {text!r}")
-    try:
-        raw = bytes(int(p, 16) for p in parts)
-    except ValueError:
-        raise ValueError(f"invalid MAC address: {text!r}") from None
-    if any(int(p, 16) < 0 or int(p, 16) > 255 for p in parts):
-        raise ValueError(f"invalid MAC address: {text!r}")
-    return raw
-
-
-def open_regular_output(path, mode=0o644):
+def open_regular_output(path, mode=0o600):
     if not path or path == "-":
         raise AuditError("invalid output file path")
     flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -223,7 +210,6 @@ def iter_pcap_records(stream, stats=None):
         raise AuditError(f"unrecognized PCAP magic: {magic.hex()}")
     endian, is_ns = PCAP_MAGICS[magic]
     _vmaj, _vmin, _tz, _sig, _snap, linktype = struct.unpack(endian + "HHiIII", gh[4:24])
-    linktype &= 0xFFFF
     if linktype not in (105, 127):
         raise AuditError(f"unsupported PCAP linktype {linktype} (expected 127 or 105)")
     scale = 1e-9 if is_ns else 1e-6
@@ -352,16 +338,10 @@ def ies_fully_valid(buf):
 
 
 def find_token_in_ies(buf):
-    """Find Anti-Clogging Token Container IE (255, len, ext_id=93, token)."""
+    """Find Anti-Clogging Token Container IE (255, len, ext_id=93, token) in a TLV IE buffer."""
     for eid, body in iter_ies(buf):
         if eid == EID_EXTENSION and len(body) >= 1 and body[0] == EID_EXT_ANTI_CLOGGING_TOKEN:
             return body[1:]
-    n = len(buf)
-    for i in range(n - 3):
-        if buf[i] == EID_EXTENSION and buf[i + 2] == EID_EXT_ANTI_CLOGGING_TOKEN:
-            elen = buf[i + 1]
-            if elen >= 1 and i + 2 + elen <= n:
-                return buf[i + 3:i + 2 + elen]
     return None
 
 
@@ -426,16 +406,15 @@ def parse_sae_commit_body(body):
     res["h2e_group_bit"] = bool(raw_group & 0x8000)
     h2e = res["h2e_group_bit"]
     rest = body[2:]
-    container_token = find_token_in_ies(rest)
-    if container_token is not None:
-        res["container_token_len"] = len(container_token)
 
     specs = GROUP_SPECS.get(group_id)
     if specs is None:
         # Status-only group rejection still carries the group ID.
         if len(rest) == 0 or ies_fully_valid(rest):
             res["status_only"] = len(rest) == 0
-            if container_token:
+            container_token = find_token_in_ies(rest) if rest else None
+            if container_token is not None:
+                res["container_token_len"] = len(container_token)
                 res["token_hex"] = container_token.hex()
                 res["token_len"] = len(container_token)
             return res
@@ -472,6 +451,10 @@ def parse_sae_commit_body(body):
             if tlen >= 16 and end + need <= len(rest) and (
                 end + need == len(rest) or ies_fully_valid(rest[end + need:])
             ):
+                if end + need < len(rest):
+                    container_token = find_token_in_ies(rest[end + need:])
+                    if container_token is not None:
+                        res["container_token_len"] = len(container_token)
                 token = rest[2:end]
                 fill(rest[end:end + slen], rest[end + slen:end + need], token)
                 return res
@@ -481,6 +464,9 @@ def parse_sae_commit_body(body):
     for slen, elen in specs:
         need = slen + elen
         if len(rest) > need and ies_fully_valid(rest[need:]):
+            container_token = find_token_in_ies(rest[need:])
+            if container_token is not None:
+                res["container_token_len"] = len(container_token)
             token = container_token or b""
             fill(rest[:slen], rest[slen:need], token)
             return res
@@ -576,7 +562,7 @@ def parse_auth_frame(frame, ts=0.0):
             need_min = min((s + e for s, e in GROUP_SPECS.get(gid, ((32, 64),))), default=96)
             tail = body[2:]
             if len(tail) < need_min or ies_fully_valid(tail):
-                tok = find_token_in_ies(tail)
+                tok = find_token_in_ies(tail) if ies_fully_valid(tail) else None
                 if tok is None and len(tail) >= 16 and not tail.startswith(b"\xff"):
                     tok = tail
                 tok = tok or b""
@@ -610,7 +596,7 @@ def parse_auth_frame(frame, ts=0.0):
     if seq == 3:
         # Anti-Clogging Token Container transaction (802.11 seq 3): token may be
         # carried in ext IE 93, LE16 length prefix, or raw body.
-        token = find_token_in_ies(body)
+        token = find_token_in_ies(body) if ies_fully_valid(body) else None
         if token is None and len(body) >= 2 and struct.unpack_from("<H", body, 0)[0] == len(body) - 2:
             token = body[2:]
         if token is None:
@@ -709,6 +695,9 @@ class SaeAuditor:
                 return
             info = self.bss.get(bssid)
             if info is None:
+                if len(self.bss) >= MAX_SESSIONS:
+                    self.stats["bss_cap_dropped"] += 1
+                    return
                 info = {"bssid": bssid, "ssid": "", "akms": [], "transition_mode": False,
                         "mfpc": False, "mfpr": False}
                 self.bss[bssid] = info
@@ -796,12 +785,15 @@ class SaeAuditor:
             if auth.get("token_len") or auth.get("status") == STATUS_ANTI_CLOGGING_TOKEN_REQ or auth.get("container_token_len"):
                 s["anti_clogging_events"] += 1
             if not auth["malformed"] and auth.get("scalar_hex") is not None:
-                s["_unpaired_commits"][sender_mac].append((ts, auth["scalar_hex"], gid))
+                lst = s["_unpaired_commits"][sender_mac]
+                if len(lst) >= MAX_LIST_PER_SESSION:
+                    lst.pop(0)
+                lst.append((ts, auth["scalar_hex"], gid))
             dup_key = (sender_mac, gid, auth.get("scalar_hex"))
             if auth.get("scalar_hex") is not None and dup_key in s["_seen_commit_keys"]:
                 s["duplicate_commits"] += 1
                 s["retries"] += 1
-            if auth.get("scalar_hex") is not None:
+            if auth.get("scalar_hex") is not None and len(s["_seen_commit_keys"]) < MAX_LIST_PER_SESSION:
                 s["_seen_commit_keys"].add(dup_key)
             if auth.get("retry_bit"):
                 s["retry_bit_commits"] += 1
@@ -965,7 +957,7 @@ def _csv_safe(val):
 
 
 def write_csv(path, sessions):
-    with open_regular_output(path, 0o644) as fh:
+    with open_regular_output(path, 0o600) as fh:
         w = csv.DictWriter(fh, fieldnames=CSV_FIELDS)
         w.writeheader()
         for s in sessions:
@@ -1030,7 +1022,7 @@ def build_parser():
     p.add_argument("file", nargs="?", help="input PCAP (DLT 127 or 105); '-' for stdin")
     p.add_argument("--frames", metavar="NDJSON", help="input NDJSON monitor frames path ('-' for stdin)")
     p.add_argument("--json", action="store_true", help="print full JSON report to stdout")
-    p.add_argument("--json-out", metavar="PATH", help="also write JSON report to PATH (0644, O_NOFOLLOW)")
+    p.add_argument("--json-out", metavar="PATH", help="also write JSON report to PATH (0600, O_NOFOLLOW)")
     p.add_argument("--csv", metavar="PATH", help="write per-session CSV to PATH")
     p.add_argument("--summary", action="store_true", help="print only the human summary block")
     return p
@@ -1046,7 +1038,7 @@ def main(argv=None):
         if args.csv:
             write_csv(args.csv, report["sessions"])
         if args.json_out:
-            with open_regular_output(args.json_out, 0o644) as fh:
+            with open_regular_output(args.json_out, 0o600) as fh:
                 json.dump(report, fh, indent=2)
                 fh.write("\n")
         if args.json:

@@ -539,6 +539,38 @@ def test_truncated_linktype_empty_and_bigendian():
             assert sn["client_count"] == 1 and abs(sn["clients"][0]["first_ts"] - 12.25) < 1e-6, (magic_bytes, sn["clients"])
 
 
+def test_key_rekey_ext_ns_csv_and_nan_window():
+    # descriptor_type != 2 must be rejected even when K_KEY_TYPE is clear.
+    assert mod.classify_key_frame(mod.K_ACK, 254) is None
+    # Rekey M2 sets Secure=1 with non-zero SNonce; M4 sets Secure=1 with zero nonce.
+    assert mod.classify_key_frame(mod.K_MIC | mod.K_SECURE | mod.K_KEY_TYPE, 2, b"\x01" + b"\x00" * 31) == "M2"
+    assert mod.classify_key_frame(mod.K_MIC | mod.K_SECURE | mod.K_KEY_TYPE, 2, b"\x00" * 32) == "M4"
+
+    # Namespace bit 29 in an extended present word must be rejected.
+    rt_ext_ns = struct.pack("<BBHII", 0, 0, 12, 0x80000000, 1 << 29)
+    assert mod.parse_radiotap(rt_ext_ns) == (None, "namespace")
+
+    # _csv_cell neutralizes leading whitespace + formula char and leading newline.
+    assert mod._csv_cell("  =1+1") == "'  =1+1"
+    assert mod._csv_cell("\n=CMD") == "'\n=CMD"
+
+    # Protected deauth burst tracks protected_count separately.
+    ap = bytes.fromhex("0011223344aa")
+    sta = bytes.fromhex("02000000bb01")
+    rt = make_rt((1 << 1) | (1 << 3), flags=0x10, freq=2437)
+    pkt_prot = rt + with_fcs(mgmt_deauth(ap, sta, reason=7, protected=True))
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "p.pcap"
+        p.write_bytes(GLOBAL_LE_US + b"".join(rec(pkt_prot, ts=100, frac=i * 1000) for i in range(3)))
+        s = run_json(p, ["--deauth-threshold", "2"])
+        b = s["anomalies"]["deauth_bursts"][0]
+        assert b["protected_count"] == 3 and b["unprotected_count"] == 0, b
+
+    # NaN window rejected.
+    r = run_cli(["--window", "nan", "-"], stdin_data=GLOBAL_LE_US)
+    assert r.returncode == 2
+
+
 def main():
     # Ensure script is executable for standalone runs
     if not os.access(TOOL, os.X_OK):
@@ -551,6 +583,7 @@ def main():
     test_protected_data_radiotap_wep_only()
     test_regular_file_hardening()
     test_truncated_linktype_empty_and_bigendian()
+    test_key_rekey_ext_ns_csv_and_nan_window()
     print("All test-pcap-analyze tests passed.")
 
 
