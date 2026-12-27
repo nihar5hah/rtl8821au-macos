@@ -1047,7 +1047,8 @@ static int responderSelftest(void) {
   secInfo.rsnLen = 0;
   if (responderCloneSecurity(&secInfo) != RESPONDER_SEC_OPEN) return 1;
   secInfo.rsnLen = 0; secInfo.wpaIeLen = 8;
-  if (responderCloneSecurity(&secInfo) != RESPONDER_SEC_OPEN) return 1;
+  if (responderCloneSecurity(&secInfo) != -1) return 1; // Legacy WPA1 IE fails closed, never Open.
+  secInfo.wpaIeLen = 0;
 
   // Clone mapping into ApConfig.
   struct ApConfig cfg;

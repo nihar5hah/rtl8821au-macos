@@ -2052,6 +2052,48 @@ static void testApAdvancedFeatures(void) {
       assert(sawIgtk);
     }
     forced_memzero(savedKek, sizeof(savedKek));
+    // FT-reassociated STA must have a live rekey-ready wpa_auth SM and receive GTK rekeys.
+    // Real STA clears its RX EAPOL replay counter on (re)association (wpa_sm_notify_assoc).
+    wpa_sm_notify_assoc(sm, bssid);
+    {
+      assert(fsta->sm != NULL);
+      uint8_t oldGtk[16], ftPtk[16];
+      memcpy(oldGtk, fs.gtk, 16);
+      memcpy(ftPtk, fsta->ptk, 16);
+      ftApTestTxLen = 0;
+      fsta->queuedLength = 0; fsta->queuedEncrypted = false;
+      // STA requests GTK rekey (pairwise=0); AP wpa_receive authenticates MIC with
+      // FT SM's KCK/hash_alg and synchronously starts the group key handshake.
+      wpa_sm_key_request(sm, 0, 0);
+      assert(ftApTestTxLen > 0 && ftApTestTxLen <= sizeof(fsta->queued));
+      uint8_t reqEap[2048];
+      size_t reqLen = ftApTestTxLen;
+      memcpy(reqEap, ftApTestTxBuf, reqLen);
+      ftApTestTxLen = 0;
+      wpa_receive(fs.auth, fsta->sm, reqEap, reqLen);
+      assert(fsta->queuedLength > 0 && fsta->sm && fsta->sm->wpa_ptk_group_state != WPA_PTK_GROUP_IDLE);
+      // G1 builds as a pairwise-CCMP-encrypted 802.11 EAPOL frame on the primary BSS.
+      uint8_t g1tx[4096];
+      size_t g1FrameLen = apStaEapolFrame(&fs, fsta, g1tx);
+      assert(g1FrameLen > 72 && (g1tx[41] & 0x40) && !memcmp(g1tx + 50, bssid, 6) &&
+             !memcmp(g1tx + 56, bssid, 6));
+      uint8_t g1eap[2048];
+      size_t g1Len = fsta->queuedLength;
+      assert(g1Len <= sizeof(g1eap));
+      memcpy(g1eap, fsta->queued, g1Len);
+      fsta->queuedLength = 0; fsta->queuedEncrypted = false;
+      assert(wpa_sm_rx_eapol(sm, bssid, g1eap, g1Len, FRAME_ENCRYPTED) >= 0);
+      assert(ftApTestTxLen > 0 && ftApTestTxLen <= sizeof(g1eap));
+      uint8_t g2eap[2048];
+      size_t g2Len = ftApTestTxLen;
+      memcpy(g2eap, ftApTestTxBuf, g2Len);
+      ftApTestTxLen = 0;
+      wpa_receive(fs.auth, fsta->sm, g2eap, g2Len);
+      assert(tctx.gtkSet && memcmp(tctx.gtk, oldGtk, 16) != 0 &&
+             memcmp(tctx.gtk, fs.gtk, 16) == 0);
+      assert(fsta->authorized && fsta->pairwise == 2 && !memcmp(fsta->ptk, ftPtk, 16));
+      puts("PASS: FT-reassociated STA receives and completes wpa_auth GTK rekey without PTK loss");
+    }
     // Replay of same FT Reassoc must fail (authPending & ptkValid cleared!).
     size_t replayLen = apHandleFtReassoc(&fs, ftReReq, frqLen, &ie, ftReResp);
     assert(replayLen >= 70 && WPA_GET_LE16(ftReResp + 40 + 26) == WLAN_STATUS_INVALID_FTE);
@@ -2366,6 +2408,86 @@ static void testApAdvancedFeatures(void) {
   apCfg = savedAp;
 }
 
+// Regression: CSA action frames and local ARP/DHCP path replies on BSS1
+// (multi-BSSID extra SSID and OWE-transition hidden BSS) use that BSS's BSSID.
+static void testApBss1BssidReplies(void) {
+  struct SecurityConfig savedSec = secCfg;
+  struct ApConfig savedAp = apCfg;
+  const uint8_t bssid[6] = {2, 0, 0, 0, 0x22, 0x60};
+  uint8_t pmk[32];
+  memset(pmk, 0x5a, sizeof(pmk));
+  const uint32_t localIp = 0xc0a80101, peerIp = 0xc0a80164;
+  uint8_t csab[4096], arpReq[36], arpReply[4096], bcast[6];
+  memset(bcast, 0xff, 6);
+
+  // 1) Multi-BSSID extra SSID: BSS1 BSSID is extraBssid.
+  secCfg = (struct SecurityConfig){0};
+  apCfg = (struct ApConfig){.width = 20};
+  snprintf(apCfg.extraSsid, sizeof(apCfg.extraSsid), "%s", "GuestNet");
+  struct Beacon ap = {.channel = 36, .rates = {0x8c}, .rateCount = 1,
+                      .capability = 0x11, .privacy = true, .ssid = "MainNet", .ssidLength = 7};
+  memcpy(ap.bssid, bssid, 6);
+  struct ApSession s = {0};
+  assert(!startApSession(&s, &ap, pmk));
+  assert(apHasBss1(&s) && memcmp(apBss1Bssid(&s), s.ap.bssid, 6) != 0);
+  const uint8_t peer0[6] = {2, 0, 0, 0, 0, 0xa1}, peer1[6] = {2, 0, 0, 0, 0, 0xb2};
+  struct ApSta *st0 = apAllocSta(&s, peer0, monotonicMs());
+  struct ApSta *st1 = apAllocSta(&s, peer1, monotonicMs());
+  assert(st0 && st1 && st0 != st1);
+  st0->bssIndex = 0; st1->bssIndex = 1;
+  st0->associated = st0->authorized = st0->inUse = true; st0->pairwise = 2;
+  st1->associated = st1->authorized = st1->inUse = true; st1->pairwise = 2;
+  memset(st1->ptk, 0x3c, sizeof(st1->ptk));
+
+  // Plaintext BSS1 CSA action frame carries BSS1 BSSID in A2/A3, primary uses s->ap.bssid.
+  size_t n1 = apCsaActionFrame(&s, st1, 40, 4, csab);
+  assert(n1 == 40 + 31 && !memcmp(csab + 50, s.extraBssid, 6) &&
+         !memcmp(csab + 56, s.extraBssid, 6) && !memcmp(csab + 44, peer1, 6));
+  size_t n0 = apCsaActionFrame(&s, st0, 40, 4, csab);
+  assert(n0 == 40 + 31 && !memcmp(csab + 50, s.ap.bssid, 6) && !memcmp(csab + 56, s.ap.bssid, 6));
+
+  // PMF-protected BSS1 CSA action frame still uses BSS1 BSSID in unencrypted A2/A3.
+  st1->pmfActive = true;
+  size_t n1p = apCsaActionFrame(&s, st1, 40, 4, csab);
+  assert(n1p == 40 + 24 + 16 + 7 && (csab[41] & 0x40) &&
+         !memcmp(csab + 50, s.extraBssid, 6) && !memcmp(csab + 56, s.extraBssid, 6));
+  st1->pmfActive = false;
+
+  // Local ARP reply embeds BSS1 BSSID as sender hardware address; outer TX SA matches too.
+  arpPacket(arpReq, 1, peer1, peerIp, bcast, localIp);
+  size_t ar1 = apLocalReplySta(&s, st1, localIp, peerIp, arpReq, 36, arpReply);
+  assert(ar1 == 36 && WPA_GET_BE16(arpReply + 14) == 2 &&
+         !memcmp(arpReply + 16, s.extraBssid, 6) && WPA_GET_BE32(arpReply + 22) == localIp);
+  arpPacket(arpReq, 1, peer0, peerIp, bcast, localIp);
+  size_t ar0 = apLocalReplySta(&s, st0, localIp, peerIp, arpReq, 36, arpReply);
+  assert(ar0 == 36 && !memcmp(arpReply + 16, s.ap.bssid, 6));
+  stopApSession(&s);
+
+  // 2) OWE transition: hidden OWE BSS1 uses oweTransBssid, not open primary BSSID.
+  secCfg = (struct SecurityConfig){.openMode = true};
+  apCfg = (struct ApConfig){.width = 20, .openMode = true};
+  snprintf(apCfg.oweTransitionSsid, sizeof(apCfg.oweTransitionSsid), "%s", "OweCompanion");
+  struct Beacon openAp = {.channel = 6, .rates = {0x8c}, .rateCount = 1,
+                          .capability = 0x01, .open = true, .ssid = "OpenMain", .ssidLength = 8};
+  memcpy(openAp.bssid, bssid, 6);
+  struct ApSession ts = {0};
+  assert(!startApSession(&ts, &openAp, NULL));
+  assert(apHasOweTransBss(&ts) && apHasBss1(&ts));
+  struct ApSta *ot = apAllocSta(&ts, peer1, monotonicMs());
+  assert(ot);
+  ot->bssIndex = 1; ot->open = false; ot->associated = ot->authorized = true; ot->pairwise = 2;
+  size_t on = apCsaActionFrame(&ts, ot, 44, 3, csab);
+  assert(on == 40 + 31 && !memcmp(csab + 50, ts.oweTransBssid, 6) &&
+         !memcmp(csab + 56, ts.oweTransBssid, 6));
+  arpPacket(arpReq, 1, peer1, peerIp, bcast, localIp);
+  size_t oar = apLocalReplySta(&ts, ot, localIp, peerIp, arpReq, 36, arpReply);
+  assert(oar == 36 && !memcmp(arpReply + 16, ts.oweTransBssid, 6));
+  stopApSession(&ts);
+
+  apCfg = savedAp; secCfg = savedSec;
+  puts("PASS: BSS1 multi-BSSID/OWE-transition CSA and local ARP replies use per-BSS BSSID");
+}
+
 int main(void) {
   shareSocket();
   assert(eloop_init() == 0);
@@ -2397,6 +2519,7 @@ int main(void) {
   assert(txAgcRegForRate(53) == 0xc45);
   testApPmf();
   testApCsa();
+  testApBss1BssidReplies();
   testApMaxFeatures();
   testApAdvancedFeatures();
   eloop_destroy();

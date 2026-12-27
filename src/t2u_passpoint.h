@@ -181,7 +181,10 @@ static struct PpSelection ppSelectCredential(const struct AnqpResult *anqp,
   for (unsigned ci = 0; ci < store->count && ci < PP_MAX_CREDENTIALS; ci++) {
     const struct PpCredential *c = &store->creds[ci];
     if (!c->realm[0]) continue;
-    if (wantRealm && *wantRealm && !ppRealmOrDomainMatch(c->realm, wantRealm))
+    // wantRealm pre-filter: credential realm and filter may overlap in either direction
+    // (advertised NAI labels themselves are strictly suffix-matched below).
+    if (wantRealm && *wantRealm && !ppRealmOrDomainMatch(c->realm, wantRealm) &&
+        !ppRealmOrDomainMatch(wantRealm, c->realm))
       continue;
 
     bool credRealmMatched = false;
@@ -735,6 +738,10 @@ static int passpointSelftest(void) {
   if (!sel.matched || sel.credIndex != 2 || sel.eapType != EAP_TYPE_TLS) return 1;;
   sel = ppSelectCredential(&ar, &store, "edu.partner.net", 0, 0);
   if (!sel.matched || sel.credIndex != 3 || sel.eapType != EAP_TYPE_PEAP) return 1;;
+  sel = ppSelectCredential(&ar, &store, "partner.net", 0, 0);
+  if (!sel.matched || sel.credIndex != 3 || sel.eapType != EAP_TYPE_PEAP) return 1;;
+  sel = ppSelectCredential(&ar, &store, "notpartner.net", 0, 0);
+  if (sel.matched) return 1;;
   // Explicit restrictEapType (user passed --eap pwd) wins over higher-tier credentials.
   sel = ppSelectCredential(&ar, &store, NULL, EAP_TYPE_PWD, 0);
   if (!sel.matched || sel.credIndex != 0 || sel.eapType != EAP_TYPE_PWD) return 1;;

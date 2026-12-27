@@ -146,8 +146,8 @@ static void apEapStopSm(struct ApEapSta *es) {
   es->active = false;
   es->success = false;
   es->failure = false;
+  es->trigger4WayPending = false;
   es->nextRetransMs = 0;
-
 }
 
 // Tear down port authorization, PTK and PMK (EAPOL-Logoff or fatal EAP failure).
@@ -197,7 +197,8 @@ static void *apEapInitTlsCtx(const struct ApEapConfig *cfg) {
   params.client_cert = cfg->certPath;
   params.private_key = cfg->keyPath;
   params.ca_cert = cfg->caPath[0] ? cfg->caPath : NULL;
-  if (tls_global_set_params(sslCtx, &params) != 0) {
+  if (tls_global_set_params(sslCtx, &params) != 0 ||
+      !t2uEapServerSetMinTls12(sslCtx)) {
     tls_deinit(sslCtx);
     return NULL;
   }
@@ -225,12 +226,20 @@ static bool apEapDrainOne(struct ApSta *sta, struct ApEapSta *es) {
   return true;
 }
 
+static void apEapTrigger4Way(struct ApSession *s, struct ApSta *sta);
+
 // Pop a single outgoing 802.11 EAPOL frame for STA (for offline tests).
+// Preserves the live flushAllApEapol() ordering: drain queued EAP packets first,
+// then run any pending 4-way trigger (which queues M1), then build the frame.
 __attribute__((unused))
 static size_t apEapPopFrame(struct ApSession *s, struct ApSta *sta, uint8_t buffer[4096]) {
   if (!s || !sta) return 0;
   struct ApEapSta *es = apEapStaFor(s, sta);
   if (!sta->queuedLength && es) (void)apEapDrainOne(sta, es);
+  if (!sta->queuedLength && es && s->wpa3EntMode && es->trigger4WayPending) {
+    es->trigger4WayPending = false;
+    apEapTrigger4Way(s, sta);
+  }
   size_t len = apStaEapolFrame(s, sta, buffer);
   if (len) {
     forced_memzero(sta->queued, sta->queuedLength);
@@ -295,6 +304,16 @@ static int apEapStepServer(struct ApSession *s, struct ApSta *sta) {
   return 0;
 }
 
+static void apEapDropPmksa(struct ApSession *s, struct ApSta *sta) {
+  if (!s || !sta) return;
+  struct wpa_authenticator *auth = apStaAuth(s, sta);
+  if (auth) wpa_auth_pmksa_remove(auth, sta->mac);
+  if (sta->sm) {
+    struct rsn_pmksa_cache_entry *cached = wpa_auth_sta_get_pmksa(sta->sm);
+    if (cached) (void)wpa_auth_sta_clear_pmksa(sta->sm, cached);
+  }
+}
+
 static void apEapTrigger4Way(struct ApSession *s, struct ApSta *sta) {
   if (!s || !sta || !sta->sm || !apStaAuth(s, sta)) return;
   struct ApEapSta *es = apEapStaFor(s, sta);
@@ -305,12 +324,18 @@ static void apEapTrigger4Way(struct ApSession *s, struct ApSta *sta) {
          sta->mac[0], sta->mac[1], sta->mac[2], sta->mac[3], sta->mac[4], sta->mac[5],
          idBuf[0] ? idBuf : "(none)", methodBuf[0] ? methodBuf : "unknown");
 
-  if (s->auth) {
+  // Replace any prior PMKSA for this STA and detach sm->pmksa so INITPMK always
+  // reads the fresh MSK from this EAP run via get_msk (never a stale PMKSA PMK).
+  apEapDropPmksa(s, sta);
+  struct wpa_authenticator *auth = apStaAuth(s, sta);
+  if (auth) {
     uint8_t pmkid[PMKID_LEN];
     rsn_pmkid(sta->eapMsk, 32, apStaBssid(s, sta), sta->mac, pmkid,
               WPA_KEY_MGMT_IEEE8021X_SHA256);
-    (void)wpa_auth_pmksa_add2(s->auth, sta->mac, sta->eapMsk, 32, pmkid, 43200,
-                              WPA_KEY_MGMT_IEEE8021X_SHA256, NULL, false);
+    if (wpa_auth_pmksa_add2(auth, sta->mac, sta->eapMsk, 32, pmkid, 43200,
+                            WPA_KEY_MGMT_IEEE8021X_SHA256, NULL, false) != 0)
+      printf("AP PMKSA cache add failed; using fresh EAP MSK for 4-way\n");
+    forced_memzero(pmkid, sizeof(pmkid));
   }
 
   sta->keyRun = true;
@@ -325,7 +350,7 @@ static int apEapStartSession(struct ApSession *s, struct ApSta *sta) {
   struct ApEapSta *es = apEapStaFor(s, sta);
   if (!s || !es || !s->eapTlsCtx) return -1;
   apEapStopSm(es);
-  if (s->auth) wpa_auth_pmksa_remove(s->auth, sta->mac); // fresh EAP must not reuse stale sm->pmksa PMK
+  apEapDropPmksa(s, sta); // fresh EAP must not reuse stale sm->pmksa PMK
   es->active = true;
   uint64_t now = monotonicMs();
   es->startedAtMs = now;
@@ -376,7 +401,7 @@ static int apWpa3EntHandleEapol(struct ApSession *s, struct ApSta *sta,
       wpa_auth_sta_deinit(sta->sm);
       sta->sm = NULL;
     }
-    if (s->auth) wpa_auth_pmksa_remove(s->auth, sta->mac);
+    apEapDropPmksa(s, sta);
     apEapStopSm(apEapStaFor(s, sta));
     apEapClearKeys(sta);
     return 1;
@@ -389,10 +414,15 @@ static int apWpa3EntHandleEapol(struct ApSession *s, struct ApSta *sta,
     // Fresh EAPOL-Start closes the 802.1X data port until EAP and 4-way succeed again.
     sta->authorized = false;
     sta->pairwise = 0;
+    sta->prevPtkValid = false;
+    forced_memzero(sta->prevPtk, sizeof(sta->prevPtk));
     sta->keyRun = false;
     sta->keyAvailable = false;
     forced_memzero(sta->eapMsk, sizeof(sta->eapMsk));
     sta->eapMskLen = 0;
+    // Recreate wpa SM so stale pairwise_set/PTK/replay state from a prior session
+    // cannot mark the fresh handshake's M1 as encrypted under non-existent keys.
+    if (sta->sm) { wpa_auth_sta_deinit(sta->sm); sta->sm = NULL; }
     if (!apEapEnsureStaSm(s, sta)) return -1;
     sta->eapPendingStart = false;
     return apEapStartSession(s, sta) < 0 ? -1 : 1;
@@ -473,6 +503,10 @@ static bool wpa3EntSelftest(void) {
 #define ST_FAIL() do { fprintf(stderr, "wpa3EntSelftest failed at line %d\n", __LINE__); return false; } while (0)
   struct ApConfig ac = {0};
   struct SecurityConfig sc = {0};
+  struct ApEapSta esUnit = {.active = true, .success = true, .trigger4WayPending = true};
+  apEapStopSm(&esUnit);
+  if (esUnit.wrap || esUnit.active || esUnit.success || esUnit.failure || esUnit.trigger4WayPending)
+    ST_FAIL();
   struct ApEapConfig cfg = {.enabled = true, .noVerify = true};
   snprintf(cfg.certPath, sizeof(cfg.certPath), "%s", "/tmp/server.pem");
   snprintf(cfg.keyPath, sizeof(cfg.keyPath), "%s", "/tmp/server.key");

@@ -11,7 +11,9 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 #include <zlib.h>
+#include "utils/json.h"
 #include "common/ieee802_11_defs.h"
 #include "crypto/crypto.h"
 #include "crypto/sha256.h"
@@ -31,7 +33,8 @@
 // Connection Capability 5, NAI Home Realm Query 6, Operating Class 7; Rel 3 OSU subtypes
 // not implemented by bundled wpa_supplicant are skipped cleanly), then reserved 0x00 byte.
 // HS 2.0 Indication is beacon/probe-response vendor IE 221: OUI 50:6f:9a, type 16 (0x10),
-// config octet (release-1 << 4, DGAF-disabled 0x01, PPS-MO-ID 0x02, ANQP-domain-id 0x04).
+// config octet (release-1 << 4, DGAF-disabled 0x01, PPS-MO-ID 0x02, ANQP-domain-id 0x04),
+// optional PPS MO ID (LE16) then ANQP Domain ID (LE16); IE length octet is 5, 7, or 9.
 
 static const char *anqpEapMethodShortName(uint8_t eapType) {
   switch (eapType) {
@@ -269,9 +272,9 @@ static void anqpParseBeaconIes(const uint8_t *ies, size_t len, struct AnqpBeacon
       struct AnqpBeaconInfo tmp = *out;
       if (!anqpParseRoamingConsortiumIe(ies + p + 2, n, &tmp)) *out = tmp;
     }
-    if (id == WLAN_EID_VENDOR_SPECIFIC && n >= 5 && n <= 7 &&
+    if (id == WLAN_EID_VENDOR_SPECIFIC && n >= 5 && n <= 9 &&
         ies[p + 2] == 0x50 && ies[p + 3] == 0x6f && ies[p + 4] == 0x9a &&
-        ies[p + 5] == (HS20_IE_VENDOR_TYPE & 0xff)) {
+        ies[p + 5] == HS20_INDICATION_OUI_TYPE) {
       uint8_t conf = ies[p + 6];
       bool dgaf = (conf & HS20_DGAF_DISABLED) != 0;
       bool pps = (conf & HS20_PPS_MO_ID_PRESENT) != 0;
@@ -915,6 +918,14 @@ static void anqpPrintSummary(const uint8_t bssid[6], const struct AnqpBeaconInfo
   }
 }
 
+static void anqpAuthKeyName(uint8_t method, char out[32]) {
+  const char *shortName = anqpEapMethodShortName(method);
+  // Multiple unsupported EAP methods all share the "unknown" label; key them by ID
+  // so the "auth" JSON object never carries duplicate keys.
+  if (!strcmp(shortName, "unknown")) snprintf(out, 32, "eap_%u", method);
+  else snprintf(out, 32, "%s", shortName);
+}
+
 static void anqpPrintJson(const uint8_t bssid[6], const struct AnqpBeaconInfo *bi,
                           const struct AnqpResult *r, const char *passpointRealm) {
   printf("{\"type\":\"anqp\",\"bssid\":\"%02x:%02x:%02x:%02x:%02x:%02x\"",
@@ -1011,11 +1022,21 @@ static void anqpPrintJson(const uint8_t bssid[6], const struct AnqpBeaconInfo *b
     bool firstAuth = true;
     for (unsigned e = 0; e < r->realms[i].eapCount; e++) {
       const struct AnqpEapMethod *em = &r->realms[i].eaps[e];
-      if (em->method != r->realms[i].eapMethods[e]) continue;
+      uint8_t method = r->realms[i].eapMethods[e];
+      char key[32], priorKey[32];
+      anqpAuthKeyName(method, key);
+      bool dupKey = false;
+      for (unsigned j = 0; j < e; j++) {
+        anqpAuthKeyName(r->realms[i].eapMethods[j], priorKey);
+        if (!strcmp(key, priorKey)) { dupKey = true; break; }
+      }
+      if (dupKey) continue;
       if (!firstAuth) putchar(',');
       firstAuth = false;
-      printf("\"%s\":[", anqpEapMethodShortName(em->method));
-      for (unsigned a = 0; a < em->authCount; a++) {
+      unsigned authCount = (em->method == method) ? em->authCount : 0;
+      jsonPrintEscaped((const uint8_t *)key, strlen(key));
+      fputs(":[", stdout);
+      for (unsigned a = 0; a < authCount; a++) {
         if (a) putchar(',');
         printf("{\"type\":%u,\"value\":%u}", em->auth[a].id, em->auth[a].value);
       }
@@ -1890,6 +1911,20 @@ static bool tdlsHandleDiscoveryResp(struct WpaSession *w, const uint8_t *frame, 
   return true;
 }
 
+static bool anqpSelftestAllKeysUnique(const struct json_token *t) {
+  if (!t) return false;
+  if (t->type == JSON_OBJECT) {
+    for (const struct json_token *a = t->child; a; a = a->sibling) {
+      if (!a->name) return false;
+      for (const struct json_token *b = a->sibling; b; b = b->sibling)
+        if (b->name && !strcmp(a->name, b->name)) return false;
+    }
+  }
+  for (const struct json_token *c = t->child; c; c = c->sibling)
+    if (!anqpSelftestAllKeysUnique(c)) return false;
+  return true;
+}
+
 static int tdlsAnqpSelftest(void) {
   const uint8_t own[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x02};
   const uint8_t peerMac[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x03};
@@ -1914,6 +1949,45 @@ static int tdlsAnqpSelftest(void) {
   const uint8_t badIw[] = {107, 2, 0x00, 0x01};
   anqpParseBeaconIes(badIw, sizeof(badIw), &bi);
   if (bi.hasInterworking) return 1;
+
+  // HS 2.0 Indication IE (221, OUI 50:6f:9a, type 16): valid 5, 7 (PPS-only, domain-only),
+  // and 9 (both optional fields) length octets; exact length/presence matching enforced.
+  {
+    const uint8_t hs5[] = {221, 5, 0x50, 0x6f, 0x9a, 0x10, 0x00};
+    anqpParseBeaconIes(hs5, sizeof(hs5), &bi);
+    if (!bi.hasHs20Indication || bi.hs20Release != 1 || bi.hs20PpsMoIdPresent ||
+        bi.hs20DomainIdPresent || bi.hs20PpsMoId || bi.hs20DomainId) return 1;
+    const uint8_t hs7pps[] = {221, 7, 0x50, 0x6f, 0x9a, 0x10, 0x02, 0x34, 0x12};
+    anqpParseBeaconIes(hs7pps, sizeof(hs7pps), &bi);
+    if (!bi.hasHs20Indication || !bi.hs20PpsMoIdPresent || bi.hs20DomainIdPresent ||
+        bi.hs20PpsMoId != 0x1234 || bi.hs20DomainId) return 1;
+    const uint8_t hs7dom[] = {221, 7, 0x50, 0x6f, 0x9a, 0x10, 0x14, 0x78, 0x56};
+    anqpParseBeaconIes(hs7dom, sizeof(hs7dom), &bi);
+    if (!bi.hasHs20Indication || bi.hs20PpsMoIdPresent || !bi.hs20DomainIdPresent ||
+        bi.hs20PpsMoId || bi.hs20DomainId != 0x5678 || bi.hs20Release != 2) return 1;
+    const uint8_t hs9[] = {221, 9, 0x50, 0x6f, 0x9a, 0x10, 0x27, 0x22, 0x11, 0x44, 0x33};
+    anqpParseBeaconIes(hs9, sizeof(hs9), &bi);
+    if (!bi.hasHs20Indication || bi.hs20Release != 3 || !bi.hs20DgafDisabled ||
+        !bi.hs20PpsMoIdPresent || !bi.hs20DomainIdPresent ||
+        bi.hs20PpsMoId != 0x1122 || bi.hs20DomainId != 0x3344) return 1;
+
+    const uint8_t bad8[] = {221, 8, 0x50, 0x6f, 0x9a, 0x10, 0x06, 0x22, 0x11, 0x44};
+    anqpParseBeaconIes(bad8, sizeof(bad8), &bi);
+    if (bi.hasHs20Indication) return 1;
+    const uint8_t bad9onlyPps[] = {221, 9, 0x50, 0x6f, 0x9a, 0x10, 0x02, 0x22, 0x11, 0, 0};
+    anqpParseBeaconIes(bad9onlyPps, sizeof(bad9onlyPps), &bi);
+    if (bi.hasHs20Indication) return 1;
+    const uint8_t bad10[] = {221, 10, 0x50, 0x6f, 0x9a, 0x10, 0x06, 0x22, 0x11, 0x44, 0x33, 0};
+    anqpParseBeaconIes(bad10, sizeof(bad10), &bi);
+    if (bi.hasHs20Indication) return 1;
+    // Truncated buffer with declared IE length 9 (only 8 payload bytes present).
+    anqpParseBeaconIes(hs9, 10, &bi);
+    if (bi.hasHs20Indication) return 1;
+    const uint8_t wrongOuiType[] = {221, 9, 0x50, 0x6f, 0x9a, 0x11, 0x06, 0x22, 0x11, 0x44, 0x33};
+    anqpParseBeaconIes(wrongOuiType, sizeof(wrongOuiType), &bi);
+    if (bi.hasHs20Indication) return 1;
+    puts("PASS: HS 2.0 Indication IE 5/7/9 length variants accepted, mismatched/truncated rejected");
+  }
 
   // 2. GAS Initial Request & Comeback Request build + Initial/Comeback Response round-trip.
   uint8_t gasReq[128], cbReq[64];
@@ -2318,6 +2392,70 @@ static int tdlsAnqpSelftest(void) {
       !eap_peer_get_eap_method(EAP_VENDOR_IETF, EAP_TYPE_MD5) ||
       !eap_peer_get_eap_method(EAP_VENDOR_IETF, EAP_TYPE_PWD))
     return 1;
+
+  // 7. anqpPrintJson must emit valid JSON with no duplicate keys even when a realm
+  // lists multiple unmapped EAP methods (both map to short label "unknown") or
+  // repeats a method; unknown methods key by ID and repeated methods deduplicate.
+  {
+    struct AnqpBeaconInfo jbi = {
+      .hasHs20Indication = true, .hs20Release = 3, .hs20PpsMoIdPresent = true,
+      .hs20PpsMoId = 7, .hs20DomainIdPresent = true, .hs20DomainId = 9
+    };
+    struct AnqpResult jr = {0};
+    jr.realmCount = 1;
+    snprintf(jr.realms[0].name, sizeof(jr.realms[0].name), "%s", "corp.example");
+    jr.realms[0].eapCount = 4;
+    jr.realms[0].eapMethods[0] = EAP_TYPE_PEAP;
+    jr.realms[0].eapMethods[1] = EAP_TYPE_MD5;
+    jr.realms[0].eapMethods[2] = EAP_TYPE_GTC;
+    jr.realms[0].eapMethods[3] = EAP_TYPE_PEAP;
+    for (unsigned e = 0; e < 4; e++) {
+      jr.realms[0].eaps[e].method = jr.realms[0].eapMethods[e];
+      jr.realms[0].eaps[e].authCount = 1;
+      jr.realms[0].eaps[e].auth[0].id = 3;
+      jr.realms[0].eaps[e].auth[0].value = (uint8_t)(20 + e);
+    }
+
+    FILE *cap = tmpfile();
+    if (!cap) return 1;
+    fflush(stdout);
+    int savedOut = dup(STDOUT_FILENO);
+    if (savedOut < 0 || dup2(fileno(cap), STDOUT_FILENO) < 0) {
+      if (savedOut >= 0) close(savedOut);
+      fclose(cap);
+      return 1;
+    }
+    anqpPrintJson(bssid, &jbi, &jr, "corp.example");
+    fflush(stdout);
+    int restoreOk = dup2(savedOut, STDOUT_FILENO);
+    close(savedOut);
+    rewind(cap);
+    char jbuf[8192];
+    size_t jn = fread(jbuf, 1, sizeof(jbuf), cap);
+    bool readOk = !ferror(cap) && jn > 0 && jn < sizeof(jbuf);
+    fclose(cap);
+    if (restoreOk < 0 || !readOk) return 1;
+
+    struct json_token *root = json_parse(jbuf, jn);
+    if (!root || !anqpSelftestAllKeysUnique(root)) {
+      if (root) json_free(root);
+      return 1;
+    }
+    struct json_token *anqpObj = json_get_member(root, "anqp");
+    struct json_token *realmsArr = anqpObj ? json_get_member(anqpObj, "nai_realms") : NULL;
+    struct json_token *realm0 = realmsArr ? realmsArr->child : NULL;
+    struct json_token *authObj = realm0 ? json_get_member(realm0, "auth") : NULL;
+    unsigned authKeys = 0;
+    for (struct json_token *k = authObj ? authObj->child : NULL; k; k = k->sibling) authKeys++;
+    bool ok = authObj && authKeys == 3 &&
+              json_get_member(authObj, "peap") != NULL &&
+              json_get_member(authObj, "eap_4") != NULL &&
+              json_get_member(authObj, "eap_6") != NULL &&
+              !json_get_member(authObj, "unknown");
+    json_free(root);
+    if (!ok) return 1;
+    puts("PASS: anqpPrintJson emits unique auth keys and valid JSON for unknown/duplicate EAP methods");
+  }
 
   puts("PASS: ANQP beacon/GAS/7-TLV, TDLS handshake/TPK/CMAC/ToDS=0-FromDS=0 CCMP, and EAP GTC/MD5/PWD");
   return 0;

@@ -5047,7 +5047,7 @@ static size_t apLocalReplySta(const struct ApSession *s, const struct ApSta *sta
   if (validArp(packet, length, sta->mac)) {
     if (WPA_GET_BE16(packet + 14) != 1 || WPA_GET_BE32(packet + 32) != local ||
         WPA_GET_BE32(packet + 22) != peer) return 0;
-    arpPacket(reply, 2, s->ap.bssid, local, sta->mac, peer);
+    arpPacket(reply, 2, apStaBssid(s, sta), local, sta->mac, peer);
     return 36;
   }
   const uint8_t snap[] = {0xaa,0xaa,3,0,0,0,8,0};
@@ -12416,6 +12416,7 @@ static int radioTest(libusb_device_handle *usb, const uint8_t efuse[512], const 
       forced_memzero(&secCfg, sizeof(secCfg));
       return LIBUSB_ERROR_ACCESS;
     }
+    bool ppFallbackUsed = false;
     if (best < 0 && ppStoreLoaded && !anqpScanCmd && ppAllowFallback) {
       // Explicit opt-in fallback: restore user security flags and pick a normal AP with explicit flags.
       memcpy(&secCfg, &ppBaseSecCfg, sizeof(secCfg));
@@ -12439,13 +12440,19 @@ static int radioTest(libusb_device_handle *usb, const uint8_t efuse[512], const 
         }
       }
       for (unsigned i = 0; i < seenCount; i++) {
-        if (supportedTarget(&seen[i]) &&
+        uint32_t fbEdca[4];
+        seen[i].ht40 = ht40Test; seen[i].vht = vhtTest; seen[i].vht80 = vht80Test;
+        if (vhtTest) fallbackWidth(&seen[i]);
+        if (!ppSel[i].matched && supportedTarget(&seen[i]) &&
+            (!htTest || htTarget(&seen[i], htSgiTest)) &&
+            (!qosTest || edcaValues(&seen[i], fbEdca)) &&
             (best < 0 || (seen[i].hasSignal && (!seen[best].hasSignal || seen[i].signalDbm > seen[best].signalDbm))))
           best = (int)i;
       }
+      ppFallbackUsed = true;
     }
     if (best < 0) return LIBUSB_ERROR_NOT_SUPPORTED;
-    if (ppStoreLoaded && !anqpScanCmd && ppSel[best].matched) {
+    if (ppStoreLoaded && !anqpScanCmd && !ppFallbackUsed && ppSel[best].matched) {
       if (!ppApplyCredentialToSecCfg(&ppActiveStore.creds[ppSel[best].credIndex], ppSel[best].eapType, ppExplicitFlags) ||
           !ppValidateResolvedEapConfig()) {
         fputs("passpoint: selected credential conflicts with explicit security flags\n", stderr);

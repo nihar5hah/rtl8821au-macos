@@ -15,6 +15,8 @@ typedef int (*T2uEapUserLookup)(void *ctx, const uint8_t *identity, size_t ident
                                 size_t outPasswordCap);
 
 bool t2uEapServerRegisterMethods(void);
+// Pin the wpa_supplicant tls_init() handle's server SSL_CTX to TLS >= 1.2.
+bool t2uEapServerSetMinTls12(void *tlsCtx);
 void *t2uEapServerCreate(void *sslCtx, T2uEapUserLookup lookup, void *lookupCtx,
                          const uint8_t peerAddr[6]);
 void t2uEapServerDestroy(void *handle);

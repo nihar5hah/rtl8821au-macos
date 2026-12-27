@@ -11,6 +11,7 @@
 #include "crypto/crypto.h"
 #include "t2u_eap_server.h"
 #include "crypto/tls.h"
+#include "ap/wpa_auth_i.h"
 
 enum { AP_EAP_MAX_PATH = 256 };
 
@@ -1532,8 +1533,9 @@ static size_t apCsaActionRaw(uint8_t raw[31], const uint8_t peer[6], const uint8
 // CSA action frame to one associated station: CCMP-protected when the STA negotiated PMF.
 static size_t apCsaActionFrame(struct ApSession *s, struct ApSta *sta, unsigned channel,
                                unsigned count, uint8_t buffer[4096]) {
+  if (!s || !sta || !buffer) return 0;
   uint8_t raw[31];
-  size_t rawLen = apCsaActionRaw(raw, sta->mac, s->ap.bssid, channel, count);
+  size_t rawLen = apCsaActionRaw(raw, sta->mac, apStaBssid(s, sta), channel, count);
   if (sta->pmfActive) return apMgmtProtect(sta, raw, rawLen, buffer, s->ap.channel, 18);
   memset(buffer, 0, 80);
   memcpy(buffer + 40, raw, rawLen);
@@ -2030,6 +2032,35 @@ static size_t apHandleFtReassoc(struct ApSession *s, const uint8_t *frame, size_
   struct ApSta *sta = apAllocSta(s, peer, now);
   if (!sta) return apFtBuildReassocResp(s, peer, 17, 0, NULL, 0, txBuffer);
   if (sta->sm) { wpa_auth_sta_deinit(sta->sm); sta->sm = NULL; }
+  // Attach an authenticator SM in PTKINITDONE with the FT PTK so wpa_auth's GTK
+  // rekey SM (for_each_sta -> wpa_group_update_sta) includes FT-reassociated STAs.
+  // Calling wpa_auth_sta_associated() without sm->ft_completed would start a new
+  // 4-way handshake and clobber the FT PTK, so initialize the rekey-ready fields
+  // directly (mirrors wpa_auth_sta_associated's ft_completed branch).
+  struct wpa_authenticator *ftAuth = apStaAuth(s, sta);
+  struct wpa_state_machine *ftSm = ftAuth ? wpa_auth_sta_init(ftAuth, peer, NULL) : NULL;
+  if (!ftSm) {
+    apResetSta(s, sta);
+    return apFtBuildReassocResp(s, peer, WLAN_STATUS_UNSPECIFIED_FAILURE, 0, NULL, 0, txBuffer);
+  }
+  ftSm->PTK = e->ptk;
+  ftSm->PTK_valid = true;
+  ftSm->pairwise_set = true;
+  ftSm->Pair = true;
+  ftSm->pairwise = WPA_CIPHER_CCMP;
+  ftSm->wpa = WPA_VERSION_WPA2;
+  ftSm->wpa_key_mgmt = e->akm;
+  ftSm->pmk_len = PMK_LEN;
+  ftSm->hash_alg = e->ptk.hash_alg;
+  ftSm->mgmt_frame_prot = pmfActive;
+  ftSm->wpa_ptk_state = WPA_PTK_PTKINITDONE;
+  ftSm->wpa_ptk_group_state = WPA_PTK_GROUP_IDLE;
+  ftSm->has_GTK = true;
+  ftSm->started = 1;
+#ifdef CONFIG_IEEE80211R_AP
+  ftSm->ft_completed = 1;
+#endif
+  sta->sm = ftSm;
   forced_memzero(sta->prevPtk, sizeof(sta->prevPtk));
   sta->prevPtkValid = false;
   sta->bssIndex = 0;
@@ -3195,7 +3226,14 @@ static int receiveApEapol(struct ApSession *s, const uint8_t *frame, size_t leng
   struct ApSta *sta = apFindSta(s, frame + 10);
   if (!sta || !sta->associated) return 0;
   if (frame[1] & 0x40) return 0; // Protected EAPOL is handled after pairwise decryption.
-  if (sta->authorized || sta->pairwise == 2) return 0; // Reject plaintext EAPOL once the port/keys are active.
+  // IEEE 802.1X allows unencrypted EAPOL-Start / EAPOL-Logoff on an open or closed port;
+  // reject injected plaintext EAP / EAPOL-Key once the port or pairwise keys are active.
+  const uint8_t *earlyPayload = NULL;
+  size_t earlySize = directionalEapol(frame, length, apStaBssid(s, sta), sta->mac, true, &earlyPayload);
+  uint8_t eapolType = (earlySize >= 4 && earlyPayload) ? earlyPayload[1] : 0;
+  if ((sta->authorized || sta->pairwise == 2) &&
+      eapolType != IEEE802_1X_TYPE_EAPOL_START &&
+      eapolType != IEEE802_1X_TYPE_EAPOL_LOGOFF) return 0;
   if (s->wpa3EntMode) {
     const uint8_t *payload;
     size_t size = directionalEapol(frame, length, apStaBssid(s, sta), sta->mac, true, &payload);
@@ -3777,14 +3815,16 @@ static int flushAllApEapol(libusb_device_handle *usb, struct ApSession *s, uint8
     while (sta->queuedLength || (s->wpa3EntMode && s->eapStas[i].wrap)) {
       if (!sta->queuedLength) {
         struct ApEapSta *es = &s->eapStas[i];
-        if (s->wpa3EntMode && es->trigger4WayPending) {
-          es->trigger4WayPending = false;
-          apEapTrigger4Way(s, sta);
-          if (sta->queuedLength) continue;
-        }
         uint8_t eapBuf[2048];
         size_t eapLen = 0;
         int pr = es->wrap ? t2uEapServerPopTx(es->wrap, eapBuf, sizeof(eapBuf), &eapLen) : 0;
+        if (pr <= 0 && s->wpa3EntMode && es->trigger4WayPending) {
+          // Only fire 4-way once all queued EAP frames (incl. EAP-Success) are sent.
+          es->trigger4WayPending = false;
+          apEapTrigger4Way(s, sta);
+          if (sta->queuedLength) continue;
+          break;
+        }
         if (pr <= 0) break;
         size_t el = apEapBuildEapol(sta->queued, sizeof(sta->queued), IEEE802_1X_TYPE_EAP_PACKET, eapBuf, eapLen);
         if (!el) return LIBUSB_ERROR_IO;
