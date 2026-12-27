@@ -753,6 +753,10 @@ class ClientPolicyAndHardeningTests(unittest.TestCase):
             self.assertFalse(netsim.client_ip_allowed(ip, "0.0.0.0"), ip)
             self.assertFalse(netsim.client_ip_allowed(ip, "::"), ip)
         self.assertFalse(netsim.client_ip_allowed("not-an-ip", "0.0.0.0"))
+        # DHCP pre-lease sources are unspecified addresses, allowed only for the DHCP listener.
+        self.assertTrue(netsim.dhcp_client_allowed("0.0.0.0", "127.0.0.1"))
+        self.assertTrue(netsim.dhcp_client_allowed("::", "::1"))
+        self.assertFalse(netsim.dhcp_client_allowed("8.8.8.8", "0.0.0.0"))
         # Local bind-interface subnet (CGNAT 100.64.0.0/10 is outside RFC1918).
         orig = netsim.local_bind_ips
         netsim.local_bind_ips = lambda _h: {ipaddress.ip_address("100.64.5.1")}

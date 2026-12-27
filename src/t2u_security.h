@@ -768,8 +768,8 @@ static int saeAuthenticate(libusb_device_handle *usb, const struct Beacon *ap,
           break;
         }
         if (seq == 1 && status != 0) {
-          fprintf(stderr, "WPA3-SAE ignoring commit rejection: status=%u\n", status);
-          continue;
+          fprintf(stderr, "WPA3-SAE commit rejected by AP: status=%u\n", status);
+          result = LIBUSB_ERROR_ACCESS; goto done;
         }
       }
       if (committed || retryWithToken) break;
@@ -807,8 +807,8 @@ static int saeAuthenticate(libusb_device_handle *usb, const struct Beacon *ap,
         const uint8_t *body = rx.frame + 30;
         if (seq == 2) {
           if (status != 0 || sae_check_confirm(&sae, body, bodyLen, NULL)) {
-            fprintf(stderr, "WPA3-SAE ignoring invalid confirm: status=%u\n", status);
-            continue;
+            fprintf(stderr, "WPA3-SAE confirm rejected: status=%u\n", status);
+            result = LIBUSB_ERROR_ACCESS; goto done;
           }
           confirmed = true;
           break;

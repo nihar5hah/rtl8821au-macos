@@ -1812,13 +1812,7 @@ static int staTxPower(const uint8_t efuse[512], unsigned ch, enum PowerRate rate
 // HT40 capped by min(limit_20M[primary], limit_40M[center]) per phy.c:2320-2333.
 // 5 GHz: up to 15 dBm, except 13 dBm for HT40 on 36+40 (center 38) and 11 or 14 dBm for VHT80.
 // Rates are descriptor codes 0..3 (CCK), 4..11 (OFDM), 12..19 (HT MCS0..7), 44..53 (VHT MCS0..9).
-static int txPowerBaseOffset(unsigned channel, int baseIndex) {
-  // On DFS channels, dfsTxPowerSafe() caps the raw TXAGC index at 20.
-  if (channel >= 52 && channel <= 144 && baseIndex >= 20) return 0;
-  return baseIndex - 20;
-}
-
-static int ratePowerOffset(const struct Beacon *ap, unsigned rate, int index, int offset) {
+static int ratePower(const struct Beacon *ap, unsigned rate, int index) {
   if (phyTuneCfg.hasTxPowerOverride)
     return phyTuneOverridePowerIndex(phyTuneCfg.txPowerOverrideDbm);
   static const uint8_t extra2[] = {18,16,14,12, 18,18,16,16,14,12,10,8, 18,18,16,14,12,10,8,6};
@@ -1848,16 +1842,11 @@ static int ratePowerOffset(const struct Beacon *ap, unsigned rate, int index, in
       rate >= 44 && ap->vht80 ? (ap->channel <= 48 ? 2 : 8) : ap->ht40 && ap->channel < 44 && rate >= 12 ? 6 : 10;
     addHalfDbm = (int)(add > cap ? cap : add);
   }
-  int halfDbm = index - offset + addHalfDbm;
-  int clamped = phyTuneClampPowerIndex(halfDbm, ap->hasCountryMaxPower, ap->countryMaxPowerDbm,
-                                       ap->hasPowerConstraint, ap->powerConstraintDb,
-                                       phyTuneCfg.hasTxPowerCap, phyTuneCfg.txPowerCapDbm);
-  int hwIdx = clamped + offset;
-  return hwIdx < 0 ? 0 : (hwIdx > 63 ? 63 : hwIdx);
-}
-
-static int ratePower(const struct Beacon *ap, unsigned rate, int baseIndex) {
-  return ratePowerOffset(ap, rate, baseIndex, txPowerBaseOffset(ap->channel, baseIndex));
+  // TXAGC indices are absolute half-dBm units; cap/clamp that value directly.
+  int halfDbm = index + addHalfDbm;
+  return phyTuneClampPowerIndex(halfDbm, ap->hasCountryMaxPower, ap->countryMaxPowerDbm,
+                                ap->hasPowerConstraint, ap->powerConstraintDb,
+                                phyTuneCfg.hasTxPowerCap, phyTuneCfg.txPowerCapDbm);
 }
 
 static bool selectApSecurity(const struct Beacon *ap, int *outAkm, unsigned *outMfp, bool *outH2e);
@@ -2357,7 +2346,7 @@ struct WpaSession {
   enum wpa_states state;
   const struct Beacon *ap;
   bool open, wpa1, wep, pmfActive, igtkSet[2], hwCryptoActive, rxHwDecrypted;
-  bool hwCryptoRetired, hwRxOffPending; // Rekey happened: software CCMP until the session ends.
+  bool hwCryptoRetired, hwRxOffPending, hwCryptoClean; // Retired: software until session ends; Clean: CAM engine known off.
   bool tkipMicFailValid, tkipCountermeasuresActive;
   uint8_t tkipMicFailQueuedMask; // bit 0: group report, bit 1: pairwise report
   int pairwiseCipher, groupCipher, keyCipher[5];
@@ -3026,6 +3015,7 @@ static size_t ccmpEncryptFrame(struct WpaSession *w, const uint8_t dest[6],
   txDescriptor(buffer, mpduLength, w->ap->channel, tid < 0 ? 0 : tid);
   if (hwOffload) {
     WPA_PUT_LE32(buffer + 4, WPA_GET_LE32(buffer + 4) | (3u << 22)); // TX_DESC_W1_SEC_TYPE = AES
+    if (dest[0] & 1) WPA_PUT_LE32(buffer, WPA_GET_LE32(buffer) | (1u << 24)); // TX_DESC_W0_BMC
     txChecksum(buffer);
   }
   if (tid >= 0) {
@@ -3785,7 +3775,8 @@ static size_t receiveWpa(struct WpaSession *w, const uint8_t *frame, size_t leng
     goto consumed;
   }
   if (eapolLength && w->sm) {
-    if (w->state == WPA_COMPLETED && w->keySet[4] && encrypted == FRAME_NOT_ENCRYPTED)
+    if (w->state == WPA_COMPLETED && w->keySet[4] && !w->wpa1 &&
+        encrypted == FRAME_NOT_ENCRYPTED)
       goto consumed;
     int handled = w->eapol ? eapol_sm_rx_eapol(w->eapol, w->ap->bssid, eapol, eapolLength, encrypted) : 0;
     if (handled <= 0) (void)wpa_sm_rx_eapol(w->sm, w->ap->bssid, eapol, eapolLength, encrypted);
@@ -4425,7 +4416,13 @@ static int throughputSelftest(void) {
   w.hwCryptoActive = true;
   if (ccmpEncrypt(&w, peer, input, 31, 0, tx) != 40 + 26 + 8 + 31 ||
       ((WPA_GET_LE32(tx + 4) >> 22) & 3) != 3 || memcmp(tx + 74, input, 31) ||
-      (WPA_GET_LE32(tx + 16) & 127) != 51 || WPA_GET_LE32(tx + 20) != 0x40) return 1;
+      (WPA_GET_LE32(tx + 16) & 127) != 51 || WPA_GET_LE32(tx + 20) != 0x40 ||
+      (WPA_GET_LE32(tx) & (1u << 24))) return 1;
+  // Broadcast/multicast hw-offloaded frames must set TX_DESC_W0_BMC for CAM group lookup.
+  const uint8_t hwBcast[6] = {255,255,255,255,255,255};
+  if (ccmpEncrypt(&w, hwBcast, input, 31, 0, tx) != 40 + 26 + 8 + 31 ||
+      ((WPA_GET_LE32(tx + 4) >> 22) & 3) != 3 || !(WPA_GET_LE32(tx) & (1u << 24)) ||
+      memcmp(tx + 74, input, 31)) return 1;
   w.hwCryptoActive = false;
   // A-MSDU: DA[6] SA[6] length BE[2] MSDU, padded to 4 bytes between subframes, never after the last.
   ap.htFirmware = true;
@@ -7522,16 +7519,15 @@ static int labOverrideSelftest(void) {
   phyTuneCfg.hasTxPowerOverride = false;
   LAB_CHECK(ratePower(&powerAp, 4, 20) == 16); // Default cap behavior restored.
 
-  // TXAGC index vs half-dBm offset: cap applies to half-dBm output power regardless of base != pgBase.
-  LAB_CHECK(ratePower(&powerAp, 4, 8) == 4);   // base 8 (offset -12), cap 8 dBm (16) -> 16 - 12 = 4.
-  LAB_CHECK(ratePower(&powerAp, 4, 42) == 38); // base 42 (offset +22), cap 8 dBm (16) -> 16 + 22 = 38.
+  // TXAGC indices are absolute half-dBm units: cap/clamp applies directly regardless of base.
+  LAB_CHECK(ratePower(&powerAp, 4, 8) == 16);   // cap 8 dBm (16) clamps 8+10=18 to 16.
+  LAB_CHECK(ratePower(&powerAp, 4, 42) == 16);  // cap 8 dBm (16) clamps 42+10=52 to 16.
   phyTuneCfg.hasTxPowerCap = false;
-  LAB_CHECK(ratePower(&powerAp, 4, 8) == 10);  // country 14 - 3 = 11 dBm (22) -> 22 - 12 = 10.
-  LAB_CHECK(ratePower(&powerAp, 4, 42) == 44); // country 14 - 3 = 11 dBm (22) -> 22 + 22 = 44.
-  // DFS base capped at 20 preserves raw index cap (offset=0).
+  LAB_CHECK(ratePower(&powerAp, 4, 8) == 18);   // country 14 - 3 = 11 dBm (22) leaves 18.
+  LAB_CHECK(ratePower(&powerAp, 4, 42) == 22);  // country cap clamps 52 to 22.
   struct Beacon dfsAp = {.channel=52};
-  LAB_CHECK(txPowerBaseOffset(52, 20) == 0 && ratePower(&dfsAp, 4, 20) == 30);
-  LAB_CHECK(txPowerBaseOffset(52, 8) == -12);
+  LAB_CHECK(ratePower(&dfsAp, 4, 20) == 30);
+  LAB_CHECK(ratePower(&dfsAp, 4, 8) == 18);    // DFS extra cap 10, base 8 -> 18.
 
   // --inject-any-addr: injectionFrame still validates rate/length; flag only skips address filters.
   injectAnyAddr = true;
@@ -10758,11 +10754,13 @@ static int wpaTest(libusb_device_handle *usb, const struct Beacon *ap,
                              ap->vht80 ? POWER_VHT80 : ap->ht40 ? POWER_HT40 :
                              ap->htEnabled ? POWER_HT20 : POWER_OFDM);
     if (tpcBase >= 0) {
-      int tpcRate = ap->vht ? 44 : ap->htEnabled ? 12 : 4;
-      int tpcOff = txPowerBaseOffset(ap->channel, tpcBase);
-      int tpcIdx = ratePowerOffset(ap, tpcRate, tpcBase, tpcOff);
-      int tpcHalfDbm = tpcIdx - tpcOff;
-      if (tpcHalfDbm >= 0) w.tpcTxPowerDbm = (int8_t)(tpcHalfDbm / 2);
+      if (phyTuneCfg.hasTxPowerOverride) {
+        w.tpcTxPowerDbm = (int8_t)phyTuneCfg.txPowerOverrideDbm;
+      } else {
+        int tpcRate = ap->vht ? 44 : ap->htEnabled ? 12 : 4;
+        int tpcIdx = ratePower(ap, tpcRate, tpcBase);
+        if (tpcIdx >= 0) w.tpcTxPowerDbm = (int8_t)(tpcIdx / 2);
+      }
     }
   }
   result = managedReceiveFilter(usb, dataMode == 3 && !tunnel.remote, ap->vht);
@@ -10940,6 +10938,12 @@ done:
   }
   phyStatsPrintSummary(&w.phyStats, jsonOutput);
   if (result == LIBUSB_ERROR_ACCESS && w.failure) result = w.failure;
+  if (usb && hwCryptoCfg.enabled) {
+    (void)camEnableEngine(usb, false);
+    (void)camClearAll(usb);
+    w.hwCryptoActive = false;
+    w.hwCryptoClean = true;
+  }
   stopWpa(&w);
   eloop_destroy();
   return result;

@@ -303,10 +303,11 @@ static int syncWpaCam(libusb_device_handle *usb, struct WpaSession *w) {
     return 0;
   }
   if (!hwCryptoSessionAllowed(w)) {
-    if (w->hwCryptoActive) {
+    if (w->hwCryptoActive || !w->hwCryptoClean) {
       TRY(camEnableEngine(usb, false));
       TRY(camClearAll(usb));
       w->hwCryptoActive = false;
+      w->hwCryptoClean = true;
     }
     if (!pmfNoticePrinted) {
       pmfNoticePrinted = true;
@@ -327,6 +328,7 @@ static int syncWpaCam(libusb_device_handle *usb, struct WpaSession *w) {
   }
   TRY(camEnableEngine(usb, true));
   w->hwCryptoActive = true;
+  w->hwCryptoClean = false;
   return 0;
 }
 

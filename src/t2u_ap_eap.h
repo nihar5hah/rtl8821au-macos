@@ -80,9 +80,10 @@ static size_t apWpa3EntBuildRsnIe(uint8_t out[64], size_t cap) {
 
 static bool apEapPathReadable(const char *path) {
   if (!path || !path[0] || !strcmp(path, "-") || !strncmp(path, "blob://", 7)) return false;
-  struct stat lst, st;
-  if (lstat(path, &lst) != 0 || !S_ISREG(lst.st_mode)) return false;
-  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  struct stat st;
+  // Follow symlinks (e.g. /etc/letsencrypt/live/*/fullchain.pem) but validate the
+  // opened target itself; the AP process is unprivileged and opens these files directly.
+  int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
   if (fd < 0) return false;
   bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
             st.st_size > 0 && st.st_size <= 1024 * 1024;

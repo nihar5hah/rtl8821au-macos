@@ -970,6 +970,9 @@ def extract_hashes(az):
             if by["M4"] and not m4_nonzero:
                 summary["skipped_m4_zero_nonce"] += 1
             m4_anonces = list(anonces_m1)
+            for m in anonces_m3:
+                if m not in m4_anonces:
+                    m4_anonces.append(m)
             if not m4_anonces and (r - 1) in buckets and not buckets[r - 1]["M4"]:
                 for m in buckets[r - 1]["M1"]:
                     if any(m.nonce) and m.nonce not in m4_anonces:

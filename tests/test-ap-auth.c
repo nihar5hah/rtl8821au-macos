@@ -1109,6 +1109,8 @@ static void testApMaxFeatures(void) {
   assert(hwSta);
   hwSta->authenticated = hwSta->associated = hwSta->authorized = true;
   hwSta->pairwise = 2;
+  hwSta->camDirty = false;
+  hwSess.hwCryptoActive = true;
   memset(hwSta->ptk, 0x42, 16);
   // Build a To-DS Protected Data frame with CCMP header (PN=7) and already-decrypted payload (MIC stripped by HW).
   uint8_t hwFrame[128] = {0x08, 0x41};
@@ -1116,6 +1118,9 @@ static void testApMaxFeatures(void) {
   hwFrame[24] = 7; hwFrame[25] = 0; hwFrame[26] = 0; hwFrame[27] = 0x20; // PN=7, ExtIV=1, KeyID=0
   memcpy(hwFrame + 32, msg, sizeof(msg));
   size_t hwLen = 32 + sizeof(msg) + 4; // +4 FCS
+  hwSta->camDirty = true;
+  assert(apDecryptStaEx(&hwSess, hwFrame, hwLen, true, rxPlain, NULL, NULL) == 0);
+  hwSta->camDirty = false;
   assert(apDecryptStaEx(&hwSess, hwFrame, hwLen, true, rxPlain, NULL, NULL) == sizeof(msg));
   assert(!memcmp(rxPlain, msg, sizeof(msg)) && hwSta->rxPn[16] == 7);
   // Replay of same PN=7 MUST be rejected.
@@ -2590,6 +2595,8 @@ static void testApAuditRegressions(void) {
     s.pmfEnabled = true; s.hwCryptoRetired = false; s.hwRxOffPending = false;
 
     // HW-decrypted branch of apDecryptWds must refuse non-EAPOL data when !sta->authorized.
+    s.hwCryptoActive = true;
+    sta->camDirty = false;
     sta->authorized = false;
     sta->pairwise = 2;
     uint8_t hw3[128] = {0x08, 0x41};

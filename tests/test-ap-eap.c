@@ -677,17 +677,22 @@ static void checkLogoffStartPmfAndEdgeCases(void) {
   stopWpa(&client);
   stopApSession(&s);
 
-  // apEapPathReadable rejects symlinks.
+  // apEapPathReadable follows symlinks to regular targets (e.g. Let's Encrypt live/),
+  // but rejects dangling symlinks and non-regular targets.
   {
     char regPath[] = "/tmp/t2u-eap-reg-XXXXXX";
-    char linkPath[64];
+    char linkPath[64], danglingPath[64];
     int fd = mkstemp(regPath);
     assert(fd >= 0);
     assert(write(fd, "x", 1) == 1);
     close(fd);
     snprintf(linkPath, sizeof(linkPath), "%s.lnk", regPath);
     assert(symlink(regPath, linkPath) == 0);
-    assert(apEapPathReadable(regPath) && !apEapPathReadable(linkPath));
+    assert(apEapPathReadable(regPath) && apEapPathReadable(linkPath));
+    snprintf(danglingPath, sizeof(danglingPath), "%s.dangling", regPath);
+    assert(symlink("/nonexistent/t2u-eap-target", danglingPath) == 0);
+    assert(!apEapPathReadable(danglingPath));
+    unlink(danglingPath);
     unlink(linkPath);
     unlink(regPath);
   }

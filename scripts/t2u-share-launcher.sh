@@ -92,6 +92,14 @@ forward_signal() {
   trap '' HUP INT TERM
   if [ -n "$child" ]; then
     kill -TERM "$child" 2>/dev/null || true
+    tries=0
+    while kill -0 "$child" 2>/dev/null && [ "$tries" -lt 30 ]; do
+      sleep 0.1
+      tries=$((tries + 1))
+    done
+    if kill -0 "$child" 2>/dev/null; then
+      kill -KILL "$child" 2>/dev/null || true
+    fi
     wait "$child" 2>/dev/null || true
   fi
   restore_both

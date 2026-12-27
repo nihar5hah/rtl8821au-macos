@@ -489,7 +489,7 @@ struct ApSta {
   uint64_t mgmtTxPn, mgmtRxPn; // CCMP-protected robust management frame PN counters
   uint16_t saQueryMid;
   uint64_t saQueryAtMs; // AP-initiated SA Query transaction ID / rate limit
-  bool saQueryPending;
+  bool saQueryPending, saQueryTimedOut;
   struct sae_data sae;
   uint8_t saePmkid[16];
   uint8_t mac[6], rsn[257], rsnxe[18];
@@ -1427,7 +1427,7 @@ static size_t apMaybeStartSaQuery(struct ApSession *s, struct ApSta *sta,
                                   uint64_t now, uint8_t txBuffer[4096]) {
   if (!s || !sta || !sta->pmfActive || sta->pairwise != 2 || !txBuffer || now == UINT64_MAX)
     return 0;
-  if (sta->saQueryPending) return 0;
+  if (sta->saQueryPending || sta->saQueryTimedOut) return 0;
   if (sta->saQueryAtMs && now >= sta->saQueryAtMs && now - sta->saQueryAtMs < AP_SA_QUERY_TIMEOUT_MS)
     return 0;
   sta->saQueryMid++;
@@ -1445,6 +1445,7 @@ static bool apSaQueryHandleResponse(struct ApSta *sta, const uint8_t *dec, size_
   if (!sta->saQueryPending || WPA_GET_LE16(dec + 26) != sta->saQueryMid)
     return false;
   sta->saQueryPending = false;
+  sta->saQueryTimedOut = false;
   return true;
 }
 
@@ -2158,6 +2159,7 @@ static size_t apHandleFtReassoc(struct ApSession *s, const uint8_t *frame, size_
   sta->associated = true;
   sta->authorized = true;
   sta->pairwise = 2;
+  if (s->hwCryptoActive) apRetireHwCrypto(s);
   memcpy(sta->ptk, e->ptk.tk, 16);
   sta->txPn = 0;
   memset(sta->rxPn, 0, sizeof(sta->rxPn));
@@ -2167,7 +2169,8 @@ static size_t apHandleFtReassoc(struct ApSession *s, const uint8_t *frame, size_
   sta->saQueryAtMs = 0;
   sta->saQueryMid = 0;
   sta->saQueryPending = false;
-  sta->camDirty = true;
+  sta->saQueryTimedOut = false;
+  sta->camDirty = !s->hwCryptoRetired;
   sta->pmfActive = pmfActive;
   sta->authAt = now;
   sta->lastRxMs = now;
@@ -2766,7 +2769,7 @@ static size_t apManagementReplyEx(uint8_t buffer[512], const struct Beacon *ap,
 
 // Protect authorized PMF stations from unauthenticated Open Auth resets.
 static bool apOpenAuthBlocked(const struct ApSta *sta) {
-  return sta && sta->authorized && sta->pmfActive;
+  return sta && sta->authorized && sta->pmfActive && !sta->saQueryTimedOut;
 }
 
 // AP-side WPA3-SAE Group 19 (H&P + H2E) authentication handler.
@@ -2924,6 +2927,7 @@ static int associateApStaEx(struct ApSession *s, const uint8_t peer[6], uint8_t 
   sta->saQueryAtMs = 0;
   sta->saQueryMid = 0;
   sta->saQueryPending = false;
+  sta->saQueryTimedOut = false;
   sta->camDirty = true;
   if (sta->aid >= 1 && sta->aid <= AP_MAX_STAS)
     s->camClearMask |= (1u << (sta->aid - 1));
@@ -3352,7 +3356,14 @@ static int receiveApEapol(struct ApSession *s, const uint8_t *frame, size_t leng
     memcpy(ebuf, payload, size);
     int er = apWpa3EntHandleEapol(s, sta, ebuf, size);
     forced_memzero(ebuf, sizeof(ebuf));
-    return er < 0 ? (s->failure ? s->failure : er) : er;
+    if (s->failure) return s->failure;
+    if (er < 0) {
+      // Per-STA EAP fault: disconnect only this client, never tear down the AP session.
+      sta->disconnectPending = true;
+      sta->disconnectReason = 23;
+      return 1;
+    }
+    return er;
   }
   if (!sta->sm || !apStaAuth(s, sta)) return 0;
   uint8_t message[2048];
@@ -3403,6 +3414,7 @@ static size_t apDecryptWds(struct ApSession *s, const uint8_t *frame, size_t len
   if (length < 44 || !(frame[1] & 0x40)) return 0;
   unsigned tid = frame[0] == 0x88 ? (frame[qosOff] & 15) : 16;
   if (hwDecrypted) {
+    if (!s->hwCryptoActive || sta->camDirty || sta->bssIndex != 0) return 0;
     if (length <= header + 12) return 0;
     const uint8_t *iv = frame + header;
     if (iv[2] || iv[3] != 0x20) return 0;
@@ -4251,8 +4263,9 @@ static int apRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
           }
         }
         if (apSaQueryTimedOut(sta, now)) {
-          printf("AP station AID=%u SA Query timed out; disconnecting\n", sta->aid);
-          sta->disconnectPending = true; sta->disconnectReason = 2;
+          sta->saQueryPending = false;
+          sta->saQueryTimedOut = true;
+          printf("AP station AID=%u SA Query timed out; keeping old association until a new auth completes\n", sta->aid);
         } else if (now >= sta->lastRxMs && now - sta->lastRxMs >= AP_INACTIVITY_MS) {
           printf("AP station AID=%u timed out (idle %us); disconnecting\n", sta->aid, AP_INACTIVITY_MS / 1000);
           sta->disconnectPending = true; sta->disconnectReason = 4;
@@ -4538,6 +4551,11 @@ static int apRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
         size_t ftLen = apHandleFtAuth(&s, frame, rx.length - 4, txBuffer);
         if (ftLen) { seen.auths++; result = transmitFrame(usb, 0x09, txBuffer, ftLen); }
       } else if (request == 4) {
+        struct ApSta *stale = apFindSta(&s, frame + 10);
+        if (stale && stale->authorized && stale->pmfActive && stale->saQueryTimedOut) {
+          if (apShareMode && stale->shareAdded) (void)apShareControlClient('D', stale->mac);
+          apResetSta(&s, stale);
+        }
         size_t saeLen = apHandleSaeAuth(&s, frame, rx.length - 4, reqBssIdx, txBuffer);
         if (saeLen) { seen.auths++; result = transmitFrame(usb, 0x09, txBuffer, saeLen); }
         else {
@@ -4553,6 +4571,11 @@ static int apRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
           seen.rejected++; continue;
         }
         struct ApSta *blocked = apFindSta(&s, frame + 10);
+        if (blocked && blocked->authorized && blocked->pmfActive && blocked->saQueryTimedOut) {
+          if (apShareMode && blocked->shareAdded) (void)apShareControlClient('D', blocked->mac);
+          apResetSta(&s, blocked);
+          blocked = NULL;
+        }
         if (apOpenAuthBlocked(blocked)) {
           size_t sq = apMaybeStartSaQuery(&s, blocked, rxTime, txBuffer);
           if (sq) result = transmitFrame(usb, 0x09, txBuffer, sq);
@@ -4574,7 +4597,7 @@ static int apRadioTest(libusb_device_handle *usb, const uint8_t efuse[512],
         memset(sta->rxPn, 0, sizeof(sta->rxPn));
         memset(sta->prevRxPn, 0, sizeof(sta->prevRxPn));
         sta->mgmtTxPn = 0; sta->mgmtRxPn = 0;
-        sta->saQueryAtMs = 0; sta->saQueryMid = 0; sta->saQueryPending = false;
+        sta->saQueryAtMs = 0; sta->saQueryMid = 0; sta->saQueryPending = false; sta->saQueryTimedOut = false;
         sta->camDirty = true;
         if (sta->aid >= 1 && sta->aid <= AP_MAX_STAS)
           s.camClearMask |= (1u << (sta->aid - 1));

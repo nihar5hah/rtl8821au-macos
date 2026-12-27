@@ -468,8 +468,13 @@ class ConformanceAuditor:
     def _record_unprot(self, bssid, kind, ts):
         if bssid in self.unprot_counts or len(self.unprot_counts) < MAX_BSS:
             self.unprot_counts[bssid][kind] += 1
-        bucket = self.unprot_events[(bssid, kind)]
-        if len(bucket) < MAX_UNPROT_EVENTS_PER_BSS and self._unprot_event_total < MAX_UNPROT_EVENTS:
+        if self._unprot_event_total >= MAX_UNPROT_EVENTS:
+            return
+        bucket = self.unprot_events.get((bssid, kind))
+        if bucket is None:
+            bucket = []
+            self.unprot_events[(bssid, kind)] = bucket
+        if len(bucket) < MAX_UNPROT_EVENTS_PER_BSS:
             bucket.append(ts)
             self._unprot_event_total += 1
 

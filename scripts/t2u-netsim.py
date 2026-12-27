@@ -460,6 +460,13 @@ def _on_local_interface_subnet(client_ip, local_ips):
     return False
 
 
+def dhcp_client_allowed(client_ip, bind_host, local_ips=None):
+    """DHCP DISCOVER/REQUEST use src 0.0.0.0 (or ::) before a lease exists."""
+    if str(client_ip) in ("0.0.0.0", "::"):
+        return True
+    return client_ip_allowed(client_ip, bind_host, local_ips)
+
+
 def client_ip_allowed(client_ip, bind_host, local_ips=None):
     """Loopback binds allow loopback only; wildcard/LAN binds also allow RFC1918
     LAN and local interface subnets (never arbitrary public source IPs)."""
@@ -1292,7 +1299,7 @@ def main_dhcp(args):
                 continue
             except OSError:
                 break
-            if not client_ip_allowed(addr[0], args.host, local_ips):
+            if not dhcp_client_allowed(addr[0], args.host, local_ips):
                 continue
             now = time.time()
             try:

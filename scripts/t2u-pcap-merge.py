@@ -367,7 +367,10 @@ def main(argv=None):
                     "cannot open output %s: %s" % (args.output, exc.strerror or exc)
                 )
             try:
-                os.fchmod(fd, 0o644)
+                # Respect the caller's umask (mkstemp creates 0600; do not force 0644).
+                old_umask = os.umask(0)
+                os.umask(old_umask)
+                os.fchmod(fd, 0o666 & ~old_umask)
                 out_fh = os.fdopen(fd, "wb")
             except Exception:
                 os.close(fd)
